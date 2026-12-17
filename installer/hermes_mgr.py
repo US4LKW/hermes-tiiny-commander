@@ -211,6 +211,12 @@ def ensure_tiiny_gateway(
 
     unit_dir = Path.home() / '.config/systemd/user'
     unit_dir.mkdir(parents=True, exist_ok=True)
+    # Archive any stale drop-in directory so legacy ExecStart= overrides cannot shadow portable_gateway.py
+    dropin_dir = unit_dir / 'tiiny-gateway.service.d'
+    if dropin_dir.is_dir():
+        bak_dropin = unit_dir / f'tiiny-gateway.service.d.bak-{time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())}'
+        dropin_dir.rename(bak_dropin)
+        log(f'Archived legacy drop-in directory to {bak_dropin.name} so portable gateway starts cleanly.')
     unit_path = unit_dir / 'tiiny-gateway.service'
     unit_body = f"""[Unit]
 Description=Tiiny Pocket Lab Local NPU Gateway (Portable)

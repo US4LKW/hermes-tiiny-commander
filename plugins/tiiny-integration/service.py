@@ -38,19 +38,36 @@ def resolve_client(*, base_url: str | None = None, key_path: Path | None = None,
     url = base_url or resolve_gateway_url()
     if bearer_key is not None:
         return GatewayClient(base_url=url, key_path=None, bearer_key=bearer_key, control_timeout_s=15.0)
-    env_key_file = os.environ.get('TIINY_GATEWAY_KEY_FILE', '').strip()
+    env_key_file = (
+        os.environ.get('TIINY_GATEWAY_KEY_FILE', '').strip()
+        or os.environ.get('TIINY_CONTEXT_CLIENT_KEY_FILE', '').strip()
+    )
     candidate_paths: list[Path] = []
     if key_path is not None:
         candidate_paths.append(Path(key_path))
     if env_key_file:
         candidate_paths.append(Path(env_key_file).expanduser())
-    candidate_paths.append(resolve_hermes_home() / 'tiiny-context-client-v87.key')
+    hhome = resolve_hermes_home()
+    candidate_paths.append(hhome / 'tiiny-gateway-client.key')
+    candidate_paths.append(hhome / 'tiiny-context-client-v87.key')
     for p in candidate_paths:
         if p.is_file():
             return GatewayClient(base_url=url, key_path=p, control_timeout_s=15.0)
-    env_key = os.environ.get('TIINY_API_KEY', '').strip()
-    if env_key:
-        return GatewayClient(base_url=url, key_path=None, bearer_key=env_key, control_timeout_s=15.0)
+    for env_name in ('TIINY_CONTEXT_CHAT_API_KEY', 'TIINY_API_KEY'):
+        val = os.environ.get(env_name, '').strip()
+        if val:
+            return GatewayClient(base_url=url, key_path=None, bearer_key=val, control_timeout_s=15.0)
+    env_file = hhome / '.env'
+    if env_file.is_file():
+        try:
+            for line in env_file.read_text(encoding='utf-8').splitlines():
+                for env_name in ('TIINY_CONTEXT_CHAT_API_KEY=', 'TIINY_API_KEY='):
+                    if line.startswith(env_name):
+                        val = line.split('=', 1)[1].strip().strip('\'"')
+                        if val:
+                            return GatewayClient(base_url=url, key_path=None, bearer_key=val, control_timeout_s=15.0)
+        except OSError:
+            pass
     raise GatewayError('KEY_UNAVAILABLE', 'No Tiiny Gateway client key file or TIINY_API_KEY configured')
 
 

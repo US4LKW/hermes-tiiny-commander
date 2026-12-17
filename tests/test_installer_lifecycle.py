@@ -272,7 +272,7 @@ class UniversalInstallerTests(unittest.TestCase):
 
     def test_05_release_hygiene_zero_cyrillic_zero_private_leaks_and_syntax(self) -> None:
         cyrillic_re = re.compile(r'[\u0400-\u04FF]')
-        forbidden_tokens = ('trade.local', 'btcadmin', '192.168.10.66', '192.168.10.152', 'hermes-project')
+        forbidden_tokens = ('trade.local', 'btcadmin', '/home/hermes', '192.168.10.66', '192.168.10.152', 'hermes-project')
         bad_cyrillic = []
         bad_private = []
         py_files = []

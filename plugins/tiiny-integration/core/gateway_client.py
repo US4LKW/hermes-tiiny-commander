@@ -28,7 +28,7 @@ from typing import Any
 import urllib.parse
 
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
-DEFAULT_KEY_PATH = Path('/home/hermes/.hermes/tiiny-context-client-v87.key')
+DEFAULT_KEY_PATH = Path.home() / '.hermes/tiiny-gateway-client.key'
 
 
 class GatewayError(RuntimeError):

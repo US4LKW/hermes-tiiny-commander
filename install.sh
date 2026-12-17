@@ -63,6 +63,15 @@ fi
 # Prevent inherited PYTHONPATH / PYTHONHOME from shadowing stdlib or Hermes runtime
 unset PYTHONPATH PYTHONHOME
 
+# Auto-configure systemd user session bus if invoked after `sudo -i -u <user>`
+CURRENT_UID="$(id -u)"
+if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/${CURRENT_UID}" ]; then
+  export XDG_RUNTIME_DIR="/run/user/${CURRENT_UID}"
+fi
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "/run/user/${CURRENT_UID}/bus" ]; then
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${CURRENT_UID}/bus"
+fi
+
 # Reattach stdin to /dev/tty when launched via `curl ... | bash` so interactive menus and
 # masked password prompts work smoothly without EOFError.
 if [ ! -t 0 ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
