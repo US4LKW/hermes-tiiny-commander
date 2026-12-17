@@ -511,7 +511,7 @@ class UniversalInstallerTests(unittest.TestCase):
         card_denied = engine.build_reference_card(linger_enabled=True, docker_info={'status': 'permission_denied'})
         self.assertIn('usermod -aG docker', card_denied['text'])
 
-        # Fallback dashboard unit creation when Hermes CLI does not ship `hermes dashboard install`
+        # Fallback dashboard unit creation: default 127.0.0.1 and explicit 0.0.0.0 LAN overwrite
         fake_home = self.tmp / 'dash-home'
         fake_home.mkdir()
         logs: list[str] = []
@@ -519,10 +519,12 @@ class UniversalInstallerTests(unittest.TestCase):
              mock.patch.object(hermes_mgr, 'hermes_home', return_value=fake_home / '.hermes'), \
              mock.patch.object(hermes_mgr, '_run', return_value=(0, 'usage: hermes dashboard [--host HOST] [--port PORT] [--no-open]', '')):
             hermes_mgr._ensure_fallback_dashboard_unit('/fake/hermes', logs.append)
-        unit = fake_home / '.config/systemd/user/hermes-dashboard.service'
-        self.assertTrue(unit.is_file())
-        body = unit.read_text(encoding='utf-8')
-        self.assertIn('ExecStart=/fake/hermes dashboard --host 0.0.0.0 --port 9119 --no-open', body)
+            unit = fake_home / '.config/systemd/user/hermes-dashboard.service'
+            self.assertTrue(unit.is_file())
+            self.assertIn('ExecStart=/fake/hermes dashboard --host 127.0.0.1 --port 9119 --no-open', unit.read_text(encoding='utf-8'))
+
+            hermes_mgr._ensure_fallback_dashboard_unit('/fake/hermes', logs.append, bind_host='0.0.0.0', overwrite_existing=True)
+            self.assertIn('ExecStart=/fake/hermes dashboard --host 0.0.0.0 --port 9119 --no-open', unit.read_text(encoding='utf-8'))
 
     def test_11_console_ui_state_guards_and_strict_menu_validation(self) -> None:
         from installer import console_ui
@@ -740,6 +742,57 @@ class UniversalInstallerTests(unittest.TestCase):
         parsed = cs._fallback_parse_tiiny_config_yaml(sample_yaml)
         self.assertEqual(parsed['model']['default'], 'Qwen/Qwen3.6-35B-A3B-Turbo')
         self.assertEqual(parsed['delegation']['backends']['model_map']['options'][0]['model'], 'Qwen/Qwen3-Coder-Next')
+
+    def test_15_web_access_modes_and_terminal_auth_bridge(self) -> None:
+        from installer import console_ui
+
+        # 1. Browser auth detection (none -> basic_auth scrypt -> oauth client_id)
+        fake_hhome = self.tmp / 'auth-hermes'
+        fake_hhome.mkdir()
+        self.assertFalse(hermes_mgr.is_hermes_browser_auth_configured(fake_hhome))
+        (fake_hhome / 'config.yaml').write_text('dashboard:\n  basic_auth:\n    password_hash: "scrypt$16384$8$1$abc$def"\n', encoding='utf-8')
+        self.assertTrue(hermes_mgr.is_hermes_browser_auth_configured(fake_hhome))
+        (fake_hhome / 'config.yaml').write_text('dashboard:\n  oauth:\n    client_id: "agent:test123"\n', encoding='utf-8')
+        self.assertTrue(hermes_mgr.is_hermes_browser_auth_configured(fake_hhome))
+
+        # 2. _remove_env_keys strips leftover HERMES_DASHBOARD_SESSION_TOKEN without touching other secrets
+        env_file = fake_hhome / '.env'
+        env_file.write_text('TIINY_CONTEXT_CHAT_API_KEY=keep-me\nHERMES_DASHBOARD_SESSION_TOKEN=dead-token\n', encoding='utf-8')
+        hermes_mgr._remove_env_keys(env_file, {'HERMES_DASHBOARD_SESSION_TOKEN'})
+        env_after = env_file.read_text(encoding='utf-8')
+        self.assertIn('TIINY_CONTEXT_CHAT_API_KEY=keep-me', env_after)
+        self.assertNotIn('HERMES_DASHBOARD_SESSION_TOKEN', env_after)
+
+        # 3. Reference card reflects local_no_password (127.0.0.1 + SSH tip) vs lan_with_password (LAN URLs)
+        card_local = engine.build_reference_card(linger_enabled=True, docker_info={'status': 'ready'}, web_access_mode='local_no_password')
+        self.assertTrue(card_local['local_only'])
+        self.assertEqual(card_local['webapp']['hostname_url'], 'http://127.0.0.1:9120')
+        self.assertEqual(card_local['tiiny_lab']['hostname_url'], 'http://127.0.0.1:9119/tiiny')
+        self.assertIn('ssh -L 9120:127.0.0.1:9120', card_local['text'])
+
+        card_lan = engine.build_reference_card(linger_enabled=True, docker_info={'status': 'ready'}, web_access_mode='lan_with_password')
+        self.assertFalse(card_lan['local_only'])
+        self.assertNotIn('127.0.0.1:9120', card_lan['webapp']['hostname_url'])
+        self.assertIn('hermes dashboard password', card_lan['text'])
+
+        # 4. Console Stage 2.6 preserves existing auth automatically without prompting; asks 3 options when fresh
+        self.assertEqual(console_ui._stage2_6_web_access_gate({'hermes': {'browser_auth_configured': True}}), 'preserve')
+        self.assertEqual(console_ui._stage2_6_web_access_gate({'hermes': {'browser_auth_configured': False}}, non_interactive=True), 'local_no_password')
+        with mock.patch('builtins.input', return_value='1'):
+            self.assertEqual(console_ui._stage2_6_web_access_gate({'hermes': {'browser_auth_configured': False}}), 'lan_with_password')
+        with mock.patch('builtins.input', return_value='2'):
+            self.assertEqual(console_ui._stage2_6_web_access_gate({'hermes': {'browser_auth_configured': False}}), 'local_no_password')
+        with mock.patch('builtins.input', return_value='3'):
+            self.assertEqual(console_ui._stage2_6_web_access_gate({'hermes': {'browser_auth_configured': False}}), 'local_with_password')
+
+        # 5. Web UI has Stage 2.6 access screen, pulsing terminal-action banner, and still ZERO password inputs
+        self.assertIn('id="scr-access"', web_ui._INDEX_HTML)
+        self.assertIn('id="terminal-action-banner"', web_ui._INDEX_HTML)
+        self.assertIn('SWITCH TO YOUR LAUNCHING TERMINAL NOW', web_ui._INDEX_HTML)
+        self.assertIn('value="lan_with_password"', web_ui._INDEX_HTML)
+        self.assertIn('value="local_no_password"', web_ui._INDEX_HTML)
+        self.assertIn('value="local_with_password"', web_ui._INDEX_HTML)
+        self.assertNotIn('type="password"', web_ui._INDEX_HTML)
 
 
 if __name__ == '__main__':

@@ -296,6 +296,38 @@ def _stage2_5_model_preview_gate(binary: str | None, device_ip: str | None, *, n
     return True
 
 
+def _stage2_6_web_access_gate(snapshot: dict[str, Any], *, non_interactive: bool = False) -> str | None:
+    """Stage 2.6 — Choose how Hermes WebApp (:9120) & Tiiny Lab (:9119/tiiny) will be accessed.
+
+    Returns one of: 'preserve', 'lan_with_password', 'local_no_password', 'local_with_password',
+    or None if the user chose to quit.
+    """
+    if (snapshot.get('hermes') or {}).get('browser_auth_configured'):
+        _ok('Existing Hermes browser authentication detected — keeping your current login & access settings untouched.')
+        return 'preserve'
+
+    if non_interactive:
+        return 'local_no_password'
+
+    _hdr('Stage 2.6 — Hermes WebApp (:9120) & Tiiny Lab (:9119/tiiny) Access Mode')
+    print('Choose how you plan to open Hermes WebApp and Tiiny Lab in your browser:')
+    print(f'  {C_BOLD}[1]{C_RESET} Over local network / LAN from another computer (0.0.0.0) — {C_YELLOW}password REQUIRED{C_RESET} by Hermes')
+    print(f'      {C_DIM}During setup, this terminal will ask you to create a username & password for browser sign-in.{C_RESET}')
+    print(f'  {C_BOLD}[2]{C_RESET} Locally on THIS same computer only (127.0.0.1) — {C_GREEN}NO password{C_RESET}')
+    print(f'      {C_DIM}Direct loopback browser access on this machine (or over SSH port forwarding).{C_RESET}')
+    print(f'  {C_BOLD}[3]{C_RESET} Locally on THIS same computer only (127.0.0.1) — WITH password')
+    print(f'      {C_DIM}Loopback-only access protected by a username & password entered in this terminal.{C_RESET}')
+    choice = _ask_choice('Select access mode (1, 2, or 3; q to cancel)', ['1', '2', '3'], default='1')
+    if choice == 'quit':
+        print('Installation cancelled before making changes.')
+        return None
+    if choice == '1':
+        return 'lan_with_password'
+    if choice == '2':
+        return 'local_no_password'
+    return 'local_with_password'
+
+
 def run_console_wizard(
     release_root: Path,
     journal: engine.StateJournal,
@@ -390,6 +422,7 @@ def run_console_wizard(
         uninstall_scope = 'integration_only'
         cleanup_sandbox = False
         uninstall_docker = False
+        web_access_mode = 'preserve'
         tiiny_binary: str | None = snap['tiiny_cli'].get('binary')
         device_ip: str | None = snap['tiiny_cli'].get('device_ip')
 
@@ -490,6 +523,11 @@ def run_console_wizard(
             if not _stage2_5_model_preview_gate(tiiny_binary, device_ip, non_interactive=non_interactive):
                 return 0
 
+            picked_access = _stage2_6_web_access_gate(snap, non_interactive=non_interactive)
+            if picked_access is None:
+                return 0
+            web_access_mode = picked_access
+
         _hdr(f'Executing Operation: {mode.upper()}')
 
         step_order: list[str] = []
@@ -528,6 +566,7 @@ def run_console_wizard(
             uninstall_scope=uninstall_scope,
             cleanup_sandbox_on_uninstall=cleanup_sandbox,
             uninstall_docker_engine=uninstall_docker,
+            web_access_mode=web_access_mode,
         )
 
         if mode == 'uninstall':
@@ -544,10 +583,17 @@ def run_console_wizard(
         tl = card['tiiny_lab']
         print('\n' + card['text'] + '\n')
         print(f'  {C_BOLD}Quick Clickable Links (Ctrl+Click):{C_RESET}')
-        print(f'    Hermes WebApp : {web_ui._osc8_link(wa["hostname_url"])}  |  {web_ui._osc8_link(wa["ip_url"])}')
-        print(f'    Tiiny Lab UI  : {web_ui._osc8_link(tl["hostname_url"])}  |  {web_ui._osc8_link(tl["ip_url"])}')
+        if card.get('local_only'):
+            print(f'    Hermes WebApp : {web_ui._osc8_link(wa["hostname_url"])}')
+            print(f'    Tiiny Lab UI  : {web_ui._osc8_link(tl["hostname_url"])}')
+        else:
+            print(f'    Hermes WebApp : {web_ui._osc8_link(wa["hostname_url"])}  |  {web_ui._osc8_link(wa["ip_url"])}')
+            print(f'    Tiiny Lab UI  : {web_ui._osc8_link(tl["hostname_url"])}  |  {web_ui._osc8_link(tl["ip_url"])}')
         print(f'    Hermes TUI    : {C_CYAN}hermes{C_RESET}')
-        print(f'    LAN sign-in   : {C_CYAN}hermes dashboard password{C_RESET}  (if browser prompts for login)\n')
+        if not card.get('local_only') or card.get('web_access_mode') == 'local_with_password':
+            print(f'    Change login  : {C_CYAN}hermes dashboard password{C_RESET}\n')
+        else:
+            print('')
         _ok('Installation is COMPLETE and COMMITTED. All services are verified and active.')
         if not non_interactive:
             while True:

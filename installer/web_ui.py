@@ -98,6 +98,20 @@ _INDEX_HTML = r"""<!DOCTYPE html>
   .step { display: flex; justify-content: space-between; align-items: center; padding: 8px 10px; border-bottom: 1px solid #1c2740; font-size: 0.9rem; }
   .step:last-child { border-bottom: none; }
   .model-row { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; border-bottom: 1px solid #1c2740; font-family: ui-monospace, monospace; font-size: 0.84rem; }
+  .access-opt {
+    display: flex; align-items: flex-start; gap: 10px; padding: 11px 13px; margin: 8px 0;
+    border: 1px solid var(--border); border-radius: 9px; background: #0e1524; cursor: pointer;
+    color: var(--text); font-size: 0.9rem;
+  }
+  .access-opt:hover { border-color: #60a5fa; }
+  .access-opt input[type=radio] { margin-top: 3px; accent-color: var(--accent); flex-shrink: 0; }
+  .access-opt .desc { color: var(--muted); font-size: 0.83rem; margin-top: 3px; line-height: 1.4; }
+  .tty-alert {
+    padding: 13px 15px; border-radius: 9px; margin: 0 0 12px;
+    background: rgba(245,158,11,.16); border: 2px solid #f59e0b; color: #fef3c7;
+    font-size: 0.92rem; line-height: 1.45; animation: ttyPulse 1.8s ease-in-out infinite;
+  }
+  @keyframes ttyPulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(245,158,11,.35); } 50% { box-shadow: 0 0 0 6px rgba(245,158,11,0); } }
   .hidden { display: none !important; }
   a { color: #60a5fa; }
 </style>
@@ -302,9 +316,44 @@ tiiny status   # confirm Connected: True and Activated: True</pre>
     <div id="models-summary" class="muted" style="font-size:0.86rem;margin-bottom:4px"></div>
     <div id="models-list-box" class="models-scroll"></div>
     <div class="btn-row">
-      <button class="primary" onclick="startPipeline()">Continue Installation with These Models</button>
+      <button class="primary" onclick="afterModelsPreview()">Continue Installation with These Models</button>
       <button onclick="finishAndStop('Paused so you can download more models in TiinyOS first. Re-run the installer anytime to continue.')">Exit Now to Download More Models First</button>
       <button onclick="backToOverview()">Back</button>
+    </div>
+  </div>
+
+  <!-- SCREEN 2.6: Hermes WebApp & Tiiny Lab Access Mode (only when Hermes has no browser auth yet) -->
+  <div id="scr-access" class="card hidden">
+    <h2>2.6. How Will You Access Hermes WebApp &amp; Tiiny Lab?</h2>
+    <p class="sub" style="margin-bottom:10px">Choose where you plan to open Hermes WebApp (<code>:9120</code>) and Tiiny Lab (<code>:9119/tiiny</code>) in your browser:</p>
+
+    <label class="access-opt">
+      <input type="radio" name="web-access-mode" value="lan_with_password" checked />
+      <div>
+        <div><strong>Over local network / LAN (from another computer — <code>0.0.0.0</code>)</strong> <span class="badge b-warn">Password Required</span></div>
+        <div class="desc">Hermes security policy requires a browser username &amp; password for network access. During the <code>web_auth</code> step, you will be alerted here to enter your username &amp; password safely in the <strong>launching terminal</strong> and press Enter (passwords are NEVER sent over HTTP).</div>
+      </div>
+    </label>
+
+    <label class="access-opt">
+      <input type="radio" name="web-access-mode" value="local_no_password" />
+      <div>
+        <div><strong>Locally on THIS same computer only (<code>127.0.0.1</code>) — No Password</strong> <span class="badge b-ok">Passwordless</span></div>
+        <div class="desc">Best when you open the browser on the same Linux machine (or via SSH port forwarding). No browser login prompt.</div>
+      </div>
+    </label>
+
+    <label class="access-opt">
+      <input type="radio" name="web-access-mode" value="local_with_password" />
+      <div>
+        <div><strong>Locally on THIS same computer only (<code>127.0.0.1</code>) — With Password</strong> <span class="badge b-info">Optional Login</span></div>
+        <div class="desc">Loopback-only access protected by a username &amp; password entered safely in the launching terminal during <code>web_auth</code>.</div>
+      </div>
+    </label>
+
+    <div class="btn-row">
+      <button class="primary" onclick="confirmAccessAndStart()">Start Installation</button>
+      <button onclick="showScreen('scr-models')">Back</button>
     </div>
   </div>
 
@@ -319,6 +368,7 @@ tiiny status   # confirm Connected: True and Activated: True</pre>
       <span class="spinner"></span>
       <span id="progress-banner-text">Starting operation... Live output streams below.</span>
     </div>
+    <div id="terminal-action-banner" class="tty-alert hidden"></div>
     <div id="steps-list"></div>
     <div id="progress-actions" class="btn-row">
       <button id="btn-cancel-job" class="danger" onclick="cancelActiveJob()">Cancel Operation</button>
@@ -354,7 +404,7 @@ tiiny status   # confirm Connected: True and Activated: True</pre>
 
 <script>
 const TOKEN = new URLSearchParams(window.location.search).get("token") || "";
-let STATE = { mode: "install", device_ip: null, snap: null, lastLogs: [], lastCard: null };
+let STATE = { mode: "install", device_ip: null, snap: null, lastLogs: [], lastCard: null, web_access_mode: "preserve" };
 let POLL_TIMER = null;
 
 function api(path, body) {
@@ -382,7 +432,7 @@ function showOk(msg) {
   el.textContent = msg; el.classList.remove("hidden");
 }
 function showScreen(id) {
-  ["scr-overview","scr-uninstall","scr-tiiny","scr-models","scr-progress","scr-done"].forEach(s => {
+  ["scr-overview","scr-uninstall","scr-tiiny","scr-models","scr-access","scr-progress","scr-done"].forEach(s => {
     document.getElementById(s).classList.toggle("hidden", s !== id);
   });
 }
@@ -613,6 +663,7 @@ async function selectMode(mode) {
     return;
   }
   STATE.mode = mode;
+  STATE.web_access_mode = "preserve";
   if (mode === "uninstall") {
     showScreen("scr-uninstall");
     return;
@@ -804,6 +855,23 @@ async function loadModelsPreview() {
   }
 }
 
+function afterModelsPreview() {
+  clearMsg();
+  if (STATE.snap && STATE.snap.hermes && STATE.snap.hermes.browser_auth_configured) {
+    STATE.web_access_mode = "preserve";
+    startPipeline();
+    return;
+  }
+  showScreen("scr-access");
+}
+
+function confirmAccessAndStart() {
+  clearMsg();
+  const picked = document.querySelector('input[name="web-access-mode"]:checked');
+  STATE.web_access_mode = picked ? picked.value : "lan_with_password";
+  startPipeline();
+}
+
 function runUninstall(scope) {
   clearMsg();
   const cleanupSandbox = !!(document.getElementById("chk-cleanup-sandbox") && document.getElementById("chk-cleanup-sandbox").checked);
@@ -852,10 +920,12 @@ async function startPipeline(removeProfiles = false, uninstallScope = "integrati
   const bar = document.getElementById("progress-bar");
   const banner = document.getElementById("progress-banner");
   const bText = document.getElementById("progress-banner-text");
+  const ttyBanner = document.getElementById("terminal-action-banner");
   const elEl = document.getElementById("progress-elapsed");
   const actRow = document.getElementById("progress-actions");
   if (bar) { bar.className = "pbar-fill active"; bar.style.width = "10%"; }
   if (banner) banner.classList.remove("hidden");
+  if (ttyBanner) { ttyBanner.textContent = ""; ttyBanner.classList.add("hidden"); }
   if (bText) bText.textContent = `Starting ${STATE.mode.toUpperCase()}... Live progress and logs stream below.`;
   if (actRow) {
     actRow.innerHTML = `<button id="btn-cancel-job" class="danger" onclick="cancelActiveJob()">Cancel Operation</button>`;
@@ -878,6 +948,7 @@ async function startPipeline(removeProfiles = false, uninstallScope = "integrati
       uninstall_scope: uninstallScope,
       cleanup_sandbox: cleanupSandbox,
       uninstall_docker_engine: uninstallDocker,
+      web_access_mode: STATE.web_access_mode || "preserve",
     });
     if (POLL_TIMER) clearInterval(POLL_TIMER);
     POLL_TIMER = setInterval(pollJob, 1000);
@@ -913,6 +984,15 @@ async function pollJob() {
     }
     if (bText && runningStep && !j.finished) {
       bText.textContent = `Working on [${doneCount + 1}/${total}] ${runningStep.detail} — please keep this tab open while live output streams below.`;
+    }
+    const ttyBanner = document.getElementById("terminal-action-banner");
+    if (ttyBanner) {
+      if (!j.finished && j.terminal_action) {
+        ttyBanner.innerHTML = `<strong>SWITCH TO YOUR LAUNCHING TERMINAL NOW</strong><br/>${j.terminal_action}`;
+        ttyBanner.classList.remove("hidden");
+      } else {
+        ttyBanner.classList.add("hidden");
+      }
     }
 
     const logEl = document.getElementById("live-log");
@@ -956,22 +1036,30 @@ async function pollJob() {
   } catch (e) { showErr(e.message); }
 }
 
+function _renderServiceLinksHtml(card) {
+  const waLinks = card.local_only
+    ? `<a href="${card.webapp.hostname_url}" target="_blank">${card.webapp.hostname_url}</a>`
+    : `<a href="${card.webapp.hostname_url}" target="_blank">${card.webapp.hostname_url}</a><br/><a href="${card.webapp.ip_url}" target="_blank">${card.webapp.ip_url}</a>`;
+  const tlLinks = card.local_only
+    ? `<a href="${card.tiiny_lab.hostname_url}" target="_blank">${card.tiiny_lab.hostname_url}</a>`
+    : `<a href="${card.tiiny_lab.hostname_url}" target="_blank">${card.tiiny_lab.hostname_url}</a><br/><a href="${card.tiiny_lab.ip_url}" target="_blank">${card.tiiny_lab.ip_url}</a>`;
+  return `
+    <div class="stat">
+      <div class="k">Hermes WebApp (Chat &amp; Agents)</div>
+      <div class="v">${waLinks}</div>
+    </div>
+    <div class="stat">
+      <div class="k">Tiiny Lab (Model Parameters &amp; NPU Mode)</div>
+      <div class="v">${tlLinks}</div>
+    </div>`;
+}
+
 function showFinal(result) {
   showScreen("scr-done");
   const card = result.reference_card;
   STATE.lastCard = card;
   document.getElementById("ref-card").textContent = card.text;
-  document.getElementById("final-links").innerHTML = `
-    <div class="stat">
-      <div class="k">Hermes WebApp (Chat &amp; Agents)</div>
-      <div class="v"><a href="${card.webapp.hostname_url}" target="_blank">${card.webapp.hostname_url}</a><br/>
-      <a href="${card.webapp.ip_url}" target="_blank">${card.webapp.ip_url}</a></div>
-    </div>
-    <div class="stat">
-      <div class="k">Tiiny Lab (Model Parameters &amp; NPU Mode)</div>
-      <div class="v"><a href="${card.tiiny_lab.hostname_url}" target="_blank">${card.tiiny_lab.hostname_url}</a><br/>
-      <a href="${card.tiiny_lab.ip_url}" target="_blank">${card.tiiny_lab.ip_url}</a></div>
-    </div>`;
+  document.getElementById("final-links").innerHTML = _renderServiceLinksHtml(card);
 }
 
 async function finishAndStop(msg) {
@@ -980,6 +1068,9 @@ async function finishAndStop(msg) {
   } catch (_) {}
   const card = STATE.lastCard;
   if (card) {
+    const authHint = (card.local_only && card.web_access_mode !== "local_with_password")
+      ? `Mode: Local-only (no password)`
+      : `Change password: <code>hermes dashboard password</code>`;
     document.body.innerHTML = `
       <div class="wrap">
         <div id="global-err" class="alert a-err hidden"></div>
@@ -988,21 +1079,12 @@ async function finishAndStop(msg) {
           <h2>Installer Stopped Cleanly — Your Services Are Running</h2>
           <p style="color:#bbf7d0;margin-top:4px">${msg}</p>
           <div class="grid" style="margin:12px 0">
+            ${_renderServiceLinksHtml(card)}
             <div class="stat">
-              <div class="k">Hermes WebApp (Chat &amp; Agents)</div>
-              <div class="v"><a href="${card.webapp.hostname_url}" target="_blank">${card.webapp.hostname_url}</a><br/>
-              <a href="${card.webapp.ip_url}" target="_blank">${card.webapp.ip_url}</a></div>
-            </div>
-            <div class="stat">
-              <div class="k">Tiiny Lab (Model Parameters &amp; NPU Mode)</div>
-              <div class="v"><a href="${card.tiiny_lab.hostname_url}" target="_blank">${card.tiiny_lab.hostname_url}</a><br/>
-              <a href="${card.tiiny_lab.ip_url}" target="_blank">${card.tiiny_lab.ip_url}</a></div>
-            </div>
-            <div class="stat">
-              <div class="k">Hermes TUI &amp; LAN Sign-In</div>
+              <div class="k">Hermes TUI &amp; Access</div>
               <div class="v" style="font-size:0.86rem;font-weight:400">
                 TUI: <code>hermes</code><br/>
-                LAN login: <code>hermes dashboard password</code>
+                ${authHint}
               </div>
             </div>
           </div>
@@ -1037,7 +1119,7 @@ class WebInstallerSession:
         self.token = secrets.token_hex(16)
         self.lock = threading.Lock()
         self.tiiny_binary: str | None = tiiny_cli.find_tiiny_binary()
-        self.job: dict[str, Any] = {'running': False, 'finished': False, 'mode': None, 'steps': [], 'logs': [], 'result': None, 'error': None}
+        self.job: dict[str, Any] = {'running': False, 'finished': False, 'mode': None, 'steps': [], 'logs': [], 'result': None, 'error': None, 'terminal_action': None}
         self.docker_job: dict[str, Any] = {'running': False, 'finished': False, 'logs': [], 'result': None, 'error': None}
         self.tiiny_login_job: dict[str, Any] = {'running': False, 'finished': False, 'ok': False, 'status': None, 'error': None}
         self.stop_event = threading.Event()
@@ -1046,6 +1128,10 @@ class WebInstallerSession:
     def append_log(self, msg: str) -> None:
         with self.lock:
             self.job['logs'].append(msg)
+
+    def set_terminal_action(self, msg: str | None) -> None:
+        with self.lock:
+            self.job['terminal_action'] = msg
 
     def start_tiiny_login_job(self) -> None:
         b = self.tiiny_binary or tiiny_cli.find_tiiny_binary()
@@ -1118,11 +1204,21 @@ class WebInstallerSession:
         uninstall_scope: str = 'integration_only',
         cleanup_sandbox: bool = False,
         uninstall_docker_engine: bool = False,
+        web_access_mode: str = 'preserve',
     ) -> None:
         with self.lock:
             if self.job['running']:
                 raise RuntimeError('Another operation is already running.')
-            self.job = {'running': True, 'finished': False, 'mode': mode, 'steps': [], 'logs': [], 'result': None, 'error': None}
+            self.job = {
+                'running': True,
+                'finished': False,
+                'mode': mode,
+                'steps': [],
+                'logs': [],
+                'result': None,
+                'error': None,
+                'terminal_action': None,
+            }
 
         def _worker() -> None:
             try:
@@ -1138,6 +1234,8 @@ class WebInstallerSession:
                     uninstall_scope=uninstall_scope,
                     cleanup_sandbox_on_uninstall=cleanup_sandbox,
                     uninstall_docker_engine=uninstall_docker_engine,
+                    web_access_mode=web_access_mode,
+                    on_terminal_prompt=self.set_terminal_action,
                 )
                 with self.lock:
                     self.job['result'] = res
@@ -1146,6 +1244,7 @@ class WebInstallerSession:
                     self.job['error'] = str(exc)
             finally:
                 with self.lock:
+                    self.job['terminal_action'] = None
                     self.job['running'] = False
                     self.job['finished'] = True
 
@@ -1251,6 +1350,10 @@ def make_web_handler(session: WebInstallerSession) -> type[BaseHTTPRequestHandle
                     session.append_log('Cancellation requested by user via Web UI.')
                     self._json(200, {'ok': True})
                 elif path == '/api/run':
+                    raw_access = str(body.get('web_access_mode') or 'preserve')
+                    if raw_access not in ('preserve', 'lan_with_password', 'local_no_password', 'local_with_password'):
+                        self._json(400, {'error': f'Unsupported web_access_mode: {raw_access}'})
+                        return
                     session.start_job(
                         mode=str(body.get('mode') or 'install'),
                         device_ip=body.get('device_ip'),
@@ -1258,6 +1361,7 @@ def make_web_handler(session: WebInstallerSession) -> type[BaseHTTPRequestHandle
                         uninstall_scope=str(body.get('uninstall_scope') or 'integration_only'),
                         cleanup_sandbox=bool(body.get('cleanup_sandbox', False)),
                         uninstall_docker_engine=bool(body.get('uninstall_docker_engine', False)),
+                        web_access_mode=raw_access,
                     )
                     self._json(200, {'ok': True})
                 elif path == '/api/finish':
@@ -1425,13 +1529,21 @@ def run_web_wizard(release_root: Path, journal: engine.StateJournal, *, preferre
 
     st = journal.load()
     if st.status == 'COMMITTED_COMPLETE':
-        wa = build_service_urls(9120)
-        tl = build_service_urls(9119, path='/tiiny')
+        card = engine.build_reference_card(web_access_mode=st.web_access_mode or 'preserve')
+        wa = card['webapp']
+        tl = card['tiiny_lab']
         print('\n[OK] Installation is complete and active — web installer stopped cleanly.')
-        print(f'  Hermes WebApp : {_osc8_link(wa["hostname_url"])}  |  {_osc8_link(wa["ip_url"])}')
-        print(f'  Tiiny Lab UI  : {_osc8_link(tl["hostname_url"])}  |  {_osc8_link(tl["ip_url"])}')
+        if card.get('local_only'):
+            print(f'  Hermes WebApp : {_osc8_link(wa["hostname_url"])}')
+            print(f'  Tiiny Lab UI  : {_osc8_link(tl["hostname_url"])}')
+        else:
+            print(f'  Hermes WebApp : {_osc8_link(wa["hostname_url"])}  |  {_osc8_link(wa["ip_url"])}')
+            print(f'  Tiiny Lab UI  : {_osc8_link(tl["hostname_url"])}  |  {_osc8_link(tl["ip_url"])}')
         print('  Hermes TUI    : hermes')
-        print('  LAN sign-in   : hermes dashboard password  (if browser prompts for login)\n')
+        if not card.get('local_only') or card.get('web_access_mode') == 'local_with_password':
+            print('  Change login  : hermes dashboard password\n')
+        else:
+            print('')
         return 0
     if st.status == 'UNINSTALLED':
         print('[OK] Uninstallation complete — web installer stopped cleanly.')

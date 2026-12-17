@@ -39,6 +39,7 @@ class InstallState:
     error: str | None = None
     docker_installed_by_installer: bool = False
     sandbox_image_pulled_by_installer: bool = False
+    web_access_mode: str | None = None
     updated_at: float = field(default_factory=time.time)
 
     def to_dict(self) -> dict[str, Any]:
@@ -52,6 +53,7 @@ class InstallState:
             'error': self.error,
             'docker_installed_by_installer': self.docker_installed_by_installer,
             'sandbox_image_pulled_by_installer': self.sandbox_image_pulled_by_installer,
+            'web_access_mode': self.web_access_mode,
             'updated_at': self.updated_at,
         }
 
@@ -67,6 +69,7 @@ class InstallState:
             error=raw.get('error'),
             docker_installed_by_installer=bool(raw.get('docker_installed_by_installer', False)),
             sandbox_image_pulled_by_installer=bool(raw.get('sandbox_image_pulled_by_installer', False)),
+            web_access_mode=raw.get('web_access_mode'),
             updated_at=float(raw.get('updated_at', time.time())),
         )
 
@@ -252,6 +255,7 @@ def inspect_host(journal: StateJournal) -> dict[str, Any]:
         'hermes': {
             'binary': hermes_bin,
             **hermes_info,
+            'browser_auth_configured': hermes_mgr.is_hermes_browser_auth_configured(hhome),
             'gateway_active': hermes_mgr.service_is_active('hermes-gateway.service'),
             'dashboard_active': hermes_mgr.service_is_active('hermes-dashboard.service'),
         },
@@ -267,32 +271,86 @@ def inspect_host(journal: StateJournal) -> dict[str, Any]:
     }
 
 
-def build_reference_card(*, linger_enabled: bool | None = True, docker_info: dict[str, Any] | None = None) -> dict[str, Any]:
+def build_reference_card(
+    *,
+    linger_enabled: bool | None = True,
+    docker_info: dict[str, Any] | None = None,
+    web_access_mode: str = 'lan_with_password',
+) -> dict[str, Any]:
     """Build the final copyable English reference card with URLs and the Hermes update memo."""
-    webapp = build_service_urls(9120)
-    tiiny_lab = build_service_urls(9119, path='/tiiny')
+    local_only = web_access_mode in ('local_no_password', 'local_with_password') or (
+        web_access_mode == 'preserve' and not hermes_mgr.is_hermes_browser_auth_configured()
+    )
+    if local_only:
+        webapp = {
+            'hostname_url': 'http://127.0.0.1:9120',
+            'ip_url': 'http://127.0.0.1:9120',
+            'host': '127.0.0.1',
+            'lan_ip': '127.0.0.1',
+        }
+        tiiny_lab = {
+            'hostname_url': 'http://127.0.0.1:9119/tiiny',
+            'ip_url': 'http://127.0.0.1:9119/tiiny',
+            'host': '127.0.0.1',
+            'lan_ip': '127.0.0.1',
+        }
+    else:
+        webapp = build_service_urls(9120)
+        tiiny_lab = build_service_urls(9119, path='/tiiny')
     user = os.environ.get('USER') or Path.home().name
+    lan_sample = build_service_urls(9120)
 
     lines = [
         '====================================================================',
         '  HERMES + TIINY POCKET LAB — QUICK REFERENCE & UPDATE GUIDE',
         '====================================================================',
         '',
-        '1. HERMES WEBAPP (Chat, Agents & Workflows):',
-        f'   - Hostname URL : {webapp["hostname_url"]}',
-        f'   - LAN IP URL   : {webapp["ip_url"]}',
-        '',
-        '2. TIINY LAB CONTROL PANEL (Per-Model Parameters & NPU Residency Mode):',
-        f'   - Hostname URL : {tiiny_lab["hostname_url"]}',
-        f'   - LAN IP URL   : {tiiny_lab["ip_url"]}',
-        '   Use this page to tune sampling/Thinking profiles (e.g., Qwen4 anti-loop),',
-        '   switch between Multi-Model Fit (default) and Single-Model Only mode,',
-        '   and sync models after adding/removing models on TiinyOS.',
-        '',
-        '   LAN SIGN-IN NOTE (Hermes v1.0.6+):',
-        '   When accessing WebApp/Dashboard over LAN, set your login once in terminal:',
-        '     hermes dashboard password   (or: hermes auth add nous)',
-        '     systemctl --user restart hermes-gateway.service hermes-dashboard.service',
+    ]
+    if local_only:
+        auth_desc = (
+            'Local-only WITH password (sign in with the username/password you set)'
+            if web_access_mode == 'local_with_password'
+            else 'Local-only WITHOUT password (127.0.0.1 loopback only)'
+        )
+        lines.extend([
+            f'ACCESS MODE: {auth_desc}',
+            '',
+            '1. HERMES WEBAPP (Chat, Agents & Workflows — open on THIS computer):',
+            f'   - Local URL    : {webapp["hostname_url"]}',
+            '',
+            '2. TIINY LAB CONTROL PANEL (Per-Model Parameters & NPU Residency Mode):',
+            f'   - Local URL    : {tiiny_lab["hostname_url"]}',
+            '   Use this page to tune sampling/Thinking profiles (e.g., Qwen4 anti-loop),',
+            '   switch between Multi-Model Fit (default) and Single-Model Only mode,',
+            '   and sync models after adding/removing models on TiinyOS.',
+            '',
+            '   REMOTE ACCESS TIP (from another computer via SSH tunnel, no password needed):',
+            f'     ssh -L 9120:127.0.0.1:9120 -L 9119:127.0.0.1:9119 {user}@{lan_sample["lan_ip"]}',
+            '   Or to enable direct LAN access with password later, re-run `./install.sh` (Repair).',
+        ])
+    else:
+        lines.extend([
+            'ACCESS MODE: Local network / LAN enabled (0.0.0.0 — sign in with your Hermes username & password)',
+            '',
+            '1. HERMES WEBAPP (Chat, Agents & Workflows):',
+            f'   - Hostname URL : {webapp["hostname_url"]}',
+            f'   - LAN IP URL   : {webapp["ip_url"]}',
+            '',
+            '2. TIINY LAB CONTROL PANEL (Per-Model Parameters & NPU Residency Mode):',
+            f'   - Hostname URL : {tiiny_lab["hostname_url"]}',
+            f'   - LAN IP URL   : {tiiny_lab["ip_url"]}',
+            '   Use this page to tune sampling/Thinking profiles (e.g., Qwen4 anti-loop),',
+            '   switch between Multi-Model Fit (default) and Single-Model Only mode,',
+            '   and sync models after adding/removing models on TiinyOS.',
+            '',
+            '   WEB SIGN-IN:',
+            '   Sign in with the Hermes username & password configured during setup.',
+            '   To change or reset your password anytime in terminal:',
+            '     hermes dashboard password',
+            '     systemctl --user restart hermes-gateway.service hermes-dashboard.service',
+        ])
+
+    lines.extend([
         '',
         '3. HERMES TUI (Terminal UI):',
         '   Run `hermes` directly in your terminal to open the interactive TUI.',
@@ -314,7 +372,7 @@ def build_reference_card(*, linger_enabled: bool | None = True, docker_info: dic
         '   - Sync deleted/added models  : hermes tiiny sync --apply',
         '   - Switch NPU residency mode  : hermes tiiny mode multi_fit | single_model',
         '   - Re-run installer/updater   : ./install.sh',
-    ]
+    ])
     if linger_enabled is False:
         lines.extend([
             '',
@@ -347,6 +405,8 @@ def build_reference_card(*, linger_enabled: bool | None = True, docker_info: dic
     return {
         'webapp': webapp,
         'tiiny_lab': tiiny_lab,
+        'local_only': local_only,
+        'web_access_mode': web_access_mode,
         'update_command': 'hermes update',
         'text': '\n'.join(lines),
     }
@@ -365,6 +425,8 @@ def execute_install_pipeline(
     uninstall_scope: str = 'integration_only',
     cleanup_sandbox_on_uninstall: bool = False,
     uninstall_docker_engine: bool = False,
+    web_access_mode: str = 'preserve',
+    on_terminal_prompt: Callable[[str | None], None] | None = None,
 ) -> dict[str, Any]:
     """Execute stages 3..7 (or uninstall) atomically, updating durable state.json at each boundary."""
     hermes_mgr.reset_cancel()
@@ -374,6 +436,8 @@ def execute_install_pipeline(
     state.error = None
     if device_ip:
         state.device_ip = device_ip
+    if mode != 'uninstall':
+        state.web_access_mode = web_access_mode
     journal.save(state)
 
     if mode == 'uninstall':
@@ -424,37 +488,71 @@ def execute_install_pipeline(
             on_step('uninstall', 'failed', str(exc))
             raise
 
+    needs_web_auth = (
+        web_access_mode in ('lan_with_password', 'local_with_password')
+        and not hermes_mgr.is_hermes_browser_auth_configured()
+    )
     steps_plan = [
         ('hermes', 'Hermes Agent, WebApp, Dashboard & TUI'),
+    ]
+    if needs_web_auth:
+        steps_plan.append(('web_auth', 'Hermes WebApp & Tiiny Lab Sign-In (Terminal Prompt)'))
+    steps_plan.extend([
         ('gateway', 'Local Tiiny Gateway (127.0.0.1:8767)'),
         ('plugins', 'Hermes-Tiiny Plugins (tiiny-integration & image_gen/tiiny)'),
         ('config', 'Safe Configuration & Dynamic Model Sync'),
         ('verify', 'Final Live Health & Zero-Core-Patch Verification'),
-    ]
+    ])
+    step_desc = dict(steps_plan)
     # Pre-register all steps as pending so Web & Console UIs display the full roadmap immediately
     for sid, sdesc in steps_plan:
         on_step(sid, 'pending', sdesc)
 
-    summary: dict[str, Any] = {'mode': mode, 'device_ip': device_ip}
+    summary: dict[str, Any] = {'mode': mode, 'device_ip': device_ip, 'web_access_mode': web_access_mode}
     try:
-        # Stage 3: Hermes Agent + WebApp + Dashboard + TUI
+        # Stage 3: Hermes Agent install/update
         state.current_step = 'hermes'
         journal.save(state)
-        on_step('hermes', 'running', steps_plan[0][1])
+        on_step('hermes', 'running', step_desc['hermes'])
         h_res = hermes_mgr.ensure_hermes_installed_and_updated(log, force_update=(mode in ('install', 'update', 'repair')))
         hermes_bin = h_res['binary']
-        svc_res = hermes_mgr.ensure_hermes_webapp_and_dashboard(hermes_bin, log)
         summary['hermes'] = h_res
-        summary['hermes_services'] = svc_res
-        if 'hermes' not in state.completed_steps:
-            state.completed_steps.append('hermes')
-        journal.save(state)
-        on_step('hermes', 'done', f'Hermes v{h_res.get("version") or "ok"} + WebApp/Dashboard/TUI ready')
+
+        if needs_web_auth:
+            if 'hermes' not in state.completed_steps:
+                state.completed_steps.append('hermes')
+            journal.save(state)
+            on_step('hermes', 'done', f'Hermes v{h_res.get("version") or "ok"} installed')
+
+            # Stage 3.5: Run `hermes dashboard password` in `/dev/tty` BEFORE starting hermes-dashboard on 0.0.0.0!
+            state.current_step = 'web_auth'
+            journal.save(state)
+            on_step('web_auth', 'running', 'ACTION REQUIRED IN TERMINAL: Enter your Hermes web username & password in the launching terminal...')
+            auth_res = hermes_mgr.configure_hermes_web_password_in_tty(
+                hermes_bin,
+                log,
+                on_terminal_prompt=on_terminal_prompt,
+            )
+            summary['web_auth'] = auth_res
+            on_step('web_auth', 'running', 'Starting Hermes WebApp (:9120) & Dashboard (:9119) services...')
+            svc_res = hermes_mgr.ensure_hermes_webapp_and_dashboard(hermes_bin, log, web_access_mode=web_access_mode)
+            summary['hermes_services'] = svc_res
+            if 'web_auth' not in state.completed_steps:
+                state.completed_steps.append('web_auth')
+            journal.save(state)
+            on_step('web_auth', 'done', f'Hermes web login configured ({auth_res.get("username") or auth_res.get("action")}) & WebApp/Dashboard ready')
+        else:
+            svc_res = hermes_mgr.ensure_hermes_webapp_and_dashboard(hermes_bin, log, web_access_mode=web_access_mode)
+            summary['hermes_services'] = svc_res
+            if 'hermes' not in state.completed_steps:
+                state.completed_steps.append('hermes')
+            journal.save(state)
+            on_step('hermes', 'done', f'Hermes v{h_res.get("version") or "ok"} + WebApp/Dashboard/TUI ready')
 
         # Stage 4: Local Tiiny Gateway
         state.current_step = 'gateway'
         journal.save(state)
-        on_step('gateway', 'running', steps_plan[1][1])
+        on_step('gateway', 'running', step_desc['gateway'])
         api_key = tiiny_cli.fetch_tiiny_api_key(tiiny_binary)
         gw_res = hermes_mgr.ensure_tiiny_gateway(
             release_root,
@@ -472,7 +570,7 @@ def execute_install_pipeline(
         # Stage 5: Plugins
         state.current_step = 'plugins'
         journal.save(state)
-        on_step('plugins', 'running', steps_plan[2][1])
+        on_step('plugins', 'running', step_desc['plugins'])
         pl_res = hermes_mgr.install_plugins_atomic(release_root, hermes_bin, log)
         summary['plugins'] = pl_res
         if 'plugins' not in state.completed_steps:
@@ -483,8 +581,8 @@ def execute_install_pipeline(
         # Stage 6: Safe config & live model sync
         state.current_step = 'config'
         journal.save(state)
-        on_step('config', 'running', steps_plan[3][1])
-        cfg_res = hermes_mgr.configure_hermes_for_tiiny(hermes_bin, log)
+        on_step('config', 'running', step_desc['config'])
+        cfg_res = hermes_mgr.configure_hermes_for_tiiny(hermes_bin, log, web_access_mode=web_access_mode)
         summary['config'] = cfg_res
         if 'config' not in state.completed_steps:
             state.completed_steps.append('config')
@@ -494,7 +592,7 @@ def execute_install_pipeline(
         # Stage 7: Restart, live verification & atomic COMMITTED_COMPLETE
         state.current_step = 'verify'
         journal.save(state)
-        on_step('verify', 'running', steps_plan[4][1])
+        on_step('verify', 'running', step_desc['verify'])
         ver_res = hermes_mgr.restart_and_verify_stack(hermes_bin, log)
         summary['verification'] = ver_res
         if 'verify' not in state.completed_steps:
@@ -508,6 +606,7 @@ def execute_install_pipeline(
         summary['reference_card'] = build_reference_card(
             linger_enabled=check_linger_enabled(),
             docker_info=check_docker_status(),
+            web_access_mode=web_access_mode,
         )
         summary['ok'] = True
         return summary

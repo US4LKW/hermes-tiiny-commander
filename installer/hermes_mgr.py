@@ -267,31 +267,147 @@ def service_is_active(unit: str) -> bool:
     return rc == 0 and out.strip() == 'active'
 
 
-def _ensure_dashboard_session_token(hhome: Path) -> None:
-    """Provision a 0600 HERMES_DASHBOARD_SESSION_TOKEN in ~/.hermes/.env if missing (required by Hermes v1.0.6+ for 0.0.0.0 bind)."""
-    env_path = hhome / '.env'
-    if env_path.is_file():
-        for line in env_path.read_text(encoding='utf-8', errors='ignore').splitlines():
-            if line.startswith('HERMES_DASHBOARD_SESSION_TOKEN=') and line.split('=', 1)[1].strip():
-                return
-    _upsert_env_file(env_path, {'HERMES_DASHBOARD_SESSION_TOKEN': secrets.token_hex(24)})
+def is_hermes_browser_auth_configured(hhome: Path | None = None) -> bool:
+    """Return True if Hermes config.yaml already has browser sign-in configured (basic_auth or oauth)."""
+    home_dir = hhome or hermes_home()
+    cfg = home_dir / 'config.yaml'
+    if not cfg.is_file():
+        return False
+    try:
+        text = cfg.read_text(encoding='utf-8', errors='ignore')
+    except OSError:
+        return False
+    # Fast stdlib check (works without PyYAML too)
+    if re.search(r'^\s*password_hash\s*:\s*["\']?scrypt\$', text, re.M):
+        return True
+    if re.search(r'^\s*password_hash\s*:\s*["\']?[^"\'\s#]{16,}', text, re.M):
+        return True
+    if re.search(r'^\s*client_id\s*:\s*["\']?agent:[^\s"\'#]+', text, re.M):
+        return True
+    return False
 
 
-def _ensure_fallback_dashboard_unit(binary: str, log: LogFn) -> None:
-    """Create a clean user systemd unit for Hermes Dashboard (:9119) if not already installed."""
+def _remove_env_keys(env_path: Path, keys: set[str]) -> None:
+    """Safely remove specific env keys from ~/.hermes/.env (atomic 0600 replace)."""
+    if not env_path.is_file():
+        return
+    lines = env_path.read_text(encoding='utf-8', errors='ignore').splitlines()
+    filtered = [ln for ln in lines if not any(ln.startswith(f'{k}=') for k in keys)]
+    if len(filtered) == len(lines):
+        return
+    tmp = env_path.with_name(f'.env.installer.{os.getpid()}.tmp')
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, ('\n'.join(filtered) + ('\n' if filtered else '')).encode('utf-8'))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, env_path)
+    os.chmod(env_path, 0o600)
+
+
+def configure_hermes_web_password_in_tty(
+    binary: str,
+    log: LogFn,
+    *,
+    on_terminal_prompt: Callable[[str | None], None] | None = None,
+) -> dict[str, Any]:
+    """Run official `hermes dashboard password` interactively in `/dev/tty` (never over HTTP).
+
+    Sets ONE shared browser username/password (scrypt hash in config.yaml -> dashboard.basic_auth)
+    for BOTH Hermes WebApp (:9120) and Tiiny Lab (:9119/tiiny), and removes any leftover
+    HERMES_DASHBOARD_SESSION_TOKEN so normal browser sign-in works cleanly.
+    """
+    hhome = hermes_home()
+    if is_hermes_browser_auth_configured(hhome):
+        log('Existing Hermes browser authentication detected in config.yaml — preserving untouched.')
+        _remove_env_keys(hhome / '.env', {'HERMES_DASHBOARD_SESSION_TOKEN'})
+        return {'action': 'preserved'}
+
+    if not os.path.exists('/dev/tty'):
+        raise RuntimeError(
+            'No interactive /dev/tty attached to set Hermes WebApp password. '
+            'Run `hermes dashboard password` in your terminal and restart services.'
+        )
+
+    notice = (
+        'ACTION REQUIRED IN YOUR TERMINAL: Please enter your new Hermes WebApp (:9120) & '
+        'Tiiny Lab (:9119/tiiny) username and password in the launching terminal now, '
+        'then press Enter to continue installation.'
+    )
+    if on_terminal_prompt:
+        on_terminal_prompt(notice)
+    log(notice)
+
+    docker_mgr.TTY_SUDO_ACTIVE.set()
+    try:
+        with open('/dev/tty', 'r', encoding='utf-8') as tty_in_txt, open('/dev/tty', 'w', encoding='utf-8') as tty_out_txt:
+            tty_out_txt.write('\n====================================================================\n')
+            tty_out_txt.write('  TERMINAL ACTION REQUIRED: Set Hermes WebApp & Tiiny Lab Login\n')
+            tty_out_txt.write('  This username & password unlocks BOTH WebApp (:9120) and\n')
+            tty_out_txt.write('  Tiiny Lab (:9119/tiiny) in your browser.\n')
+            tty_out_txt.write('  (Stored only as an scrypt hash — never sent over HTTP.)\n')
+            tty_out_txt.write('====================================================================\n')
+            tty_out_txt.write('Enter Hermes web login username [admin]: ')
+            tty_out_txt.flush()
+            user_line = tty_in_txt.readline()
+            username = (user_line.strip() if user_line else '') or 'admin'
+
+        env = dict(os.environ)
+        home = str(Path.home())
+        env['PATH'] = f'{home}/.local/tiiny/bin:{home}/.local/bin:{home}/.tiiny/bin:/usr/local/bin:' + env.get('PATH', '')
+        env['HERMES_HOME'] = str(hhome)
+
+        with open('/dev/tty', 'rb', buffering=0) as tty_in, open('/dev/tty', 'wb', buffering=0) as tty_out:
+            proc = subprocess.run(
+                [binary, 'dashboard', 'password', '--username', username],
+                stdin=tty_in,
+                stdout=tty_out,
+                stderr=tty_out,
+                env=env,
+            )
+            rc = proc.returncode
+        if rc != 0:
+            raise RuntimeError(f'`hermes dashboard password` exited with code {rc}. Please retry to set your Hermes web password.')
+    finally:
+        docker_mgr.TTY_SUDO_ACTIVE.clear()
+        if on_terminal_prompt:
+            on_terminal_prompt(None)
+
+    _remove_env_keys(hhome / '.env', {'HERMES_DASHBOARD_SESSION_TOKEN'})
+    log(f'Hermes browser login configured for user `{username}` (applies to both WebApp :9120 and Tiiny Lab :9119/tiiny).')
+    return {'action': 'configured', 'username': username}
+
+
+def _resolve_bind_host(web_access_mode: str, hhome: Path) -> str:
+    if web_access_mode == 'lan_with_password':
+        return '0.0.0.0'
+    if web_access_mode in ('local_no_password', 'local_with_password'):
+        return '127.0.0.1'
+    # preserve: default to 0.0.0.0 only if browser auth is already configured, else safe 127.0.0.1
+    return '0.0.0.0' if is_hermes_browser_auth_configured(hhome) else '127.0.0.1'
+
+
+def _ensure_fallback_dashboard_unit(
+    binary: str,
+    log: LogFn,
+    *,
+    bind_host: str = '127.0.0.1',
+    overwrite_existing: bool = False,
+) -> None:
+    """Create (or update bind host of) a clean user systemd unit for Hermes Dashboard (:9119)."""
     unit_dir = Path.home() / '.config/systemd/user'
     unit_dir.mkdir(parents=True, exist_ok=True)
     unit_path = unit_dir / 'hermes-dashboard.service'
-    if unit_path.is_file():
+    if unit_path.is_file() and not overwrite_existing:
         return
     hhome = hermes_home()
-    _ensure_dashboard_session_token(hhome)
     # Inspect `hermes dashboard --help` to pass only supported flags
     _, hout, herr = _run([binary, 'dashboard', '--help'], timeout_s=15.0)
     htext = (hout + '\n' + herr).lower()
     args = [binary, 'dashboard']
     if '--host' in htext:
-        args.extend(['--host', '0.0.0.0'])
+        args.extend(['--host', bind_host])
     if '--port' in htext:
         args.extend(['--port', '9119'])
     if '--no-open' in htext:
@@ -321,14 +437,16 @@ WantedBy=default.target
     tmp.write_text(unit_body, encoding='utf-8')
     os.chmod(tmp, 0o644)
     os.replace(tmp, unit_path)
-    log(f'Created user systemd unit `hermes-dashboard.service` ({exec_cmd}) so Tiiny Lab (:9119/tiiny) is ready.')
+    log(f'Configured user systemd unit `hermes-dashboard.service` ({exec_cmd}) for Tiiny Lab (:9119/tiiny).')
 
 
-def ensure_hermes_webapp_and_dashboard(binary: str, log: LogFn) -> dict[str, Any]:
+def ensure_hermes_webapp_and_dashboard(binary: str, log: LogFn, *, web_access_mode: str = 'preserve') -> dict[str, Any]:
     """Ensure Hermes Gateway (WebApp :9120), Web Dashboard (:9119), and TUI are ready (strictly non-interactive)."""
     results: dict[str, Any] = {}
     hhome = hermes_home()
-    _ensure_dashboard_session_token(hhome)
+    # Ensure no leftover deployment session token forces TOKEN-GATED DASHBOARD mode
+    _remove_env_keys(hhome / '.env', {'HERMES_DASHBOARD_SESSION_TOKEN'})
+    bind_host = _resolve_bind_host(web_access_mode, hhome)
 
     # 0. Build Hermes WebApp bundle (:9120) if missing so `hermes-gateway.service` can serve WebApp immediately
     webapp_dist = hhome / 'hermes-agent/apps/desktop/dist-webapp'
@@ -360,11 +478,14 @@ def ensure_hermes_webapp_and_dashboard(binary: str, log: LogFn) -> dict[str, Any
     log(f'  hermes-gateway.service: {results["hermes-gateway.service"]}')
 
     # 2. Hermes Web Dashboard (:9119, hosts Tiiny Lab UI)
-    if not service_is_active('hermes-dashboard.service'):
-        log('Enabling/starting `hermes-dashboard.service` (Tiiny Lab control panel on :9119)...')
-        _ensure_fallback_dashboard_unit(binary, log)
+    overwrite_dash = web_access_mode in ('lan_with_password', 'local_no_password', 'local_with_password')
+    if overwrite_dash or not service_is_active('hermes-dashboard.service'):
+        log(f'Configuring `hermes-dashboard.service` on {bind_host}:9119 (Tiiny Lab control panel)...')
+        _ensure_fallback_dashboard_unit(binary, log, bind_host=bind_host, overwrite_existing=overwrite_dash)
         _systemctl_user(['daemon-reload'])
         _systemctl_user(['enable', '--now', 'hermes-dashboard.service'])
+        if overwrite_dash:
+            _systemctl_user(['restart', 'hermes-dashboard.service'])
         time.sleep(2.0)
     results['hermes-dashboard.service'] = 'active' if service_is_active('hermes-dashboard.service') else 'inactive'
     log(f'  hermes-dashboard.service: {results["hermes-dashboard.service"]}')
@@ -611,11 +732,17 @@ def _choose_optimal_default_tiiny_model(hhome: Path) -> tuple[str | None, list[s
     return chat_ids[0], chat_ids
 
 
-def configure_hermes_for_tiiny(binary: str, log: LogFn) -> dict[str, Any]:
+def configure_hermes_for_tiiny(binary: str, log: LogFn, *, web_access_mode: str = 'preserve') -> dict[str, Any]:
     """Safely configure config.yaml under config.yaml.lock with 0600 backup, sync live models & Qwen4 preset."""
     hhome = hermes_home()
     cfg_path = hhome / 'config.yaml'
     lock_path = hhome / 'config.yaml.lock'
+
+    explicit_host = ''
+    if web_access_mode == 'lan_with_password':
+        explicit_host = '0.0.0.0'
+    elif web_access_mode in ('local_no_password', 'local_with_password'):
+        explicit_host = '127.0.0.1'
 
     optimal_default, live_chat_ids = _choose_optimal_default_tiiny_model(hhome)
     if optimal_default:
@@ -634,6 +761,7 @@ cfg_path = Path(sys.argv[1])
 lock_path = Path(sys.argv[2])
 optimal_default = sys.argv[3] or None
 live_chat_ids = set(json.loads(sys.argv[4])) if sys.argv[4] else set()
+explicit_host = sys.argv[5] or ''
 cfg_path.parent.mkdir(parents=True, exist_ok=True)
 
 lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
@@ -671,8 +799,11 @@ try:
     data['image_gen'] = ig
 
     webapp = data.get('webapp') if isinstance(data.get('webapp'), dict) else {}
-    webapp.setdefault('enabled', True)
-    webapp.setdefault('host', '0.0.0.0')
+    webapp['enabled'] = True
+    if explicit_host:
+        webapp['host'] = explicit_host
+    else:
+        webapp.setdefault('host', '127.0.0.1')
     webapp.setdefault('port', 9120)
     data['webapp'] = webapp
 
@@ -695,13 +826,13 @@ try:
     finally:
         os.close(fd)
     os.replace(tmp, cfg_path)
-    print(json.dumps({'ok': True, 'config_path': str(cfg_path), 'default_model': model.get('default')}))
+    print(json.dumps({'ok': True, 'config_path': str(cfg_path), 'default_model': model.get('default'), 'webapp_host': webapp.get('host')}))
 finally:
     fcntl.flock(lfd, fcntl.LOCK_UN)
     os.close(lfd)
 '''
     rc, out, err = _run(
-        [py_exe, '-c', py_script, str(cfg_path), str(lock_path), optimal_default or '', json.dumps(live_chat_ids)],
+        [py_exe, '-c', py_script, str(cfg_path), str(lock_path), optimal_default or '', json.dumps(live_chat_ids), explicit_host],
         timeout_s=30.0,
     )
     if rc != 0:
