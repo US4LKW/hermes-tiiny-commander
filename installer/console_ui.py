@@ -493,6 +493,11 @@ def run_console_wizard(
         _hdr(f'Executing Operation: {mode.upper()}')
 
         step_order: list[str] = []
+        captured_logs: list[str] = []
+
+        def _log_and_capture(msg: str) -> None:
+            captured_logs.append(msg)
+            _info(msg)
 
         def on_step(step_id: str, status: str, detail: str) -> None:
             if step_id not in step_order:
@@ -502,10 +507,13 @@ def run_console_wizard(
             if status == 'pending':
                 return
             if status == 'running':
+                captured_logs.append(f'[RUN {idx}/{tot}] [{step_id}] {detail}')
                 print(f'\n{C_CYAN}[RUN {idx}/{tot}]{C_RESET} [{step_id}] {detail}', flush=True)
             elif status == 'done':
+                captured_logs.append(f'[OK {idx}/{tot}] [{step_id}] {detail}')
                 _ok(f'[{idx}/{tot} {step_id}] {detail}')
             elif status == 'failed':
+                captured_logs.append(f'[ERR {idx}/{tot}] [{step_id}] {detail}')
                 _err(f'[{idx}/{tot} {step_id}] {detail}')
 
         result = engine.execute_install_pipeline(
@@ -514,7 +522,7 @@ def run_console_wizard(
             mode=mode,
             device_ip=device_ip,
             tiiny_binary=tiiny_binary,
-            log=_info,
+            log=_log_and_capture,
             on_step=on_step,
             remove_profiles_on_uninstall=remove_profiles,
             uninstall_scope=uninstall_scope,
@@ -538,7 +546,7 @@ def run_console_wizard(
             while True:
                 try:
                     done_in = input(
-                        f'{C_BOLD}Type [c] + Enter to copy the Reference Card to clipboard, or press [Enter] to finish and exit: {C_RESET}'
+                        f'{C_BOLD}[c] Copy Reference Card | [l] Copy Full Log | [a] Copy Card + Log | [Enter] Finish & exit: {C_RESET}'
                     ).strip().lower()
                 except (KeyboardInterrupt, EOFError):
                     print(f'\n{C_GREEN}[OK]{C_RESET} Installation is already complete and active — safe exit.')
@@ -546,6 +554,15 @@ def run_console_wizard(
                 if done_in in ('c', 'copy'):
                     dest = web_ui._copy_to_clipboard(card['text'])
                     _ok(f'Reference Card sent to {dest}.')
+                    continue
+                if done_in in ('l', 'log'):
+                    dest = web_ui._copy_to_clipboard('\n'.join(captured_logs))
+                    _ok(f'Full Installation Log sent to {dest}.')
+                    continue
+                if done_in in ('a', 'all'):
+                    combined = card['text'] + '\n\n================ FULL INSTALLATION LOG ================\n' + '\n'.join(captured_logs) + '\n'
+                    dest = web_ui._copy_to_clipboard(combined)
+                    _ok(f'Reference Card + Full Installation Log sent to {dest}.')
                     continue
                 break
         return 0

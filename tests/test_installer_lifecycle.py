@@ -694,6 +694,10 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertIn('id="progress-banner"', web_ui._INDEX_HTML)
         self.assertIn('id="btn-cancel-job"', web_ui._INDEX_HTML)
         self.assertIn('/api/cancel', web_ui._INDEX_HTML)
+        self.assertIn('class="refbox"', web_ui._INDEX_HTML)
+        self.assertIn('document.execCommand("copy")', web_ui._INDEX_HTML)
+        self.assertIn('copyReferenceAndLog()', web_ui._INDEX_HTML)
+        self.assertIn('copyInstallLog()', web_ui._INDEX_HTML)
 
         # 3. Real cancellation interrupts a running streaming subprocess promptly
         hermes_mgr.reset_cancel()

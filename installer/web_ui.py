@@ -94,6 +94,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
   .a-ok { background: rgba(34,197,94,.12); border: 1px solid rgba(34,197,94,.4); color: #bbf7d0; }
   pre { background: #070b14; border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow-x: auto; font-size: 0.83rem; line-height: 1.45; white-space: pre-wrap; }
   .logbox { max-height: 26vh; min-height: 120px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .refbox { max-height: 24vh; min-height: 110px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   .step { display: flex; justify-content: space-between; align-items: center; padding: 8px 10px; border-bottom: 1px solid #1c2740; font-size: 0.9rem; }
   .step:last-child { border-bottom: none; }
   .model-row { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; border-bottom: 1px solid #1c2740; font-family: ui-monospace, monospace; font-size: 0.84rem; }
@@ -322,27 +323,30 @@ tiiny status   # confirm Connected: True and Activated: True</pre>
     <div id="progress-actions" class="btn-row">
       <button id="btn-cancel-job" class="danger" onclick="cancelActiveJob()">Cancel Operation</button>
     </div>
-    <h2 style="margin-top:14px">Live Output</h2>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-top:14px">
+      <h2 style="margin:0">Live Output</h2>
+      <button style="padding:5px 10px;font-size:0.82rem" onclick="copyInstallLog()">Copy Live Log</button>
+    </div>
     <pre id="live-log" class="logbox"></pre>
   </div>
 
   <!-- SCREEN 4: Final Summary, Copyable Reference Card & Explicit Finish -->
   <div id="scr-done" class="card hidden">
     <h2>Installation Complete &amp; Verified</h2>
-    <div class="alert a-ok">
+    <div class="alert a-ok" style="margin:8px 0;padding:9px 12px;font-size:0.86rem">
       All services are active, Hermes core is 100% clean (zero core patches), and your configuration is committed.
       Even if you close this tab or press Ctrl+C in the terminal now, the installed system will remain fully active.
     </div>
-    <div id="final-links" class="grid" style="margin-bottom:14px"></div>
-    <div class="alert a-warn">
-      <strong>Important — Future Hermes Updates:</strong> Always prefer updating Hermes from the terminal using
-      <code>hermes update</code>. If you update via the WebApp button, the browser UI may time out while rebuilding
-      the renderer and show <em>"Backend update failed."</em> even though the server update succeeded —
-      <strong>do NOT click "Try again"</strong>; wait 1–2 minutes and hard-refresh (<code>Ctrl+F5</code>).
+    <div id="final-links" class="grid" style="margin-bottom:10px"></div>
+    <div class="alert a-warn" style="margin:8px 0;padding:9px 12px;font-size:0.85rem">
+      <strong>Future Hermes Updates:</strong> Always prefer running <code>hermes update</code> in your terminal.
+      If you click Update in WebApp and see <em>"Backend update failed."</em>, <strong>do NOT click "Try again"</strong> — wait 1–2 min and hard-refresh (<code>Ctrl+F5</code>).
     </div>
-    <pre id="ref-card"></pre>
+    <pre id="ref-card" class="refbox"></pre>
     <div class="btn-row">
-      <button onclick="copyEl('ref-card')">Copy Full Reference Card</button>
+      <button onclick="copyEl('ref-card', 'Reference Card')">Copy Reference Card</button>
+      <button onclick="copyInstallLog()">Copy Install Log</button>
+      <button class="primary" onclick="copyReferenceAndLog()">Copy Reference + Log</button>
       <button class="success" onclick="finishAndStop('Setup finished and confirmed by user.')">Finish &amp; Stop Installer</button>
     </div>
   </div>
@@ -350,7 +354,7 @@ tiiny status   # confirm Connected: True and Activated: True</pre>
 
 <script>
 const TOKEN = new URLSearchParams(window.location.search).get("token") || "";
-let STATE = { mode: "install", device_ip: null, snap: null };
+let STATE = { mode: "install", device_ip: null, snap: null, lastLogs: [] };
 let POLL_TIMER = null;
 
 function api(path, body) {
@@ -382,9 +386,56 @@ function showScreen(id) {
     document.getElementById(s).classList.toggle("hidden", s !== id);
   });
 }
-function copyEl(id) {
-  const txt = document.getElementById(id).textContent;
-  navigator.clipboard.writeText(txt).then(() => showOk("Copied to clipboard!")).catch(() => showErr("Clipboard blocked; please select and copy manually."));
+function copyText(txt, label = "Text") {
+  clearMsg();
+  const fallbackCopy = () => {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = txt;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-9999px";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, txt.length);
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      if (ok) {
+        showOk(`${label} copied to clipboard!`);
+        return;
+      }
+    } catch (_) {}
+    showErr("Clipboard copy was blocked by your browser; please select the text and copy manually.");
+  };
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function" && window.isSecureContext) {
+    navigator.clipboard.writeText(txt).then(() => showOk(`${label} copied to clipboard!`)).catch(fallbackCopy);
+  } else {
+    fallbackCopy();
+  }
+}
+
+function copyEl(id, label = "Text") {
+  const el = document.getElementById(id);
+  copyText(el ? (el.textContent || "") : "", label);
+}
+
+function copyInstallLog() {
+  const txt = (STATE.lastLogs && STATE.lastLogs.length)
+    ? STATE.lastLogs.join("\n")
+    : (document.getElementById("live-log").textContent || "");
+  if (!txt.trim()) return showErr("No installation log output captured yet.");
+  copyText(txt, "Installation Log");
+}
+
+function copyReferenceAndLog() {
+  const refTxt = (document.getElementById("ref-card").textContent || "").trim();
+  const logTxt = (STATE.lastLogs && STATE.lastLogs.length)
+    ? STATE.lastLogs.join("\n")
+    : (document.getElementById("live-log").textContent || "");
+  const combined = refTxt + "\n\n================ FULL INSTALLATION LOG ================\n" + logTxt + "\n";
+  copyText(combined, "Reference Card + Full Install Log");
 }
 
 async function init() {
@@ -866,6 +917,7 @@ async function pollJob() {
 
     const logEl = document.getElementById("live-log");
     const allLogs = j.logs || [];
+    STATE.lastLogs = allLogs;
     const tail = allLogs.length > 400 ? allLogs.slice(-400) : allLogs;
     logEl.textContent = tail.join("\n");
     logEl.scrollTop = logEl.scrollHeight;
