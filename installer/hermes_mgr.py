@@ -98,10 +98,52 @@ def service_is_active(unit: str) -> bool:
     return rc == 0 and out.strip() == 'active'
 
 
+def _ensure_fallback_dashboard_unit(binary: str, log: LogFn) -> None:
+    """Create a clean user systemd unit for Hermes Dashboard (:9119) if Hermes CLI did not install one."""
+    unit_dir = Path.home() / '.config/systemd/user'
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    unit_path = unit_dir / 'hermes-dashboard.service'
+    if unit_path.is_file():
+        return
+    # Inspect `hermes dashboard --help` to pass only supported flags
+    _, hout, herr = _run([binary, 'dashboard', '--help'], timeout_s=15.0)
+    htext = (hout + '\n' + herr).lower()
+    args = [binary, 'dashboard']
+    if '--host' in htext:
+        args.extend(['--host', '0.0.0.0'])
+    if '--port' in htext:
+        args.extend(['--port', '9119'])
+    if '--no-open' in htext:
+        args.append('--no-open')
+    elif '--no-browser' in htext:
+        args.append('--no-browser')
+
+    exec_cmd = ' '.join(args)
+    hhome = hermes_home()
+    unit_body = f"""[Unit]
+Description=Hermes Agent Web Dashboard (Tiiny Lab UI)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart={exec_cmd}
+Environment=HERMES_HOME={hhome}
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+"""
+    tmp = unit_path.with_name(f'.hermes-dashboard.service.{os.getpid()}.tmp')
+    tmp.write_text(unit_body, encoding='utf-8')
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, unit_path)
+    log(f'Created fallback user unit `hermes-dashboard.service` ({exec_cmd}) so Tiiny Lab (:9119/tiiny) is ready.')
+
+
 def ensure_hermes_webapp_and_dashboard(binary: str, log: LogFn) -> dict[str, Any]:
     """Ensure Hermes Gateway (WebApp :9120), Web Dashboard (:9119), and TUI are ready."""
     results: dict[str, Any] = {}
-    # Verify TUI / WebApp / Dashboard assets exist or initialize services via official CLI
     for svc, install_cmd in (
         ('hermes-gateway.service', [binary, 'gateway', 'install']),
         ('hermes-dashboard.service', [binary, 'dashboard', 'install']),
@@ -112,6 +154,8 @@ def ensure_hermes_webapp_and_dashboard(binary: str, log: LogFn) -> dict[str, Any
             if rc != 0:
                 log(f'  Installing systemd user service for `{svc}` via Hermes CLI...')
                 _run(install_cmd, timeout_s=120.0)
+                if svc == 'hermes-dashboard.service':
+                    _ensure_fallback_dashboard_unit(binary, log)
                 _systemctl_user(['daemon-reload'])
                 _systemctl_user(['enable', '--now', svc])
         results[svc] = 'active' if service_is_active(svc) else 'inactive'
@@ -310,11 +354,64 @@ def install_plugins_atomic(release_root: Path, binary: str, log: LogFn) -> dict[
     return results
 
 
+def _choose_optimal_default_tiiny_model(hhome: Path) -> tuple[str | None, list[str]]:
+    """Query local Tiiny Gateway /catalog and pick the optimal installed chat model for fresh configs."""
+    client_key = None
+    for kf in (hhome / 'tiiny-gateway-client.key', hhome / 'tiiny-context-client-v87.key'):
+        if kf.is_file():
+            try:
+                client_key = kf.read_text(encoding='utf-8').strip()
+                if client_key:
+                    break
+            except OSError:
+                pass
+    headers = {'Accept': 'application/json'}
+    if client_key:
+        headers['Authorization'] = f'Bearer {client_key}'
+    try:
+        req = urllib.request.Request('http://127.0.0.1:8767/catalog', headers=headers, method='GET')
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=10.0) as resp:
+            cat = json.loads(resp.read(4 * 1024 * 1024).decode('utf-8'))
+    except Exception:
+        return None, []
+
+    models_map = (cat.get('tiiny_capabilities') or {}).get('models') or {}
+    chat_rows: list[dict[str, Any]] = []
+    for mid, cap in models_map.items():
+        if isinstance(cap, dict) and cap.get('installed_ready') is True and 'text' in (cap.get('routes') or []):
+            chat_rows.append({'id': mid, 'npu': cap.get('npu_usage'), 'resident': bool(cap.get('resident'))})
+    if not chat_rows:
+        return None, []
+
+    chat_ids = sorted(r['id'] for r in chat_rows)
+    # Priority: Qwen3.6-35B-A3B-Turbo -> Qwen4-35B -> DaisyRose-27B -> resident general model -> highest-capability <=75% NPU -> first
+    preferred_prefixes = (
+        'Qwen/Qwen3.6-35B-A3B-Turbo',
+        'orcarouter/Qwen4-35B-A3B-Uncensored',
+        'RadixArk/DaisyRose-27B-Turbo',
+        'Qwen/Qwen3.5-9B-Turbo',
+    )
+    for pref in preferred_prefixes:
+        if pref in chat_ids:
+            return pref, chat_ids
+    # Otherwise prefer a general-purpose model that fits comfortably (<=75% NPU, not specialized coder-only)
+    comfortable = [r for r in chat_rows if (r['npu'] is None or r['npu'] <= 75) and 'coder' not in r['id'].lower()]
+    if comfortable:
+        comfortable.sort(key=lambda r: (not r['resident'], -(r['npu'] or 0), r['id']))
+        return comfortable[0]['id'], chat_ids
+    return chat_ids[0], chat_ids
+
+
 def configure_hermes_for_tiiny(binary: str, log: LogFn) -> dict[str, Any]:
     """Safely configure config.yaml under config.yaml.lock with 0600 backup, sync live models & Qwen4 preset."""
     hhome = hermes_home()
     cfg_path = hhome / 'config.yaml'
     lock_path = hhome / 'config.yaml.lock'
+
+    optimal_default, live_chat_ids = _choose_optimal_default_tiiny_model(hhome)
+    if optimal_default:
+        log(f'Detected {len(live_chat_ids)} installed Tiiny chat model(s); optimal default candidate: `{optimal_default}`.')
 
     # Run inside Hermes venv python (guaranteed to have PyYAML)
     hermes_py = hhome / 'hermes-agent/venv/bin/python'
@@ -327,6 +424,8 @@ import yaml
 
 cfg_path = Path(sys.argv[1])
 lock_path = Path(sys.argv[2])
+optimal_default = sys.argv[3] or None
+live_chat_ids = set(json.loads(sys.argv[4])) if sys.argv[4] else set()
 cfg_path.parent.mkdir(parents=True, exist_ok=True)
 
 lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
@@ -346,6 +445,9 @@ try:
     model['base_url'] = 'http://127.0.0.1:8767/v1'
     model['key_env'] = 'TIINY_CONTEXT_CHAT_API_KEY'
     model['api_mode'] = 'chat_completions'
+    cur_default = model.get('default') if isinstance(model.get('default'), str) else ''
+    if optimal_default and (not cur_default or (live_chat_ids and cur_default not in live_chat_ids)):
+        model['default'] = optimal_default
     data['model'] = model
 
     ig = data.get('image_gen') if isinstance(data.get('image_gen'), dict) else {}
@@ -372,15 +474,23 @@ try:
     finally:
         os.close(fd)
     os.replace(tmp, cfg_path)
-    print(json.dumps({'ok': True, 'config_path': str(cfg_path)}))
+    print(json.dumps({'ok': True, 'config_path': str(cfg_path), 'default_model': model.get('default')}))
 finally:
     fcntl.flock(lfd, fcntl.LOCK_UN)
     os.close(lfd)
 '''
-    rc, out, err = _run([py_exe, '-c', py_script, str(cfg_path), str(lock_path)], timeout_s=30.0)
+    rc, out, err = _run(
+        [py_exe, '-c', py_script, str(cfg_path), str(lock_path), optimal_default or '', json.dumps(live_chat_ids)],
+        timeout_s=30.0,
+    )
     if rc != 0:
         raise RuntimeError(f'Failed updating config.yaml: {err.strip() or out.strip()}')
-    log('Updated ~/.hermes/config.yaml safely under config.yaml.lock (0600 backup saved).')
+    chosen_default = optimal_default
+    try:
+        chosen_default = json.loads(out.strip().splitlines()[-1]).get('default_model')
+    except Exception:
+        pass
+    log(f'Updated ~/.hermes/config.yaml safely under config.yaml.lock (default model: {chosen_default or "auto"}).')
 
     # Sync live installed models (gracefully handles 0 downloaded models!)
     src, sout, serr = _run([binary, 'tiiny', 'sync', '--apply', '--json'], timeout_s=45.0)
@@ -507,7 +617,9 @@ if isinstance(data, dict):
         _run([py_exe, '-c', cleanup_py, str(cfg_path)], timeout_s=20.0)
         log('Cleaned plugin entries from ~/.hermes/config.yaml (Hermes Agent and user sessions preserved).')
 
-    _systemctl_user(['restart', 'hermes-gateway.service', 'hermes-dashboard.service'])
+    for svc in ('hermes-gateway.service', 'hermes-dashboard.service'):
+        if service_is_active(svc):
+            _systemctl_user(['restart', svc])
     return {'ok': True, 'scope': 'integration_only', 'removed': removed, 'hermes_preserved': True, 'tiiny_cli_preserved': True}
 
 

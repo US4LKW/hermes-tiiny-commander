@@ -27,6 +27,18 @@ python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' || {
   exit 1
 }
 
+MISSING_PKGS=""
+for req_cmd in curl tar git; do
+  if ! command -v "$req_cmd" >/dev/null 2>&1; then
+    MISSING_PKGS="${MISSING_PKGS} ${req_cmd}"
+  fi
+done
+if [ -n "$MISSING_PKGS" ]; then
+  echo "Error: Missing required base tool(s):${MISSING_PKGS}" >&2
+  echo "Install them first (Debian/Ubuntu): sudo apt-get update && sudo apt-get install -y${MISSING_PKGS}" >&2
+  exit 1
+fi
+
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
 SCRIPT_DIR=""
 if [ -n "$SCRIPT_SOURCE" ] && [ -f "$SCRIPT_SOURCE" ]; then

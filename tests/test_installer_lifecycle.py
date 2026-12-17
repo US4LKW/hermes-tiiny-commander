@@ -501,6 +501,28 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertFalse(hermes_only['uninstall']['integration_only_enabled'])
         self.assertTrue(hermes_only['uninstall']['full_with_hermes_enabled'])
 
+    def test_10_reference_card_docker_hints_and_fallback_dashboard_unit(self) -> None:
+        # Reference card omits Docker hint when Docker is ready, includes clear hint when missing/denied
+        card_ready = engine.build_reference_card(linger_enabled=True, docker_info={'status': 'ready'})
+        self.assertNotIn('get.docker.com', card_ready['text'])
+        card_missing = engine.build_reference_card(linger_enabled=True, docker_info={'status': 'not_installed'})
+        self.assertIn('get.docker.com', card_missing['text'])
+        card_denied = engine.build_reference_card(linger_enabled=True, docker_info={'status': 'permission_denied'})
+        self.assertIn('usermod -aG docker', card_denied['text'])
+
+        # Fallback dashboard unit creation when Hermes CLI does not ship `hermes dashboard install`
+        fake_home = self.tmp / 'dash-home'
+        fake_home.mkdir()
+        logs: list[str] = []
+        with mock.patch.object(Path, 'home', return_value=fake_home), \
+             mock.patch.object(hermes_mgr, 'hermes_home', return_value=fake_home / '.hermes'), \
+             mock.patch.object(hermes_mgr, '_run', return_value=(0, 'usage: hermes dashboard [--host HOST] [--port PORT] [--no-open]', '')):
+            hermes_mgr._ensure_fallback_dashboard_unit('/fake/hermes', logs.append)
+        unit = fake_home / '.config/systemd/user/hermes-dashboard.service'
+        self.assertTrue(unit.is_file())
+        body = unit.read_text(encoding='utf-8')
+        self.assertIn('ExecStart=/fake/hermes dashboard --host 0.0.0.0 --port 9119 --no-open', body)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -105,6 +105,59 @@ def check_linger_enabled() -> bool | None:
         return None
 
 
+def check_docker_status() -> dict[str, Any]:
+    """Check whether Docker CLI is installed AND whether the daemon is accessible to the current user."""
+    installed = bool(shutil.which('docker'))
+    if not installed:
+        return {
+            'installed': False,
+            'accessible': False,
+            'status': 'not_installed',
+            'label': 'Not installed (optional — for isolated code sandbox)',
+        }
+    try:
+        p = subprocess.run(['docker', 'info'], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=4.0)
+        if p.returncode == 0:
+            return {
+                'installed': True,
+                'accessible': True,
+                'status': 'ready',
+                'label': 'Ready (daemon accessible)',
+            }
+        err = (p.stderr or '').lower()
+        if 'permission denied' in err:
+            return {
+                'installed': True,
+                'accessible': False,
+                'status': 'permission_denied',
+                'label': 'Installed (add user to docker group for sandbox)',
+            }
+        return {
+            'installed': True,
+            'accessible': False,
+            'status': 'daemon_stopped',
+            'label': 'Installed (Docker daemon not running)',
+        }
+    except Exception:
+        return {
+            'installed': True,
+            'accessible': False,
+            'status': 'unavailable',
+            'label': 'Installed (daemon check timed out)',
+        }
+
+
+def check_systemd_user_ready() -> bool:
+    """Verify systemd user session bus is reachable for enabling background services."""
+    if not shutil.which('systemctl'):
+        return False
+    try:
+        p = subprocess.run(['systemctl', '--user', 'show-environment'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4.0)
+        return p.returncode == 0
+    except Exception:
+        return False
+
+
 def compute_available_actions(
     *,
     hermes_installed: bool,
@@ -180,11 +233,13 @@ def inspect_host(journal: StateJournal) -> dict[str, Any]:
     gw_active = hermes_mgr.service_is_active('tiiny-gateway.service')
     gw_installed = (
         gw_active
-        or (Path.home() / '.local/share/hermes-tiiny-gateway/portable_gateway.py').is_file()
+        or (hhome / 'tiiny-gateway-portable/portable_gateway.py').is_file()
         or (Path.home() / '.config/systemd/user/tiiny-gateway.service').is_file()
     )
     gw_health = hermes_mgr.gateway_health_ok()
     linger = check_linger_enabled()
+    docker_info = check_docker_status()
+    systemd_user_ok = check_systemd_user_ready()
 
     hermes_present = bool(hermes_info.get('installed')) or hhome.is_dir()
     available_actions = compute_available_actions(
@@ -210,8 +265,11 @@ def inspect_host(journal: StateJournal) -> dict[str, Any]:
             'python3': True,
             'curl': bool(shutil.which('curl')),
             'git': bool(shutil.which('git')),
+            'tar': bool(shutil.which('tar')),
             'systemctl': bool(shutil.which('systemctl')),
-            'docker': bool(shutil.which('docker')),
+            'systemd_user_ready': systemd_user_ok,
+            'docker': docker_info['accessible'],
+            'docker_info': docker_info,
             'linger_enabled': linger,
         },
         'tiiny_cli': {
@@ -238,7 +296,7 @@ def inspect_host(journal: StateJournal) -> dict[str, Any]:
     }
 
 
-def build_reference_card(*, linger_enabled: bool | None = True) -> dict[str, Any]:
+def build_reference_card(*, linger_enabled: bool | None = True, docker_info: dict[str, Any] | None = None) -> dict[str, Any]:
     """Build the final copyable English reference card with URLs and the Hermes update memo."""
     webapp = build_service_urls(9120)
     tiiny_lab = build_service_urls(9119, path='/tiiny')
@@ -283,6 +341,28 @@ def build_reference_card(*, linger_enabled: bool | None = True) -> dict[str, Any
             '',
             '5. KEEP SERVICES RUNNING AFTER SSH LOGOUT (RECOMMENDED):',
             f'   sudo loginctl enable-linger {user}',
+        ])
+    d_status = (docker_info or {}).get('status')
+    if d_status == 'not_installed':
+        lines.extend([
+            '',
+            'OPTIONAL — ENABLE ISOLATED DOCKER CODE SANDBOX (requires sudo):',
+            '   curl -fsSL https://get.docker.com | sh',
+            f'   sudo usermod -aG docker {user}',
+            '   # Then log out and log back in so Docker group takes effect.',
+        ])
+    elif d_status == 'permission_denied':
+        lines.extend([
+            '',
+            'OPTIONAL — GRANT DOCKER SANDBOX ACCESS TO YOUR USER (requires sudo):',
+            f'   sudo usermod -aG docker {user}',
+            '   # Then log out and log back in so Docker group takes effect.',
+        ])
+    elif d_status == 'daemon_stopped':
+        lines.extend([
+            '',
+            'OPTIONAL — START DOCKER DAEMON FOR CODE SANDBOX (requires sudo):',
+            '   sudo systemctl enable --now docker',
         ])
     lines.append('====================================================================')
     return {
@@ -422,7 +502,10 @@ def execute_install_pipeline(
         journal.save(state)
         on_step('verify', 'done', 'All services active, Hermes core clean, installation committed!')
 
-        summary['reference_card'] = build_reference_card(linger_enabled=check_linger_enabled())
+        summary['reference_card'] = build_reference_card(
+            linger_enabled=check_linger_enabled(),
+            docker_info=check_docker_status(),
+        )
         summary['ok'] = True
         return summary
     except BaseException as exc:

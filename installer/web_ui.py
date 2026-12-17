@@ -153,6 +153,7 @@ tiiny status</pre>
         <button onclick="copyEl('manual-tiiny-cmds')">Copy Manual Commands</button>
         <button onclick="finishAndStop('Stopped so you can install Tiiny CLI manually first.')">Stop Installer Now (Recommended)</button>
         <button class="primary" onclick="installTiinyCliHere()">Continue Here — Install Tiiny CLI &amp; Enroll Now</button>
+        <button onclick="backToOverview()">Back</button>
       </div>
     </div>
 
@@ -217,6 +218,7 @@ tiiny status</pre>
     <div class="btn-row">
       <button class="primary" onclick="startPipeline()">Continue Installation with These Models</button>
       <button onclick="finishAndStop('Paused so you can download more models in TiinyOS first. Re-run ./install.sh anytime to continue.')">Exit Now to Download More Models First</button>
+      <button onclick="backToOverview()">Back</button>
     </div>
   </div>
 
@@ -300,12 +302,17 @@ async function init() {
       b.classList.remove("hidden");
     }
     const grid = document.getElementById("state-grid");
+    const dInfo = (snap.os_tools && snap.os_tools.docker_info) || {};
+    const dockerLabel = dInfo.label || (snap.os_tools.docker ? "Ready (daemon accessible)" : "Not installed (optional — for isolated code sandbox)");
+    if (snap.os_tools && snap.os_tools.systemd_user_ready === false) {
+      showErr("Warning: systemd user session bus is not reachable (`systemctl --user`). Background services require a systemd user session (try `loginctl enable-linger $USER` or SSH directly as this user).");
+    }
     const items = [
       ["Official Tiiny CLI", snap.tiiny_cli.installed ? `v${snap.tiiny_cli.version || "?"} (READY=${snap.tiiny_cli.ready})` : "Not installed"],
       ["Hermes Agent", snap.hermes.installed ? `v${snap.hermes.version || "?"}` : "Not installed"],
-      ["Tiiny Gateway", snap.integration.tiiny_gateway_active ? "Active (127.0.0.1:8767)" : "Not running"],
+      ["Tiiny Gateway", snap.integration.tiiny_gateway_active ? "Active (127.0.0.1:8767)" : (snap.integration.tiiny_gateway_installed ? "Installed (stopped)" : "Not installed")],
       ["Tiiny Plugins", snap.integration.plugin_tiiny_integration ? "Installed" : "Not installed"],
-      ["Docker Sandbox", snap.os_tools.docker ? "Available" : "Not detected (optional)"],
+      ["Docker Sandbox", dockerLabel],
       ["Recommended Action", snap.recommended_mode.toUpperCase()],
     ];
     grid.innerHTML = items.map(([k, v]) => `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
@@ -351,6 +358,12 @@ async function init() {
   } catch (e) { showErr(e.message); }
 }
 
+async function backToOverview() {
+  clearMsg();
+  showScreen("scr-overview");
+  await init();
+}
+
 async function selectMode(mode) {
   clearMsg();
   const actions = (STATE.snap && STATE.snap.available_actions) || {};
@@ -363,6 +376,10 @@ async function selectMode(mode) {
     showScreen("scr-uninstall");
     return;
   }
+  ["tiiny-missing-box", "tiiny-connect-box", "tiiny-login-box", "manual-ip-box", "net-trouble-box"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.classList.add("hidden");
+  });
   showScreen("scr-tiiny");
   const t = STATE.snap.tiiny_cli;
   if (!t.installed) {
@@ -545,13 +562,23 @@ async function pollJob() {
     if (j.finished) {
       clearInterval(POLL_TIMER);
       if (j.error) {
-        showErr("Operation failed: " + j.error + " — You can re-run ./install.sh --mode repair.");
+        showErr("Operation failed: " + j.error + " — You can retry with Repair or return to Overview.");
+        document.getElementById("steps-list").innerHTML += `
+          <div class="btn-row">
+            <button class="primary" onclick="STATE.mode='repair'; startPipeline()">Retry / Repair Now</button>
+            <button onclick="backToOverview()">Back to Overview</button>
+            <button onclick="finishAndStop('Stopped after error. Re-run ./install.sh --mode repair to resume.')">Stop Installer</button>
+          </div>`;
       } else if (j.mode === "uninstall") {
         const msg = (j.result && j.result.uninstall_scope === "full_with_hermes")
           ? "Full removal complete: hermes-tiiny-commander and Hermes Agent were removed. Official Tiiny CLI was preserved."
           : "Uninstalled hermes-tiiny-commander integration cleanly. Hermes Agent, chats, and official Tiiny CLI were preserved.";
         showOk(msg);
-        document.getElementById("steps-list").innerHTML += `<div class="btn-row"><button class="success" onclick="finishAndStop('${msg}')">Finish &amp; Stop Installer</button></div>`;
+        document.getElementById("steps-list").innerHTML += `
+          <div class="btn-row">
+            <button onclick="backToOverview()">Back to Overview</button>
+            <button class="success" onclick="finishAndStop('${msg}')">Finish &amp; Stop Installer</button>
+          </div>`;
       } else {
         showFinal(j.result);
       }

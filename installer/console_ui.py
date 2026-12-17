@@ -327,9 +327,13 @@ def run_console_wizard(
         print('\nDetected System State:')
         print(f'  - Official Tiiny CLI : {"Installed v" + (snap["tiiny_cli"]["version"] or "?") if snap["tiiny_cli"]["installed"] else "Not installed"} (READY={snap["tiiny_cli"]["ready"]})')
         print(f'  - Hermes Agent       : {"Installed v" + (snap["hermes"]["version"] or "?") if snap["hermes"]["installed"] else "Not installed"}')
-        print(f'  - Tiiny Gateway      : {"active" if snap["integration"]["tiiny_gateway_active"] else "inactive"}')
+        gw_lbl = 'active' if snap['integration']['tiiny_gateway_active'] else ('installed (stopped)' if snap['integration'].get('tiiny_gateway_installed') else 'not installed')
+        print(f'  - Tiiny Gateway      : {gw_lbl}')
         print(f'  - Tiiny Plugins      : tiiny-integration={snap["integration"]["plugin_tiiny_integration"]}, image_gen/tiiny={snap["integration"]["plugin_image_gen_tiiny"]}')
-        print(f'  - Docker Sandbox     : {"available" if snap["os_tools"]["docker"] else "not detected (optional)"}')
+        d_lbl = (snap['os_tools'].get('docker_info') or {}).get('label') or ('available' if snap['os_tools']['docker'] else 'not detected (optional)')
+        print(f'  - Docker Sandbox     : {d_lbl}')
+        if snap['os_tools'].get('systemd_user_ready') is False:
+            _warn('systemd user session bus (`systemctl --user`) is not reachable. Background services require a systemd user session.')
 
         mode = preset_mode
         if not mode:
@@ -375,14 +379,22 @@ def run_console_wizard(
             if not non_interactive:
                 _hdr('Uninstall Scope Selection')
                 print(f'{C_CYAN}Note:{C_RESET} Official Tiiny CLI and your Tiiny device enrollment are NEVER removed.\n')
-                print(f'  {C_BOLD}[1]{C_RESET} Remove {C_BOLD}hermes-tiiny-commander{C_RESET} integration only (gateway & plugins) — {C_GREEN}Keep Hermes Agent & chats (Recommended){C_RESET}')
-                print(f'  {C_BOLD}[2]{C_RESET} {C_RED}Full Removal{C_RESET}: Remove {C_BOLD}hermes-tiiny-commander{C_RESET} AND {C_BOLD}Hermes Agent{C_RESET} (all Hermes data/chats) — Keep Official Tiiny CLI')
-                print(f'  {C_BOLD}[3]{C_RESET} Cancel and exit')
-                u_choice = _ask('Select uninstall option (1, 2, or 3)', default='1')
-                if u_choice == '3':
+                u_avail = (snap.get('available_actions') or {}).get('uninstall') or {}
+                int_enabled = bool(u_avail.get('integration_only_enabled', True))
+                u_opts: list[tuple[str, str]] = []
+                if int_enabled:
+                    u_opts.append(('integration_only', f'Remove {C_BOLD}hermes-tiiny-commander{C_RESET} integration only (gateway & plugins) — {C_GREEN}Keep Hermes Agent & chats (Recommended){C_RESET}'))
+                u_opts.append(('full_with_hermes', f'{C_RED}Full Removal{C_RESET}: Remove {C_BOLD}hermes-tiiny-commander{C_RESET} AND {C_BOLD}Hermes Agent{C_RESET} (all Hermes data/chats) — Keep Official Tiiny CLI'))
+                for idx, (_, label) in enumerate(u_opts, start=1):
+                    print(f'  {C_BOLD}[{idx}]{C_RESET} {label}')
+                cancel_num = str(len(u_opts) + 1)
+                print(f'  {C_BOLD}[{cancel_num}]{C_RESET} Cancel and exit')
+                u_choice = _ask(f'Select uninstall option (1-{cancel_num})', default='1')
+                if u_choice == cancel_num:
                     print('Uninstall cancelled.')
                     return 0
-                if u_choice == '2':
+                chosen_scope = u_opts[int(u_choice) - 1][0] if u_choice.isdigit() and 1 <= int(u_choice) <= len(u_opts) else u_opts[0][0]
+                if chosen_scope == 'full_with_hermes':
                     _warn('FULL REMOVAL selected: this will delete Hermes Agent (~/.hermes, chats, config) and this integration.')
                     print('Official Tiiny CLI will remain installed and untouched.')
                     confirm_phrase = _ask('Type "DELETE ALL" to confirm full removal (or press Enter to cancel)')
