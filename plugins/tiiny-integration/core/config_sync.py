@@ -22,7 +22,6 @@ import re
 import stat
 from typing import Any
 import urllib.parse
-import yaml
 
 try:
     from hermes_tiiny.dynamic_registry import DynamicRegistry
@@ -30,6 +29,93 @@ try:
 except ImportError:
     from dynamic_registry import DynamicRegistry  # type: ignore
     from recovery_policy import need  # type: ignore
+
+
+def _unquote_yaml_scalar(val: str) -> Any:
+    s = val.strip()
+    if not s:
+        return ''
+    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+        return s[1:-1]
+    if ' #' in s:
+        s = s.split(' #', 1)[0].strip()
+        if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+            return s[1:-1]
+    low = s.lower()
+    if low in ('null', 'none', '~'):
+        return None
+    if low == 'true':
+        return True
+    if low == 'false':
+        return False
+    return s
+
+
+def _fallback_parse_tiiny_config_yaml(text: str) -> dict[str, Any]:
+    """Pure-stdlib YAML reader for `model:` and `delegation.backends.model_map.options:` when PyYAML is absent."""
+    result: dict[str, Any] = {}
+    model_sec: dict[str, Any] = {}
+    options: list[dict[str, Any]] = []
+
+    top_section: str | None = None
+    in_options = False
+    options_indent = -1
+    cur_opt: dict[str, Any] | None = None
+
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(' '))
+
+        if indent == 0 and ':' in stripped and not stripped.startswith('-'):
+            key = stripped.split(':', 1)[0].strip()
+            top_section = key
+            in_options = False
+            cur_opt = None
+            continue
+
+        if top_section == 'model' and indent > 0 and ':' in stripped and not stripped.startswith('-'):
+            k, v = stripped.split(':', 1)
+            model_sec[k.strip()] = _unquote_yaml_scalar(v)
+            continue
+
+        if top_section == 'delegation':
+            if stripped == 'options:' or stripped.startswith('options:'):
+                in_options = True
+                options_indent = indent
+                cur_opt = None
+                continue
+            if in_options:
+                if indent <= options_indent and not stripped.startswith('-'):
+                    in_options = False
+                    cur_opt = None
+                    continue
+                if stripped.startswith('- '):
+                    cur_opt = {}
+                    options.append(cur_opt)
+                    rest = stripped[2:].strip()
+                    if ':' in rest:
+                        k, v = rest.split(':', 1)
+                        cur_opt[k.strip()] = _unquote_yaml_scalar(v)
+                elif cur_opt is not None and ':' in stripped:
+                    k, v = stripped.split(':', 1)
+                    cur_opt[k.strip()] = _unquote_yaml_scalar(v)
+
+    if model_sec:
+        result['model'] = model_sec
+    if options:
+        result['delegation'] = {'backends': {'model_map': {'options': options}}}
+    return result
+
+
+def _safe_load_yaml(text: str) -> Any:
+    """Parse YAML via PyYAML when available, or fall back cleanly to pure-stdlib Tiiny-section parser."""
+    try:
+        import yaml  # type: ignore
+        return yaml.safe_load(text)
+    except ModuleNotFoundError:
+        return _fallback_parse_tiiny_config_yaml(text)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -159,7 +245,7 @@ def audit_config(
     path = Path(config_path)
     need(path.is_file() and not path.is_symlink(), 'CONFIG_PATH_SCOPE')
     raw = path.read_bytes()
-    cfg = yaml.safe_load(raw.decode('utf-8'))
+    cfg = _safe_load_yaml(raw.decode('utf-8'))
     need(isinstance(cfg, dict), 'CONFIG_YAML_INVALID')
 
     health_ok = (
@@ -358,12 +444,12 @@ def sync_config_if_needed(
         before_sha = sha256_bytes(before_bytes)
         need(before_sha == audit['config_sha256'], 'CONFIG_PREIMAGE_CHANGED_UNDER_LOCK')
 
-        before_cfg = yaml.safe_load(before_bytes.decode('utf-8'))
+        before_cfg = _safe_load_yaml(before_bytes.decode('utf-8'))
         need(isinstance(before_cfg, dict), 'CONFIG_BEFORE_YAML_INVALID')
 
         after_text = _apply_surgical_yaml_updates(before_bytes.decode('utf-8'), planned)
         after_bytes = after_text.encode('utf-8')
-        after_cfg = yaml.safe_load(after_text)
+        after_cfg = _safe_load_yaml(after_text)
         need(isinstance(after_cfg, dict), 'CONFIG_AFTER_YAML_INVALID')
 
         # Verify zero unrelated top-level key mutations

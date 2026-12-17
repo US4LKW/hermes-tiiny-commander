@@ -711,6 +711,31 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertIn("trap 'rm -rf \"$CLEANUP_DIR\"' EXIT", sh_src)
         self.assertNotIn('exec env PYTHONPATH=', sh_src)
 
+        # 5. tiiny-integration config_sync fallback YAML parser works with zero PyYAML dependency
+        sys.path.insert(0, str(RELEASE_ROOT / 'plugins'))
+        try:
+            import importlib
+            cs = importlib.import_module('tiiny-integration.core.config_sync')
+        finally:
+            if str(RELEASE_ROOT / 'plugins') in sys.path:
+                sys.path.remove(str(RELEASE_ROOT / 'plugins'))
+        sample_yaml = (
+            'model:\n'
+            '  provider: custom\n'
+            '  base_url: http://127.0.0.1:8767/v1\n'
+            '  default: Qwen/Qwen3.6-35B-A3B-Turbo\n'
+            'delegation:\n'
+            '  backends:\n'
+            '    model_map:\n'
+            '      options:\n'
+            '        - name: coding\n'
+            '          base_url: http://127.0.0.1:8767/v1\n'
+            '          model: Qwen/Qwen3-Coder-Next\n'
+        )
+        parsed = cs._fallback_parse_tiiny_config_yaml(sample_yaml)
+        self.assertEqual(parsed['model']['default'], 'Qwen/Qwen3.6-35B-A3B-Turbo')
+        self.assertEqual(parsed['delegation']['backends']['model_map']['options'][0]['model'], 'Qwen/Qwen3-Coder-Next')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
