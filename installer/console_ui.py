@@ -316,6 +316,7 @@ def run_console_wizard(
 
     try:
         _hdr('Hermes Agent + Tiiny Pocket Lab — Universal Linux Installer (Console Mode)')
+        print(f'{C_DIM}Inspecting host environment (Tiiny CLI, Hermes Agent, Gateway, Docker, systemd)...{C_RESET}', flush=True)
         snap = engine.inspect_host(journal)
         prev = snap['previous_state']
 

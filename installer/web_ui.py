@@ -56,10 +56,16 @@ _INDEX_HTML = r"""<!DOCTYPE html>
   button.success { background: #15803d; border-color: #22c55e; color: #fff; }
   button.danger { background: #991b1b; border-color: #ef4444; color: #fff; }
   button:disabled { opacity: 0.5; cursor: not-allowed; }
-  input[type=text], input[type=password] {
+  input[type=text] {
     width: 100%; padding: 9px 11px; border-radius: 8px; border: 1px solid var(--border);
     background: #0b101b; color: var(--text); font-size: 0.92rem; margin-top: 4px;
   }
+  .spinner {
+    display: inline-block; width: 16px; height: 16px; border: 2px solid rgba(147,197,253,.3);
+    border-top-color: #60a5fa; border-radius: 50%; animation: spin 0.8s linear infinite; vertical-align: middle; margin-right: 8px;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .loading-box { display: flex; align-items: center; gap: 10px; padding: 14px; border-radius: 8px; background: #0e1524; border: 1px solid var(--border); color: #93c5fd; font-size: 0.92rem; }
   label { display: block; font-size: 0.85rem; color: var(--muted); margin-top: 10px; }
   .alert { padding: 12px 14px; border-radius: 8px; margin: 12px 0; font-size: 0.9rem; line-height: 1.45; }
   .a-warn { background: rgba(245,158,11,.12); border: 1px solid rgba(245,158,11,.4); color: #fde68a; }
@@ -85,15 +91,22 @@ _INDEX_HTML = r"""<!DOCTYPE html>
   <!-- SCREEN 1: Overview & Mode Selection -->
   <div id="scr-overview" class="card">
     <h2>1. Detected System State &amp; Choose Action</h2>
-    <div id="interrupted-banner" class="alert a-warn hidden"></div>
-    <div id="state-grid" class="grid"></div>
-    <div class="btn-row" id="mode-buttons">
-      <button id="btn-mode-install" class="primary" onclick="selectMode('install')">Install (Fresh Setup)</button>
-      <button id="btn-mode-update" onclick="selectMode('update')">Update All Components</button>
-      <button id="btn-mode-repair" onclick="selectMode('repair')">Repair / Reinstall / Resume</button>
-      <button id="btn-mode-uninstall" class="danger" onclick="selectMode('uninstall')">Uninstall...</button>
+    <div id="inspect-loading" class="loading-box">
+      <span class="spinner"></span>
+      <span>Inspecting host environment (Tiiny CLI, Hermes Agent, Gateway, Docker, systemd)... Please wait.</span>
     </div>
-    <p id="mode-hint" class="muted" style="margin-top:10px;font-size:0.86rem"></p>
+    <div id="inspect-retry-box" class="btn-row hidden">
+      <button class="primary" onclick="init()">Retry System Inspection</button>
+    </div>
+    <div id="interrupted-banner" class="alert a-warn hidden"></div>
+    <div id="state-grid" class="grid hidden"></div>
+    <div class="btn-row hidden" id="mode-buttons">
+      <button id="btn-mode-install" class="primary" disabled onclick="selectMode('install')">Install (Fresh Setup)</button>
+      <button id="btn-mode-update" disabled onclick="selectMode('update')">Update All Components</button>
+      <button id="btn-mode-repair" disabled onclick="selectMode('repair')">Repair / Reinstall / Resume</button>
+      <button id="btn-mode-uninstall" class="danger" disabled onclick="selectMode('uninstall')">Uninstall...</button>
+    </div>
+    <p id="mode-hint" class="muted hidden" style="margin-top:10px;font-size:0.86rem"></p>
 
     <div id="docker-opt-box" class="stat hidden" style="margin-top:16px;border-color:rgba(59,130,246,.45)">
       <div class="k" style="color:#93c5fd">Optional: Isolated Docker Code Sandbox</div>
@@ -344,16 +357,35 @@ function copyEl(id) {
 }
 
 async function init() {
+  const loadEl = document.getElementById("inspect-loading");
+  const retryEl = document.getElementById("inspect-retry-box");
+  const grid = document.getElementById("state-grid");
+  const btnsRow = document.getElementById("mode-buttons");
+  const hint = document.getElementById("mode-hint");
+  const dBox = document.getElementById("docker-opt-box");
+  const intBanner = document.getElementById("interrupted-banner");
+
+  STATE.snap = null;
+  if (loadEl) loadEl.classList.remove("hidden");
+  if (retryEl) retryEl.classList.add("hidden");
+  if (grid) grid.classList.add("hidden");
+  if (btnsRow) btnsRow.classList.add("hidden");
+  if (hint) hint.classList.add("hidden");
+  if (dBox) dBox.classList.add("hidden");
+  if (intBanner) intBanner.classList.add("hidden");
+  ["btn-mode-install", "btn-mode-update", "btn-mode-repair", "btn-mode-uninstall"].forEach(id => {
+    const b = document.getElementById(id);
+    if (b) b.disabled = true;
+  });
+
   try {
     const snap = await api("/api/inspect");
     STATE.snap = snap;
     STATE.device_ip = snap.tiiny_cli.device_ip;
-    if (snap.previous_state.status === "INTERRUPTED") {
-      const b = document.getElementById("interrupted-banner");
-      b.textContent = `A previous run was interrupted at step "${snap.previous_state.current_step}". "Repair / Reinstall / Resume" is recommended.`;
-      b.classList.remove("hidden");
+    if (snap.previous_state.status === "INTERRUPTED" || snap.previous_state.status === "FAILED") {
+      intBanner.textContent = `A previous run stopped at step "${snap.previous_state.current_step || "unknown"}" (${snap.previous_state.status}). "Repair / Reinstall / Resume" is recommended.`;
+      intBanner.classList.remove("hidden");
     }
-    const grid = document.getElementById("state-grid");
     const dInfo = (snap.os_tools && snap.os_tools.docker_info) || {};
     const dockerLabel = dInfo.label || (snap.os_tools.docker ? "Ready (daemon accessible)" : "Not installed (optional — for isolated code sandbox)");
     if (snap.os_tools && snap.os_tools.systemd_user_ready === false) {
@@ -392,11 +424,10 @@ async function init() {
         btn.classList.add("primary");
       }
     }
-    const hint = document.getElementById("mode-hint");
     if (hint) {
       if (!((actions.update && actions.update.enabled) || (actions.uninstall && actions.uninstall.enabled))) {
         hint.textContent = "Update, Repair, and Uninstall will become available automatically once Hermes + Tiiny Commander is installed.";
-      } else if (snap.previous_state.status === "INTERRUPTED") {
+      } else if (snap.previous_state.status === "INTERRUPTED" || snap.previous_state.status === "FAILED") {
         hint.textContent = "Resume with Repair / Reinstall / Resume, or clean up with Uninstall.";
       } else {
         hint.textContent = "Existing installation detected — Update, Repair / Reinstall, and Uninstall are unlocked.";
@@ -409,7 +440,6 @@ async function init() {
     }
 
     // Optional Docker Sandbox card (shown on Overview only if Docker is not already Ready)
-    const dBox = document.getElementById("docker-opt-box");
     if (dBox) {
       dBox.classList.toggle("hidden", dInfo.status === "ready");
     }
@@ -428,7 +458,15 @@ async function init() {
         uOrigin.textContent = originTxt + otherTxt;
       }
     }
-  } catch (e) { showErr(e.message); }
+    if (loadEl) loadEl.classList.add("hidden");
+    if (grid) grid.classList.remove("hidden");
+    if (btnsRow) btnsRow.classList.remove("hidden");
+    if (hint) hint.classList.remove("hidden");
+  } catch (e) {
+    if (loadEl) loadEl.classList.add("hidden");
+    if (retryEl) retryEl.classList.remove("hidden");
+    showErr("System inspection failed: " + e.message);
+  }
 }
 
 let DOCKER_POLL = null;
@@ -485,6 +523,7 @@ async function backToOverview() {
 }
 
 async function selectMode(mode) {
+  if (!STATE.snap) return;
   clearMsg();
   const actions = (STATE.snap && STATE.snap.available_actions) || {};
   if (actions[mode] && !actions[mode].enabled) {

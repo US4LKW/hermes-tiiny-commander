@@ -631,6 +631,9 @@ class UniversalInstallerTests(unittest.TestCase):
 
         # 1. Zero password inputs anywhere in Web Installer HTML (all credentials entered strictly in /dev/tty)
         self.assertNotIn('type="password"', web_ui._INDEX_HTML)
+        self.assertIn('id="inspect-loading"', web_ui._INDEX_HTML)
+        self.assertIn('class="btn-row hidden" id="mode-buttons"', web_ui._INDEX_HTML)
+        self.assertIn('if (!STATE.snap) return;', web_ui._INDEX_HTML)
         self.assertIn('tiiny-unactivated-box', web_ui._INDEX_HTML)
         self.assertIn('tiiny init', web_ui._INDEX_HTML)
         self.assertIn('/api/tiiny/login/job', web_ui._INDEX_HTML)
