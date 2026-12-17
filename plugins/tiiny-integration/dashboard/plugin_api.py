@@ -1,0 +1,134 @@
+"""Hermes Web Dashboard backend API for `tiiny-integration`.
+
+Mounted automatically by Hermes Dashboard at `/api/plugins/tiiny-integration/`
+with Hermes's own session authentication and profile scoping.
+Lives strictly inside `~/.hermes/plugins/tiiny-integration/dashboard/` (zero core patches).
+"""
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+import sys
+from typing import Any, Optional
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, ConfigDict
+
+
+def _load_service():
+    plugin_root = Path(__file__).resolve().parent.parent
+    pkg_name = '_tiiny_integration_dash_pkg'
+    if pkg_name not in sys.modules:
+        init_spec = importlib.util.spec_from_file_location(
+            pkg_name,
+            str(plugin_root / '__init__.py'),
+            submodule_search_locations=[str(plugin_root)],
+        )
+        assert init_spec is not None and init_spec.loader is not None
+        pkg_mod = importlib.util.module_from_spec(init_spec)
+        sys.modules[pkg_name] = pkg_mod
+        init_spec.loader.exec_module(pkg_mod)
+    svc_name = f'{pkg_name}.service'
+    if svc_name in sys.modules:
+        return sys.modules[svc_name]
+    spec = importlib.util.spec_from_file_location(svc_name, str(plugin_root / 'service.py'))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[svc_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_svc = _load_service()
+router = APIRouter()
+
+
+class ProfileSaveBody(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    model_id: str
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    min_p: Optional[float] = None
+    top_k: Optional[int] = None
+    presence_penalty: Optional[float] = None
+    frequency_penalty: Optional[float] = None
+    repetition_penalty: Optional[float] = None
+    max_tokens: Optional[int] = None
+    seed: Optional[int] = None
+    default_thinking: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class ResidencyModeBody(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    residency_mode: str
+
+
+class ModelIdBody(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    model_id: str
+
+
+class SyncBody(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    apply: bool = False
+
+
+@router.get('/status')
+def api_status() -> dict[str, Any]:
+    return _svc.get_tiiny_status()
+
+
+@router.get('/models')
+def api_models(modality: Optional[str] = None, only_resident: bool = False) -> dict[str, Any]:
+    return _svc.list_tiiny_models(modality=modality, only_resident=only_resident)
+
+
+@router.get('/profiles')
+def api_profiles() -> dict[str, Any]:
+    return _svc.manage_tiiny_profile(action='show')
+
+
+@router.post('/profiles')
+def api_save_profile(body: ProfileSaveBody) -> dict[str, Any]:
+    settings = {
+        k: v
+        for k, v in body.model_dump().items()
+        if k != 'model_id' and v is not None and v != ''
+    }
+    res = _svc.manage_tiiny_profile(action='set', model_id=body.model_id, settings=settings)
+    if not res.get('ok'):
+        raise HTTPException(status_code=422, detail=res.get('error', 'Validation failed'))
+    return res
+
+
+@router.post('/profiles/preset')
+def api_apply_preset(body: ModelIdBody) -> dict[str, Any]:
+    res = _svc.manage_tiiny_profile(action='preset', model_id=body.model_id)
+    if not res.get('ok'):
+        raise HTTPException(status_code=422, detail=res.get('error', 'Preset unavailable'))
+    return res
+
+
+@router.post('/profiles/reset')
+def api_reset_profile(body: ModelIdBody) -> dict[str, Any]:
+    res = _svc.manage_tiiny_profile(action='reset', model_id=body.model_id)
+    if not res.get('ok'):
+        raise HTTPException(status_code=400, detail=res.get('error', 'Reset failed'))
+    return res
+
+
+@router.post('/mode')
+def api_set_mode(body: ResidencyModeBody) -> dict[str, Any]:
+    res = _svc.manage_residency_mode(mode=body.residency_mode)
+    if not res.get('ok'):
+        raise HTTPException(status_code=422, detail=res.get('error', 'Invalid residency mode'))
+    return res
+
+
+@router.post('/sync')
+def api_sync(body: SyncBody) -> dict[str, Any]:
+    res = _svc.sync_tiiny_models(apply=body.apply)
+    if not res.get('ok'):
+        raise HTTPException(status_code=503, detail=res.get('error', 'Sync failed'))
+    return res

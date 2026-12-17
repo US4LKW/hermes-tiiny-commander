@@ -1,0 +1,14 @@
+{
+  "name": "tiiny-integration",
+  "label": "Tiiny Lab",
+  "description": "Live Tiiny Pocket Lab status, NPU residency mode (multi_fit / single_model), per-model sampling & Thinking profiles, and safe config.yaml sync",
+  "icon": "Zap",
+  "version": "1.2.0",
+  "tab": {
+    "path": "/tiiny",
+    "position": "after:skills",
+    "hidden": false
+  },
+  "entry": "dist/index.js",
+  "api": "plugin_api.py"
+}

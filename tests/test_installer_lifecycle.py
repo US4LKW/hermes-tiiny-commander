@@ -1,0 +1,376 @@
+"""Comprehensive automated tests for Hermes-Tiiny Universal Linux Installer & Portable Gateway."""
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+import urllib.error
+import urllib.request
+
+RELEASE_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(RELEASE_ROOT))
+
+from gateway.portable_gateway import GatewayRuntime, make_handler  # noqa: E402
+from installer import engine, hermes_mgr, net_utils, tiiny_cli, web_ui  # noqa: E402
+
+
+class MockTiinyDeviceHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        return
+
+    def _send(self, code, obj):
+        raw = json.dumps(obj).encode('utf-8')
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):  # noqa: N802
+        if self.path == '/api/v1/models':
+            self._send(200, {'models': [
+                {'model_id': 'Qwen/Qwen3.5-9B-Turbo', 'status': 'running', 'npu_usage': 24.0, 'type': 'chat'},
+                {'model_id': 'orcarouter/Qwen4-35B-A3B-Uncensored', 'status': 'downloaded', 'npu_usage': 48.0, 'type': 'chat'},
+                {'model_id': 'HiDream-ai/HiDream-O1-Image-Dev', 'status': 'downloaded', 'npu_usage': 23.0, 'type': 'image'},
+                {'model_id': 'Qwen/Qwen-Image-2.1-PE-T2I', 'status': 'downloaded', 'npu_usage': 19.0, 'type': 'enhancer'},
+            ]})
+        elif self.path == '/api/v1/models/running':
+            self._send(200, {'instances': {'running': [{'model_id': 'Qwen/Qwen3.5-9B-Turbo', 'active_request_count': 0}]}})
+        elif self.path == '/v1/models':
+            self._send(200, {'object': 'list', 'data': [
+                {'id': 'Qwen/Qwen3.5-9B-Turbo', 'context_length': 262144, 'thinking': {'supported': True, 'toggleable': True}},
+                {'id': 'orcarouter/Qwen4-35B-A3B-Uncensored', 'context_length': 262144, 'thinking': {'supported': True, 'toggleable': True, 'levels': ['low', 'high', 'xhigh']}},
+            ]})
+        else:
+            self._send(404, {'error': 'not found'})
+
+    def do_POST(self):  # noqa: N802
+        n = int(self.headers.get('Content-Length') or '0')
+        _ = self.rfile.read(n)
+        self._send(200, {'id': 'cmpl-1', 'choices': [{'message': {'role': 'assistant', 'content': 'ok'}}]})
+
+
+class UniversalInstallerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix='hermes-tiiny-reltest-'))
+        self.journal = engine.StateJournal(self.tmp / 'state.json')
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_01_net_utils_dual_urls_and_ipv4_validation(self) -> None:
+        self.assertTrue(net_utils.is_valid_ipv4('192.168.10.50'))
+        self.assertFalse(net_utils.is_valid_ipv4('not-an-ip'))
+        self.assertFalse(net_utils.is_valid_ipv4('0.0.0.0'))
+        self.assertFalse(net_utils.is_valid_ipv4('224.0.0.1'))
+        urls = net_utils.build_service_urls(8787, path='/', query='token=abc')
+        self.assertTrue(urls['hostname_url'].startswith('http://'))
+        self.assertTrue(urls['ip_url'].startswith('http://'))
+        self.assertIn(':8787/?token=abc', urls['hostname_url'])
+        self.assertIn(':8787/?token=abc', urls['ip_url'])
+
+    def test_02_portable_gateway_contracts_and_v4_receipts(self) -> None:
+        dev_srv = ThreadingHTTPServer(('127.0.0.1', 0), MockTiinyDeviceHandler)
+        dev_port = dev_srv.server_address[1]
+        threading.Thread(target=dev_srv.serve_forever, daemon=True).start()
+
+        rt = GatewayRuntime(
+            device_url=f'http://127.0.0.1:{dev_port}',
+            api_key='dev-key',
+            client_keys={'client-secret-key'},
+            state_dir=self.tmp / 'gw-state',
+        )
+        gw_srv = ThreadingHTTPServer(('127.0.0.1', 0), make_handler(rt))
+        gw_port = gw_srv.server_address[1]
+        threading.Thread(target=gw_srv.serve_forever, daemon=True).start()
+        try:
+            base = f'http://127.0.0.1:{gw_port}'
+            # /health open locally
+            with urllib.request.urlopen(base + '/health', timeout=5) as r:
+                h = json.loads(r.read().decode())
+                self.assertTrue(h['ok'])
+                self.assertEqual(h['version'], '0.8.4')
+
+            # Unauthorized /catalog rejected with 401
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(base + '/catalog', timeout=5)
+            self.assertEqual(ctx.exception.code, 401)
+
+            hdrs = {'Authorization': 'Bearer client-secret-key'}
+            req_cat = urllib.request.Request(base + '/catalog', headers=hdrs)
+            with urllib.request.urlopen(req_cat, timeout=5) as r:
+                cat = json.loads(r.read().decode())
+                caps = cat['tiiny_capabilities']['models']
+                self.assertIn('orcarouter/Qwen4-35B-A3B-Uncensored', caps)
+                self.assertIn('image_generate', caps['HiDream-ai/HiDream-O1-Image-Dev']['routes'])
+                self.assertIn('prompt_enhance', caps['Qwen/Qwen-Image-2.1-PE-T2I']['routes'])
+
+            # Chat completion + v4 receipt lookup + ACK
+            op_tok = 'v1.11111111111111111111111111111111'
+            op_proof = 'p1.22222222222222222222222222222222'
+            chat_hdrs = {
+                **hdrs,
+                'Content-Type': 'application/json',
+                'X-Tiiny-Operation-Id': op_tok,
+                'X-Tiiny-Operation-Proof': op_proof,
+            }
+            req_chat = urllib.request.Request(
+                base + '/v1/chat/completions',
+                data=json.dumps({'model': 'Qwen/Qwen3.5-9B-Turbo', 'messages': [{'role': 'user', 'content': 'hi'}]}).encode(),
+                headers=chat_hdrs,
+                method='POST',
+            )
+            with urllib.request.urlopen(req_chat, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+
+            req_rcpt = urllib.request.Request(
+                base + '/v1/tiiny/settlement-receipt',
+                headers={**hdrs, 'X-Tiiny-Operation-Id': op_tok, 'X-Tiiny-Operation-Proof': op_proof},
+            )
+            with urllib.request.urlopen(req_rcpt, timeout=5) as r:
+                ev = json.loads(r.read().decode())
+                self.assertEqual(ev['status'], 'settled')
+                rsha = ev['receipt_sha256']
+
+            req_ack = urllib.request.Request(
+                base + '/v1/tiiny/settlement-ack',
+                data=b'',
+                headers={**hdrs, 'X-Tiiny-Operation-Id': op_tok, 'X-Tiiny-Operation-Proof': op_proof, 'X-Tiiny-Receipt-SHA256': rsha},
+                method='POST',
+            )
+            with urllib.request.urlopen(req_ack, timeout=5) as r:
+                ack = json.loads(r.read().decode())
+                self.assertTrue(ack['acknowledged'])
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+            dev_srv.shutdown()
+            dev_srv.server_close()
+
+    def test_03_install_commit_and_mid_interrupt_repair_lifecycle(self) -> None:
+        steps_seen = []
+        logs = []
+
+        # 1. Simulate Ctrl+C mid-install (at plugins step)
+        with (
+            mock.patch.object(hermes_mgr, 'ensure_hermes_installed_and_updated', return_value={'binary': '/fake/hermes', 'version': '1.0.6'}),
+            mock.patch.object(hermes_mgr, 'ensure_hermes_webapp_and_dashboard', return_value={'hermes-gateway.service': 'active'}),
+            mock.patch.object(hermes_mgr, 'ensure_tiiny_gateway', return_value={'action': 'installed', 'health': {'ok': True}}),
+            mock.patch.object(tiiny_cli, 'fetch_tiiny_api_key', return_value='k'),
+            mock.patch.object(hermes_mgr, 'install_plugins_atomic', side_effect=KeyboardInterrupt()),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                engine.execute_install_pipeline(
+                    release_root=RELEASE_ROOT,
+                    journal=self.journal,
+                    mode='install',
+                    device_ip='192.168.10.50',
+                    tiiny_binary='/fake/tiiny',
+                    log=logs.append,
+                    on_step=lambda a, b, c: steps_seen.append((a, b)),
+                )
+
+        st_mid = self.journal.load()
+        self.assertEqual(st_mid.status, 'INTERRUPTED')
+        self.assertEqual(st_mid.current_step, 'plugins')
+
+        # inspect_host must recommend 'repair' after interruption!
+        snap = engine.inspect_host(self.journal)
+        self.assertEqual(snap['recommended_mode'], 'repair')
+
+        # 2. Now run repair -> reaches COMMITTED_COMPLETE
+        with (
+            mock.patch.object(hermes_mgr, 'ensure_hermes_installed_and_updated', return_value={'binary': '/fake/hermes', 'version': '1.0.6'}),
+            mock.patch.object(hermes_mgr, 'ensure_hermes_webapp_and_dashboard', return_value={'hermes-gateway.service': 'active'}),
+            mock.patch.object(hermes_mgr, 'ensure_tiiny_gateway', return_value={'action': 'installed', 'health': {'ok': True}}),
+            mock.patch.object(tiiny_cli, 'fetch_tiiny_api_key', return_value='k'),
+            mock.patch.object(hermes_mgr, 'install_plugins_atomic', return_value={'tiiny-integration': {'validate_ok': True}}),
+            mock.patch.object(hermes_mgr, 'configure_hermes_for_tiiny', return_value={'sync': {'status': 'CLEAN'}}),
+            mock.patch.object(hermes_mgr, 'restart_and_verify_stack', return_value={'hermes_git_clean': True}),
+        ):
+            res = engine.execute_install_pipeline(
+                release_root=RELEASE_ROOT,
+                journal=self.journal,
+                mode='repair',
+                device_ip='192.168.10.50',
+                tiiny_binary='/fake/tiiny',
+                log=logs.append,
+                on_step=lambda a, b, c: steps_seen.append((a, b)),
+            )
+
+        self.assertTrue(res['ok'])
+        self.assertEqual(self.journal.load().status, 'COMMITTED_COMPLETE')
+        # Reference card MUST include WebApp URL, Tiiny Lab URL, and `hermes update` warning!
+        card_txt = res['reference_card']['text']
+        self.assertIn(':9120', card_txt)
+        self.assertIn(':9119/tiiny', card_txt)
+        self.assertIn('hermes update', card_txt)
+        self.assertIn('Do NOT click "Try again"', card_txt)
+
+    def test_04_stage2_5_model_preview_and_web_ui_token_auth(self) -> None:
+        # Test Stage 2.5 preview normalization (including Qwen4 auto_optimization badge)
+        dev_srv = ThreadingHTTPServer(('127.0.0.1', 0), MockTiinyDeviceHandler)
+        dev_port = dev_srv.server_address[1]
+        threading.Thread(target=dev_srv.serve_forever, daemon=True).start()
+        try:
+            inv = tiiny_cli.fetch_device_models(gateway_url=f'http://127.0.0.1:{dev_port}')
+            # Direct /api/v1/models check
+            with urllib.request.urlopen(f'http://127.0.0.1:{dev_port}/api/v1/models', timeout=5) as r:
+                raw = json.loads(r.read().decode())
+            norm = tiiny_cli._normalize_preview_models(raw, source='mock')
+            self.assertEqual(norm['total_count'], 4)
+            self.assertEqual(len(norm['chat_models']), 2)
+            self.assertEqual(len(norm['image_models']), 1)
+            self.assertEqual(len(norm['enhancer_models']), 1)
+            q4 = [m for m in norm['chat_models'] if 'Qwen4' in m['model_id']][0]
+            self.assertIn('Anti-loop', q4['auto_optimization'])
+
+            # Test Web Installer HTTP Server token security + endpoints
+            sess = web_ui.WebInstallerSession(RELEASE_ROOT, self.journal)
+            wsrv = ThreadingHTTPServer(('127.0.0.1', 0), web_ui.make_web_handler(sess))
+            wport = wsrv.server_address[1]
+            threading.Thread(target=wsrv.serve_forever, daemon=True).start()
+            try:
+                # Bad token -> 403
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f'http://127.0.0.1:{wport}/?token=wrong', timeout=5)
+                self.assertEqual(ctx.exception.code, 403)
+
+                # Valid token -> 200 HTML
+                with urllib.request.urlopen(f'http://127.0.0.1:{wport}/?token={sess.token}', timeout=5) as r:
+                    html = r.read().decode('utf-8')
+                    self.assertEqual(r.status, 200)
+                    self.assertIn('TiinyOS &rarr; Settings &rarr; Network', html)
+                    self.assertIn('Finish &amp; Stop Installer', html)
+                    self.assertIn('hermes update', html)
+
+                # /api/finish sets stop_event cleanly
+                req_fin = urllib.request.Request(
+                    f'http://127.0.0.1:{wport}/api/finish?token={sess.token}',
+                    data=json.dumps({'message': 'Done!'}).encode(),
+                    headers={'Content-Type': 'application/json'},
+                    method='POST',
+                )
+                with urllib.request.urlopen(req_fin, timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                self.assertTrue(sess.stop_event.is_set())
+            finally:
+                wsrv.shutdown()
+                wsrv.server_close()
+        finally:
+            dev_srv.shutdown()
+            dev_srv.server_close()
+
+    def test_05_release_hygiene_zero_cyrillic_zero_private_leaks_and_syntax(self) -> None:
+        cyrillic_re = re.compile(r'[\u0400-\u04FF]')
+        forbidden_tokens = ('trade.local', 'btcadmin', '192.168.10.66', '192.168.10.152', 'hermes-project')
+        bad_cyrillic = []
+        bad_private = []
+        py_files = []
+
+        for p in sorted(RELEASE_ROOT.rglob('*')):
+            if not p.is_file() or '__pycache__' in p.parts or '.git' in p.parts:
+                continue
+            if p.suffix.lower() in ('.jpg', '.jpeg', '.png', '.webp', '.gif', '.ico'):
+                continue
+            rel = p.relative_to(RELEASE_ROOT).as_posix()
+            if rel == 'tests/test_installer_lifecycle.py':
+                py_files.append(p)
+                continue
+            text = p.read_text(encoding='utf-8', errors='ignore')
+            if cyrillic_re.search(text):
+                bad_cyrillic.append(rel)
+            for tok in forbidden_tokens:
+                if tok in text:
+                    bad_private.append(f'{rel}:{tok}')
+            if p.suffix == '.py':
+                py_files.append(p)
+
+        self.assertEqual(bad_cyrillic, [], f'Cyrillic found in release/: {bad_cyrillic}')
+        self.assertEqual(bad_private, [], f'Private host references found in release/: {bad_private}')
+
+        # Verify bash syntax of install.sh
+        sh = RELEASE_ROOT / 'install.sh'
+        self.assertTrue(os.access(sh, os.X_OK), 'release/install.sh must be executable')
+        subprocess.run(['bash', '-n', str(sh)], check=True)
+
+        # Verify Python syntax of every .py file in release/
+        subprocess.run([sys.executable, '-m', 'py_compile', *[str(f) for f in py_files]], check=True)
+
+    def test_06_dual_uninstall_scopes_always_preserve_tiiny_cli(self) -> None:
+        fake_home = self.tmp / 'fake-home'
+        fake_hermes = fake_home / '.hermes'
+        (fake_hermes / 'plugins/tiiny-integration').mkdir(parents=True)
+        (fake_hermes / 'plugins/image_gen/tiiny').mkdir(parents=True)
+        (fake_hermes / 'tiiny-gateway-portable').mkdir(parents=True)
+        (fake_hermes / 'hermes-agent').mkdir(parents=True)
+        (fake_hermes / 'sessions').mkdir(parents=True)
+        (fake_hermes / 'sessions/chat1.json').write_text('{}', encoding='utf-8')
+        (fake_hermes / 'tiiny-model-profiles.json').write_text('{"schema":1,"models":{}}', encoding='utf-8')
+        (fake_home / '.local/bin').mkdir(parents=True)
+        (fake_home / '.local/bin/hermes').write_text('#!/bin/sh\n', encoding='utf-8')
+        # Official Tiiny CLI & auth profile MUST NEVER be deleted!
+        (fake_home / '.local/bin/tiiny').write_text('#!/bin/sh\n', encoding='utf-8')
+        (fake_home / '.tiiny').mkdir(parents=True)
+        (fake_home / '.tiiny/profile.json').write_text('{"ready":true}', encoding='utf-8')
+
+        logs: list[str] = []
+        with (
+            mock.patch.object(Path, 'home', return_value=fake_home),
+            mock.patch.dict(os.environ, {'HERMES_HOME': str(fake_hermes)}),
+            mock.patch.object(hermes_mgr, '_systemctl_user', return_value=(0, '', '')),
+        ):
+            # 1. Integration-only uninstall preserves Hermes + sessions + profiles + Tiiny CLI
+            r1 = engine.execute_install_pipeline(
+                release_root=RELEASE_ROOT,
+                journal=self.journal,
+                mode='uninstall',
+                device_ip=None,
+                tiiny_binary=str(fake_home / '.local/bin/tiiny'),
+                log=logs.append,
+                on_step=lambda *_a: None,
+                remove_profiles_on_uninstall=False,
+                uninstall_scope='integration_only',
+            )
+            self.assertTrue(r1['ok'])
+            self.assertFalse((fake_hermes / 'plugins/tiiny-integration').exists())
+            self.assertFalse((fake_hermes / 'plugins/image_gen/tiiny').exists())
+            self.assertFalse((fake_hermes / 'tiiny-gateway-portable').exists())
+            self.assertTrue((fake_hermes / 'hermes-agent').exists())
+            self.assertTrue((fake_hermes / 'sessions/chat1.json').exists())
+            self.assertTrue((fake_hermes / 'tiiny-model-profiles.json').exists())
+            self.assertTrue((fake_home / '.local/bin/hermes').exists())
+            self.assertTrue((fake_home / '.local/bin/tiiny').exists())
+            self.assertTrue((fake_home / '.tiiny/profile.json').exists())
+
+            # 2. Full removal deletes Hermes + ~/.hermes + hermes launcher, NEVER touches Official Tiiny CLI!
+            r2 = engine.execute_install_pipeline(
+                release_root=RELEASE_ROOT,
+                journal=self.journal,
+                mode='uninstall',
+                device_ip=None,
+                tiiny_binary=str(fake_home / '.local/bin/tiiny'),
+                log=logs.append,
+                on_step=lambda *_a: None,
+                uninstall_scope='full_with_hermes',
+            )
+            self.assertTrue(r2['ok'])
+            self.assertEqual(r2['uninstall_scope'], 'full_with_hermes')
+            self.assertFalse(fake_hermes.exists())
+            self.assertFalse((fake_home / '.local/bin/hermes').exists())
+            # Official Tiiny CLI MUST STILL EXIST UNTOUCHED!
+            self.assertTrue((fake_home / '.local/bin/tiiny').is_file())
+            self.assertTrue((fake_home / '.tiiny/profile.json').is_file())
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

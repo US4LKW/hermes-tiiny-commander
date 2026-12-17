@@ -1,0 +1,12 @@
+name: tiiny
+label: Tiiny Pocket Lab Image Provider
+version: 1.0.1
+description: >
+  Dynamic local image generation & prompt enhancement provider for Hermes Agent
+  via Tiiny Pocket Lab Gateway (127.0.0.1:8767). Discovers all installed image
+  and prompt-enhancer models live from /catalog with zero hardcoded model IDs.
+author: Hermes-Tiiny Integration
+kind: backend
+requires_hermes: ">=1.0.0"
+requires_env:
+  - TIINY_API_KEY

@@ -1,0 +1,422 @@
+"""Safe dead-model config.yaml audit and self-heal for Tiiny-backed entries (CP-04 / A15 / G11).
+
+Design invariants:
+  - Never patches Hermes core; operates strictly on external `config.yaml` under `config.yaml.lock`.
+  - Never modifies non-Tiiny providers (only entries targeting `127.0.0.1:8767` / `localhost:8767`).
+  - Never modifies `config.yaml` on transient states (`downloading`, `loading`, `unready`,
+    Gateway unhealthy/uncertain, or single-read absence).
+  - Mutates ONLY after two independent consecutive complete live inventory snapshots confirm
+    the configured model is completely absent from installed records.
+  - Preserves user comments, formatting, and unrelated keys via surgical line replacement
+    validated by full YAML re-parse before atomic temp + fsync + replace, with `0600` backup.
+"""
+from __future__ import annotations
+
+import copy
+import datetime as dt
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import stat
+from typing import Any
+import urllib.parse
+import yaml
+
+try:
+    from hermes_tiiny.dynamic_registry import DynamicRegistry
+    from hermes_tiiny.recovery_policy import need
+except ImportError:
+    from dynamic_registry import DynamicRegistry  # type: ignore
+    from recovery_policy import need  # type: ignore
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def is_tiiny_base_url(url: Any) -> bool:
+    """Return True iff url targets the local Tiiny Gateway on port 8767."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    parsed = urllib.parse.urlsplit(url.strip())
+    return parsed.scheme in ('http', 'https') and parsed.hostname in ('127.0.0.1', 'localhost') and parsed.port == 8767
+
+
+def map_reasoning_effort_to_thinking(effort: Any) -> str:
+    """Map Hermes delegation reasoning_effort setting to Gateway Thinking mode key."""
+    if effort is None or effort == '' or effort == 'auto':
+        return 'default'
+    if not isinstance(effort, str):
+        return 'default'
+    low = effort.strip().lower()
+    if low in ('none', 'off'):
+        return 'off'
+    return f'level:{low}'
+
+
+def choose_replacement_model(
+    registry: DynamicRegistry,
+    *,
+    role_name: str,
+    thinking_mode: str = 'default',
+) -> dict[str, Any] | None:
+    """Select the best live installed chat model for a role without evicting or guessing."""
+    candidates: list[tuple[tuple[Any, ...], str, str]] = []
+    for model_id in registry.chat_models():
+        rec = registry.records[model_id]
+        if not rec.installed_ready or 'text' not in rec.routes:
+            continue
+        effective_mode = thinking_mode
+        if effective_mode not in rec.thinking_modes:
+            if thinking_mode != 'default':
+                continue
+            effective_mode = 'default'
+        if effective_mode not in rec.thinking_modes:
+            continue
+        low = model_id.lower()
+        is_coder = ('coder' in low or 'flint' in low or 'code' in low)
+        is_turbo = ('turbo' in low)
+        ctx = rec.declared_input_limit or 0
+
+        if role_name == 'fast':
+            # Prefer already-resident model, then turbo/smaller naming, then large context
+            key = (not rec.resident, not is_turbo, -ctx, model_id)
+        elif role_name in ('coding', 'deep_coding'):
+            key = (not is_coder, -ctx, not rec.resident, model_id)
+        else:
+            # default / general: prefer large context, turbo/resident tie-breakers
+            key = (-ctx, not rec.resident, not is_turbo, model_id)
+        candidates.append((key, model_id, effective_mode))
+
+    if not candidates and thinking_mode != 'default':
+        # Fallback to 'default' thinking mode only if no model supports explicit level
+        return choose_replacement_model(registry, role_name=role_name, thinking_mode='default')
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    _, chosen, eff_mode = candidates[0]
+    rec = registry.records[chosen]
+    return {
+        'model_id': chosen,
+        'thinking_mode': eff_mode,
+        'resident': rec.resident,
+        'declared_input_limit': rec.declared_input_limit,
+        'supported_thinking_modes': list(rec.thinking_modes),
+    }
+
+
+def _extract_tiiny_targets(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    targets: list[dict[str, Any]] = []
+    model_sec = cfg.get('model')
+    if isinstance(model_sec, dict) and is_tiiny_base_url(model_sec.get('base_url')):
+        default_m = model_sec.get('default')
+        if isinstance(default_m, str) and default_m.strip():
+            targets.append({
+                'kind': 'model_default',
+                'role': 'default',
+                'configured_model': default_m.strip(),
+                'thinking_mode': 'default',
+                'reasoning_effort': None,
+            })
+
+    delegation = cfg.get('delegation')
+    if isinstance(delegation, dict):
+        backends = delegation.get('backends')
+        if isinstance(backends, dict):
+            mmap = backends.get('model_map')
+            if isinstance(mmap, dict) and isinstance(mmap.get('options'), list):
+                for idx, opt in enumerate(mmap['options']):
+                    if not isinstance(opt, dict):
+                        continue
+                    if not is_tiiny_base_url(opt.get('base_url')):
+                        continue
+                    m = opt.get('model')
+                    name = str(opt.get('name') or f'option_{idx}')
+                    if isinstance(m, str) and m.strip():
+                        effort = opt.get('reasoning_effort')
+                        targets.append({
+                            'kind': 'delegation_option',
+                            'option_name': name,
+                            'option_index': idx,
+                            'role': name,
+                            'configured_model': m.strip(),
+                            'thinking_mode': map_reasoning_effort_to_thinking(effort),
+                            'reasoning_effort': effort,
+                        })
+    return targets
+
+
+def audit_config(
+    config_path: Path,
+    registry_first: DynamicRegistry,
+    registry_second: DynamicRegistry,
+    *,
+    gateway_health: dict[str, Any],
+) -> dict[str, Any]:
+    """Read-only two-snapshot audit of Tiiny-backed models in Hermes config.yaml."""
+    path = Path(config_path)
+    need(path.is_file() and not path.is_symlink(), 'CONFIG_PATH_SCOPE')
+    raw = path.read_bytes()
+    cfg = yaml.safe_load(raw.decode('utf-8'))
+    need(isinstance(cfg, dict), 'CONFIG_YAML_INVALID')
+
+    health_ok = (
+        isinstance(gateway_health, dict)
+        and gateway_health.get('ok') is True
+        and gateway_health.get('uncertain') is False
+    )
+    inv_ok = (
+        registry_first.source == 'live_management'
+        and registry_second.source == 'live_management'
+        and len(registry_first.chat_models()) > 0
+        and len(registry_second.chat_models()) > 0
+    )
+
+    targets = _extract_tiiny_targets(cfg)
+    entries: list[dict[str, Any]] = []
+    confirmed_dead: list[dict[str, Any]] = []
+    unready_holds: list[dict[str, Any]] = []
+
+    for t in targets:
+        m = t['configured_model']
+        r1 = registry_first.records.get(m)
+        r2 = registry_second.records.get(m)
+        if not health_ok or not inv_ok:
+            status = 'UNCONFIRMED_GATEWAY_OR_INVENTORY'
+            unready_holds.append({**t, 'status': status})
+            entries.append({**t, 'status': status})
+            continue
+        if r1 is not None or r2 is not None:
+            if r1 is not None and r2 is not None and r1.installed_ready and r2.installed_ready and 'text' in r2.routes:
+                entries.append({**t, 'status': 'PRESENT_READY', 'resident': r2.resident})
+            else:
+                state = (r2 or r1).status if (r2 or r1) is not None else 'transient'
+                item = {**t, 'status': 'TRANSIENT_OR_UNREADY_HOLD', 'observed_state': state}
+                unready_holds.append(item)
+                entries.append(item)
+            continue
+
+        # Absent from BOTH complete live snapshots -> confirmed deleted
+        replacement = choose_replacement_model(
+            registry_second,
+            role_name=t['role'],
+            thinking_mode=t['thinking_mode'],
+        )
+        item = {
+            **t,
+            'status': 'CONFIRMED_DEAD_MODEL',
+            'replacement': replacement,
+        }
+        confirmed_dead.append(item)
+        entries.append(item)
+
+    return {
+        'schema': 1,
+        'config_path': str(path),
+        'config_sha256': sha256_bytes(raw),
+        'gateway_health_ok': health_ok,
+        'inventory_complete': inv_ok,
+        'targets_checked': len(targets),
+        'confirmed_dead_count': len(confirmed_dead),
+        'unready_hold_count': len(unready_holds),
+        'entries': entries,
+        'confirmed_dead': confirmed_dead,
+        'unready_holds': unready_holds,
+    }
+
+
+def _apply_surgical_yaml_updates(text: str, changes: list[dict[str, Any]]) -> str:
+    """Apply minimal line-preserving replacements for confirmed dead model entries only."""
+    lines = text.splitlines(keepends=True)
+    default_change = next((c for c in changes if c['kind'] == 'model_default'), None)
+    option_changes = {c['option_name']: c for c in changes if c['kind'] == 'delegation_option'}
+
+    in_model_block = False
+    in_delegation_block = False
+    current_option_name: str | None = None
+    applied_default = False
+    applied_options: set[str] = set()
+
+    out: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(' '))
+
+        # Track top-level YAML sections
+        if indent == 0 and stripped and not stripped.startswith('#'):
+            in_model_block = stripped.startswith('model:')
+            in_delegation_block = stripped.startswith('delegation:')
+            current_option_name = None
+
+        if in_model_block and default_change is not None and not applied_default:
+            m = re.match(r'^(\s+default:\s*)(.+?)(\s*(?:#.*)?\r?\n?)$', line)
+            if m and m.group(2).strip().strip('"\'') == default_change['old_model']:
+                line = f"{m.group(1)}{default_change['new_model']}{m.group(3)}"
+                applied_default = True
+
+        if in_delegation_block:
+            nm = re.match(r'^\s*-\s+name:\s*([^\s#]+)', line)
+            if nm:
+                current_option_name = nm.group(1).strip().strip('"\'')
+            elif current_option_name in option_changes and current_option_name not in applied_options:
+                chg = option_changes[current_option_name]
+                mm = re.match(r'^(\s+model:\s*)(.+?)(\s*(?:#.*)?\r?\n?)$', line)
+                if mm and mm.group(2).strip().strip('"\'') == chg['old_model']:
+                    line = f"{mm.group(1)}{chg['new_model']}{mm.group(3)}"
+                    applied_options.add(current_option_name)
+
+        out.append(line)
+
+    if default_change is not None:
+        need(applied_default, 'SURGICAL_UPDATE_DEFAULT_NOT_FOUND')
+    need(applied_options == set(option_changes.keys()), 'SURGICAL_UPDATE_OPTION_NOT_FOUND')
+    return ''.join(out)
+
+
+def _fsync_dir(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def sync_config_if_needed(
+    config_path: Path,
+    registry_first: DynamicRegistry,
+    registry_second: DynamicRegistry,
+    *,
+    gateway_health: dict[str, Any],
+    lock_path: Path | None = None,
+    dry_run: bool = True,
+    backup: bool = True,
+) -> dict[str, Any]:
+    """Audit and optionally heal confirmed-deleted Tiiny model links under config.yaml.lock."""
+    path = Path(config_path)
+    audit = audit_config(path, registry_first, registry_second, gateway_health=gateway_health)
+
+    if not audit['gateway_health_ok'] or not audit['inventory_complete']:
+        return {
+            'status': 'NOOP_UNCONFIRMED_INVENTORY',
+            'modified': False,
+            'dry_run': dry_run,
+            'audit': audit,
+            'changes': [],
+            'notices': [],
+        }
+
+    planned: list[dict[str, Any]] = []
+    for item in audit['confirmed_dead']:
+        rep = item.get('replacement')
+        if rep is None:
+            continue
+        planned.append({
+            'kind': item['kind'],
+            'role': item['role'],
+            'option_name': item.get('option_name'),
+            'old_model': item['configured_model'],
+            'new_model': rep['model_id'],
+            'thinking_mode': rep['thinking_mode'],
+            'reason': 'CONFIRMED_ABSENT_TWO_CONSECUTIVE_READS',
+        })
+
+    if not planned:
+        return {
+            'status': 'CLEAN_NO_CHANGES_NEEDED',
+            'modified': False,
+            'dry_run': dry_run,
+            'audit': audit,
+            'changes': [],
+            'notices': [],
+        }
+
+    if dry_run:
+        return {
+            'status': 'WOULD_HEAL_CONFIRMED_DEAD_MODELS',
+            'modified': False,
+            'dry_run': True,
+            'audit': audit,
+            'changes': planned,
+            'notices': [
+                f"Dead Tiiny model {c['old_model']!r} ({c['role']}) confirmed absent; would heal to {c['new_model']!r}."
+                for c in planned
+            ],
+        }
+
+    # Live mutation path: lock -> verify preimage -> backup -> surgical edit -> YAML verify -> atomic replace
+    lpath = Path(lock_path) if lock_path is not None else path.parent / f'{path.name}.lock'
+    lfd = os.open(lpath, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.fchmod(lfd, 0o600)
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+
+        st = path.lstat()
+        need(not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode), 'CONFIG_NOT_REGULAR_FILE')
+        before_bytes = path.read_bytes()
+        before_sha = sha256_bytes(before_bytes)
+        need(before_sha == audit['config_sha256'], 'CONFIG_PREIMAGE_CHANGED_UNDER_LOCK')
+
+        before_cfg = yaml.safe_load(before_bytes.decode('utf-8'))
+        need(isinstance(before_cfg, dict), 'CONFIG_BEFORE_YAML_INVALID')
+
+        after_text = _apply_surgical_yaml_updates(before_bytes.decode('utf-8'), planned)
+        after_bytes = after_text.encode('utf-8')
+        after_cfg = yaml.safe_load(after_text)
+        need(isinstance(after_cfg, dict), 'CONFIG_AFTER_YAML_INVALID')
+
+        # Verify zero unrelated top-level key mutations
+        expected_cfg = copy.deepcopy(before_cfg)
+        for chg in planned:
+            if chg['kind'] == 'model_default':
+                expected_cfg['model']['default'] = chg['new_model']
+            elif chg['kind'] == 'delegation_option':
+                for opt in expected_cfg['delegation']['backends']['model_map']['options']:
+                    if isinstance(opt, dict) and opt.get('name') == chg['option_name']:
+                        opt['model'] = chg['new_model']
+        need(after_cfg == expected_cfg, 'CONFIG_DIFF_SCOPE_VIOLATION')
+
+        backup_path: str | None = None
+        if backup:
+            ts = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+            bpath = path.parent / f'{path.name}.bak-tiiny-sync-{ts}'
+            bfd = os.open(bpath, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            try:
+                os.write(bfd, before_bytes)
+                os.fsync(bfd)
+            finally:
+                os.close(bfd)
+            backup_path = str(bpath)
+
+        tmp_path = path.parent / f'.{path.name}.tiiny-sync.{os.getpid()}.tmp'
+        tfd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.write(tfd, after_bytes)
+            os.fsync(tfd)
+        finally:
+            os.close(tfd)
+        os.chmod(tmp_path, stat.S_IMODE(st.st_mode))
+        os.replace(tmp_path, path)
+        _fsync_dir(path.parent)
+
+        after_sha = sha256_bytes(after_bytes)
+        return {
+            'status': 'HEALED_CONFIRMED_DEAD_MODELS',
+            'modified': True,
+            'dry_run': False,
+            'before_sha256': before_sha,
+            'after_sha256': after_sha,
+            'backup_path': backup_path,
+            'audit': audit,
+            'changes': planned,
+            'notices': [
+                f"Healed confirmed-deleted Tiiny model {c['old_model']!r} ({c['role']}) -> {c['new_model']!r}."
+                for c in planned
+            ],
+        }
+    finally:
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        finally:
+            os.close(lfd)

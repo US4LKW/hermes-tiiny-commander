@@ -1,0 +1,286 @@
+"""Unified zero-core-patch Tiiny Pocket Lab plugin for Hermes Agent v1.0.4+.
+
+Uses exclusively official public PluginContext APIs:
+  - ctx.register_tool(...)
+  - ctx.register_hook("transform_api_error_classification", ...)
+  - ctx.register_command("tiiny", ...)
+  - ctx.register_cli_command("tiiny", ...)
+Plus native Dashboard extension in `dashboard/` (mounted automatically by Hermes Dashboard).
+
+Zero imports of private Hermes internals and zero core file patches (A15/G11).
+"""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from .core.native_error_adapter import transform_api_error_classification
+from .llm_middleware import apply_tiiny_profile_middleware
+from .prompt_section import render_tiiny_prompt_section
+from .service import (
+    format_slash_output,
+    get_tiiny_status,
+    list_tiiny_models,
+    manage_residency_mode,
+    manage_tiiny_profile,
+    sync_tiiny_models,
+)
+
+_STATUS_SCHEMA: dict[str, Any] = {
+    'name': 'tiiny_status',
+    'description': (
+        'Check live Tiiny Pocket Lab Gateway health, NPU headroom, resident models, '
+        'v4 receipt contract status, saved model profiles count, and dry-run config.yaml audit.'
+    ),
+    'parameters': {'type': 'object', 'properties': {}, 'additionalProperties': False},
+}
+
+_MODELS_SCHEMA: dict[str, Any] = {
+    'name': 'tiiny_models',
+    'description': (
+        'List currently installed models on Tiiny Pocket Lab with live residency, NPU usage %, '
+        'modalities, declared context limits, supported Thinking modes, saved profiles, and presets.'
+    ),
+    'parameters': {
+        'type': 'object',
+        'properties': {
+            'modality': {
+                'type': 'string',
+                'description': 'Optional filter: text, tool_use, image_generate, or prompt_enhance.',
+            },
+            'only_resident': {
+                'type': 'boolean',
+                'description': 'If true, return only models currently loaded on the NPU.',
+                'default': False,
+            },
+        },
+        'additionalProperties': False,
+    },
+}
+
+_SYNC_SCHEMA: dict[str, Any] = {
+    'name': 'tiiny_sync_models',
+    'description': (
+        'Audit Hermes config.yaml (model.default and advanced-delegation model_map) against '
+        'live Tiiny inventory across two consecutive reads. With apply=false (default), previews '
+        'changes without writing; with apply=true, heals confirmed-deleted models under '
+        'config.yaml.lock with a 0600 backup.'
+    ),
+    'parameters': {
+        'type': 'object',
+        'properties': {
+            'apply': {
+                'type': 'boolean',
+                'description': 'Set true to atomically apply confirmed dead-model replacements.',
+                'default': False,
+            },
+        },
+        'additionalProperties': False,
+    },
+}
+
+_PROFILE_SCHEMA: dict[str, Any] = {
+    'name': 'tiiny_profile',
+    'description': (
+        'Inspect, set, apply recommended preset, or reset per-model default parameters '
+        '(temperature, top_p, top_k, presence_penalty, repetition_penalty, default_thinking) '
+        'stored in ~/.hermes/tiiny-model-profiles.json and validated against live /catalog.'
+    ),
+    'parameters': {
+        'type': 'object',
+        'properties': {
+            'action': {'type': 'string', 'enum': ['show', 'set', 'preset', 'reset']},
+            'model_id': {'type': 'string', 'description': 'Exact installed Tiiny model ID.'},
+            'settings': {
+                'type': 'object',
+                'description': 'Optional profile settings dict for action=set.',
+            },
+        },
+        'required': ['action'],
+        'additionalProperties': False,
+    },
+}
+
+
+def _tool_status(args: dict[str, Any], **kwargs: Any) -> str:
+    return json.dumps(get_tiiny_status(), ensure_ascii=False, sort_keys=True)
+
+
+def _tool_models(args: dict[str, Any], **kwargs: Any) -> str:
+    modality = args.get('modality') if isinstance(args, dict) else None
+    only_res = bool(args.get('only_resident', False)) if isinstance(args, dict) else False
+    return json.dumps(list_tiiny_models(modality=modality, only_resident=only_res), ensure_ascii=False, sort_keys=True)
+
+
+def _tool_sync(args: dict[str, Any], **kwargs: Any) -> str:
+    apply_flag = bool(args.get('apply', False)) if isinstance(args, dict) else False
+    return json.dumps(sync_tiiny_models(apply=apply_flag), ensure_ascii=False, sort_keys=True)
+
+
+def _tool_profile(args: dict[str, Any], **kwargs: Any) -> str:
+    d = args if isinstance(args, dict) else {}
+    return json.dumps(
+        manage_tiiny_profile(
+            action=str(d.get('action') or 'show'),
+            model_id=d.get('model_id'),
+            settings=d.get('settings') if isinstance(d.get('settings'), dict) else None,
+        ),
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+
+
+def handle_slash_command(raw_args: str = '') -> str:
+    """In-session `/tiiny [status|models|sync|profile]` handler."""
+    parts = [p for p in (raw_args or '').strip().split() if p]
+    sub = parts[0].lower() if parts else 'status'
+    rest = parts[1:]
+
+    if sub == 'status':
+        return format_slash_output('status', get_tiiny_status())
+    if sub == 'models':
+        only_res = '--resident' in rest
+        modality = next((p for p in rest if not p.startswith('-')), None)
+        return format_slash_output('models', list_tiiny_models(modality=modality, only_resident=only_res))
+    if sub == 'sync':
+        apply_flag = '--apply' in rest
+        return format_slash_output('sync', sync_tiiny_models(apply=apply_flag))
+    if sub == 'profile':
+        act = rest[0].lower() if rest else 'show'
+        model_id = rest[1] if len(rest) >= 2 else None
+        if act in ('show', 'preset', 'reset'):
+            return format_slash_output('profile', manage_tiiny_profile(action=act, model_id=model_id))
+        return 'Usage: /tiiny profile [show [model_id] | preset <model_id> | reset <model_id>]'
+    if sub == 'mode':
+        new_mode = rest[0].lower() if rest else None
+        return format_slash_output('mode', manage_residency_mode(mode=new_mode))
+    return 'Usage: /tiiny [status | models [modality] [--resident] | sync [--apply] | mode [multi_fit|single_model] | profile [show|preset|reset]]'
+
+
+def _setup_cli(parser: Any) -> None:
+    parser.add_argument('--json', action='store_true', dest='as_json', help='Print raw JSON output')
+    sub = parser.add_subparsers(dest='tiiny_action')
+
+    st_p = sub.add_parser('status', help='Show live Tiiny Gateway health, NPU headroom, and config sync status')
+    st_p.add_argument('--json', action='store_true', dest='as_json', help='Print raw JSON output')
+
+    mp = sub.add_parser('models', help='List live installed Tiiny models')
+    mp.add_argument('--modality', default=None, help='Filter by route (text, tool_use, image_generate, prompt_enhance)')
+    mp.add_argument('--resident', action='store_true', help='Show only currently loaded NPU models')
+    mp.add_argument('--json', action='store_true', dest='as_json', help='Print raw JSON output')
+
+    sp = sub.add_parser('sync', help='Audit or heal confirmed-deleted Tiiny models in config.yaml')
+    sp.add_argument('--apply', action='store_true', help='Apply replacements under config.yaml.lock with backup')
+    sp.add_argument('--json', action='store_true', dest='as_json', help='Print raw JSON output')
+
+    pp = sub.add_parser('profile', help='Manage per-model default parameters in tiiny-model-profiles.json')
+    pp.add_argument('profile_action', choices=['show', 'set', 'preset', 'reset'], default='show', nargs='?')
+    pp.add_argument('model_id', nargs='?', default=None)
+    pp.add_argument('--temperature', type=float, default=None)
+    pp.add_argument('--top-p', type=float, default=None)
+    pp.add_argument('--min-p', type=float, default=None)
+    pp.add_argument('--top-k', type=int, default=None)
+    pp.add_argument('--presence-penalty', type=float, default=None)
+    pp.add_argument('--frequency-penalty', type=float, default=None)
+    pp.add_argument('--repetition-penalty', type=float, default=None)
+    pp.add_argument('--max-tokens', type=int, default=None)
+    pp.add_argument('--seed', type=int, default=None)
+    pp.add_argument('--thinking', default=None, dest='default_thinking')
+    pp.add_argument('--notes', default=None)
+    pp.add_argument('--json', action='store_true', dest='as_json', help='Print raw JSON output')
+
+    rmp = sub.add_parser('mode', help='Show or switch NPU residency mode (multi_fit vs single_model)')
+    rmp.add_argument('residency_mode', choices=['multi_fit', 'single_model'], nargs='?', default=None)
+    rmp.add_argument('--json', action='store_true', dest='as_json', help='Print raw JSON output')
+
+
+def _handle_cli(args: Any) -> int:
+    action = getattr(args, 'tiiny_action', None) or 'status'
+    as_json = bool(getattr(args, 'as_json', False))
+    if action == 'models':
+        payload = list_tiiny_models(
+            modality=getattr(args, 'modality', None),
+            only_resident=bool(getattr(args, 'resident', False)),
+        )
+    elif action == 'sync':
+        payload = sync_tiiny_models(apply=bool(getattr(args, 'apply', False)))
+    elif action == 'profile':
+        settings: dict[str, Any] = {}
+        for attr in (
+            'temperature', 'top_p', 'min_p', 'top_k',
+            'presence_penalty', 'frequency_penalty', 'repetition_penalty',
+            'max_tokens', 'seed', 'default_thinking', 'notes',
+        ):
+            val = getattr(args, attr, None)
+            if val is not None:
+                settings[attr] = val
+        payload = manage_tiiny_profile(
+            action=getattr(args, 'profile_action', 'show') or 'show',
+            model_id=getattr(args, 'model_id', None),
+            settings=settings or None,
+        )
+    elif action == 'mode':
+        payload = manage_residency_mode(mode=getattr(args, 'residency_mode', None))
+    else:
+        action = 'status'
+        payload = get_tiiny_status()
+    if as_json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(format_slash_output(action, payload))
+    return 0 if payload.get('ok') else 1
+
+
+def register(ctx: Any) -> None:
+    """Official Hermes v1.0.4+ plugin entrypoint."""
+    ctx.register_tool(
+        name='tiiny_status',
+        toolset='tiiny',
+        schema=_STATUS_SCHEMA,
+        handler=_tool_status,
+        description='Live Tiiny Pocket Lab Gateway health, NPU headroom, and config sync audit.',
+    )
+    ctx.register_tool(
+        name='tiiny_models',
+        toolset='tiiny',
+        schema=_MODELS_SCHEMA,
+        handler=_tool_models,
+        description='Live installed Tiiny models, NPU usage, context limits, Thinking modes, and profiles.',
+    )
+    ctx.register_tool(
+        name='tiiny_sync_models',
+        toolset='tiiny',
+        schema=_SYNC_SCHEMA,
+        handler=_tool_sync,
+        description='Safe two-read dead-model audit and optional self-heal for Hermes config.yaml.',
+    )
+    ctx.register_tool(
+        name='tiiny_profile',
+        toolset='tiiny',
+        schema=_PROFILE_SCHEMA,
+        handler=_tool_profile,
+        description='Inspect, validate, save, or reset per-model default parameters in tiiny-model-profiles.json.',
+    )
+    ctx.register_hook('transform_api_error_classification', transform_api_error_classification)
+    ctx.register_middleware('llm_request', apply_tiiny_profile_middleware)
+    if hasattr(ctx, 'register_system_prompt_section'):
+        ctx.register_system_prompt_section(
+            'tiiny_pocket_lab',
+            render_tiiny_prompt_section,
+            position='after_memory',
+            max_chars=2400,
+        )
+    ctx.register_command(
+        'tiiny',
+        handle_slash_command,
+        description='Tiiny Pocket Lab status, live models, profiles, NPU mode, and safe config sync',
+        args_hint='[status|models|sync [--apply]|mode [multi_fit|single_model]|profile [show|preset|reset]]',
+        busy_policy='dispatch',
+    )
+    ctx.register_cli_command(
+        name='tiiny',
+        help='Tiiny Pocket Lab status, live models, per-model profiles, and config sync',
+        setup_fn=_setup_cli,
+        handler_fn=_handle_cli,
+        description='Inspect live Tiiny Gateway models/health, tune per-model defaults, and sync config.yaml.',
+    )

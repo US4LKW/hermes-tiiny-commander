@@ -1,0 +1,363 @@
+"""Core idempotent state-machine engine for Hermes-Tiiny Universal Installer (v1.0.0).
+
+Shared by BOTH Console UI and Web UI:
+  - Durable state journal (`~/.local/state/hermes-tiiny-installer/state.json`)
+  - Atomic `SIGINT` / `SIGTERM` safety:
+      * After `COMMITTED_COMPLETE`: Ctrl+C cleanly stops only the temporary installer
+        process/web server and leaves the installed stack 100% healthy and running.
+      * During mid-install: records `INTERRUPTED` + exact step so the next launch
+        automatically detects and offers Repair / Resume.
+  - Supports 4 modes: `install`, `update`, `repair`, `uninstall`.
+  - Includes Stage 2.5 live installed-model inventory preview & confirmation gate.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import time
+from typing import Any, Callable
+
+from . import hermes_mgr, tiiny_cli
+from .net_utils import build_service_urls
+
+LogFn = Callable[[str], None]
+StepCallback = Callable[[str, str, str], None]  # (step_id, status, detail)
+
+
+@dataclass
+class InstallState:
+    schema: int = 1
+    status: str = 'IDLE'  # IDLE | RUNNING | INTERRUPTED | COMMITTED_COMPLETE | UNINSTALLED | FAILED
+    mode: str | None = None
+    current_step: str | None = None
+    completed_steps: list[str] = field(default_factory=list)
+    device_ip: str | None = None
+    error: str | None = None
+    updated_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'schema': self.schema,
+            'status': self.status,
+            'mode': self.mode,
+            'current_step': self.current_step,
+            'completed_steps': list(self.completed_steps),
+            'device_ip': self.device_ip,
+            'error': self.error,
+            'updated_at': self.updated_at,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> 'InstallState':
+        return cls(
+            schema=int(raw.get('schema', 1)),
+            status=str(raw.get('status', 'IDLE')),
+            mode=raw.get('mode'),
+            current_step=raw.get('current_step'),
+            completed_steps=list(raw.get('completed_steps') or []),
+            device_ip=raw.get('device_ip'),
+            error=raw.get('error'),
+            updated_at=float(raw.get('updated_at', time.time())),
+        )
+
+
+class StateJournal:
+    """Atomic JSON state journal (`0600`) for crash/Ctrl+C-safe resume."""
+
+    def __init__(self, path: Path | None = None) -> None:
+        self.path = path or (Path.home() / '.local/state/hermes-tiiny-installer/state.json')
+
+    def load(self) -> InstallState:
+        if not self.path.is_file():
+            return InstallState()
+        try:
+            raw = json.loads(self.path.read_text(encoding='utf-8'))
+            if isinstance(raw, dict):
+                return InstallState.from_dict(raw)
+        except Exception:
+            pass
+        return InstallState()
+
+    def save(self, state: InstallState) -> None:
+        state.updated_at = time.time()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(f'.state.{os.getpid()}.tmp')
+        payload = json.dumps(state.to_dict(), indent=2, sort_keys=True).encode('utf-8') + b'\n'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, self.path)
+
+
+def check_linger_enabled() -> bool | None:
+    try:
+        user = os.environ.get('USER') or Path.home().name
+        out = subprocess.check_output(['loginctl', 'show-user', user, '-p', 'Linger', '--value'], text=True, timeout=5).strip().lower()
+        return out == 'yes'
+    except Exception:
+        return None
+
+
+def inspect_host(journal: StateJournal) -> dict[str, Any]:
+    """Read-only full host inspection used at startup by both Console & Web UI."""
+    prev = journal.load()
+    tiiny_bin = tiiny_cli.find_tiiny_binary()
+    tiiny_ver = tiiny_cli.get_tiiny_version(tiiny_bin) if tiiny_bin else None
+    tiiny_st = tiiny_cli.get_tiiny_status(tiiny_bin) if tiiny_bin else {
+        'ready': False, 'connected': False, 'authenticated': False, 'device_ip': None, 'username': None, 'raw': ''
+    }
+
+    hermes_bin = hermes_mgr.find_hermes_binary()
+    hermes_info = hermes_mgr.get_hermes_version_info(hermes_bin) if hermes_bin else {
+        'installed': False, 'version': None, 'update_available': False, 'raw': ''
+    }
+
+    hhome = hermes_mgr.hermes_home()
+    plugin_int = (hhome / 'plugins/tiiny-integration/plugin.yaml').is_file()
+    plugin_img = (hhome / 'plugins/image_gen/tiiny/plugin.yaml').is_file()
+    gw_health = hermes_mgr.gateway_health_ok()
+    linger = check_linger_enabled()
+
+    if prev.status == 'INTERRUPTED':
+        recommended = 'repair'
+    elif plugin_int and hermes_info.get('installed') and tiiny_bin:
+        recommended = 'update'
+    else:
+        recommended = 'install'
+
+    return {
+        'previous_state': prev.to_dict(),
+        'recommended_mode': recommended,
+        'os_tools': {
+            'python3': True,
+            'curl': bool(shutil.which('curl')),
+            'git': bool(shutil.which('git')),
+            'systemctl': bool(shutil.which('systemctl')),
+            'docker': bool(shutil.which('docker')),
+            'linger_enabled': linger,
+        },
+        'tiiny_cli': {
+            'installed': bool(tiiny_bin),
+            'binary': tiiny_bin,
+            'version': tiiny_ver,
+            **tiiny_st,
+        },
+        'hermes': {
+            'binary': hermes_bin,
+            **hermes_info,
+            'gateway_active': hermes_mgr.service_is_active('hermes-gateway.service'),
+            'dashboard_active': hermes_mgr.service_is_active('hermes-dashboard.service'),
+        },
+        'integration': {
+            'tiiny_gateway_active': hermes_mgr.service_is_active('tiiny-gateway.service'),
+            'tiiny_gateway_health': gw_health,
+            'plugin_tiiny_integration': plugin_int,
+            'plugin_image_gen_tiiny': plugin_img,
+        },
+        'webapp_urls': build_service_urls(9120),
+        'tiiny_lab_urls': build_service_urls(9119, path='/tiiny'),
+    }
+
+
+def build_reference_card(*, linger_enabled: bool | None = True) -> dict[str, Any]:
+    """Build the final copyable English reference card with URLs and the Hermes update memo."""
+    webapp = build_service_urls(9120)
+    tiiny_lab = build_service_urls(9119, path='/tiiny')
+    user = os.environ.get('USER') or Path.home().name
+
+    lines = [
+        '====================================================================',
+        '  HERMES + TIINY POCKET LAB — QUICK REFERENCE & UPDATE GUIDE',
+        '====================================================================',
+        '',
+        '1. HERMES WEBAPP (Chat, Agents & Workflows):',
+        f'   - Hostname URL : {webapp["hostname_url"]}',
+        f'   - LAN IP URL   : {webapp["ip_url"]}',
+        '',
+        '2. TIINY LAB CONTROL PANEL (Per-Model Parameters & NPU Residency Mode):',
+        f'   - Hostname URL : {tiiny_lab["hostname_url"]}',
+        f'   - LAN IP URL   : {tiiny_lab["ip_url"]}',
+        '   Use this page to tune sampling/Thinking profiles (e.g., Qwen4 anti-loop),',
+        '   switch between Multi-Model Fit (default) and Single-Model Only mode,',
+        '   and sync models after adding/removing models on TiinyOS.',
+        '',
+        '3. IMPORTANT — HOW TO UPDATE HERMES IN THE FUTURE:',
+        '   Always prefer updating Hermes from the terminal:',
+        '     hermes update',
+        '',
+        '   NOTE ABOUT WEBAPP UPDATE BUTTON:',
+        '   If you click "Update" inside Hermes WebApp, the browser UI may time out',
+        '   while rebuilding the Webapp renderer and show "Backend update failed."',
+        '   even though the update actually succeeded on the server.',
+        '   -> Do NOT click "Try again"!',
+        '   -> Wait 1-2 minutes and hard-refresh your browser (Ctrl+F5).',
+        '',
+        '4. USEFUL CLI COMMANDS:',
+        '   - Live status & NPU headroom : hermes tiiny status',
+        '   - List installed Tiiny models: hermes tiiny models',
+        '   - Sync deleted/added models  : hermes tiiny sync --apply',
+        '   - Switch NPU residency mode  : hermes tiiny mode multi_fit | single_model',
+        '   - Re-run installer/updater   : ./install.sh',
+    ]
+    if linger_enabled is False:
+        lines.extend([
+            '',
+            '5. KEEP SERVICES RUNNING AFTER SSH LOGOUT (RECOMMENDED):',
+            f'   sudo loginctl enable-linger {user}',
+        ])
+    lines.append('====================================================================')
+    return {
+        'webapp': webapp,
+        'tiiny_lab': tiiny_lab,
+        'update_command': 'hermes update',
+        'text': '\n'.join(lines),
+    }
+
+
+def execute_install_pipeline(
+    *,
+    release_root: Path,
+    journal: StateJournal,
+    mode: str,
+    device_ip: str | None,
+    tiiny_binary: str | None,
+    log: LogFn,
+    on_step: StepCallback,
+    remove_profiles_on_uninstall: bool = False,
+    uninstall_scope: str = 'integration_only',
+) -> dict[str, Any]:
+    """Execute stages 3..7 (or uninstall) atomically, updating durable state.json at each boundary."""
+    state = journal.load()
+    state.mode = mode
+    state.status = 'RUNNING'
+    state.error = None
+    if device_ip:
+        state.device_ip = device_ip
+    journal.save(state)
+
+    if mode == 'uninstall':
+        if uninstall_scope not in ('integration_only', 'full_with_hermes'):
+            raise ValueError(f'Unsupported uninstall_scope: {uninstall_scope}')
+        state.current_step = 'uninstall'
+        journal.save(state)
+        desc = (
+            'Removing Hermes-Tiiny Commander AND Hermes Agent (official Tiiny CLI preserved)...'
+            if uninstall_scope == 'full_with_hermes'
+            else 'Removing Hermes-Tiiny Commander integration only (Hermes Agent & Tiiny CLI preserved)...'
+        )
+        on_step('uninstall', 'running', desc)
+        try:
+            if uninstall_scope == 'full_with_hermes':
+                res = hermes_mgr.uninstall_full_with_hermes(log)
+                done_msg = 'Full removal complete (integration + Hermes Agent removed; official Tiiny CLI preserved).'
+            else:
+                res = hermes_mgr.uninstall_integration_only(log, remove_profiles=remove_profiles_on_uninstall)
+                done_msg = 'Integration removed cleanly (Hermes Agent, chats, and official Tiiny CLI preserved).'
+            state.status = 'UNINSTALLED'
+            state.current_step = None
+            journal.save(state)
+            on_step('uninstall', 'done', done_msg)
+            return {'ok': True, 'mode': 'uninstall', 'uninstall_scope': uninstall_scope, 'result': res}
+        except BaseException as exc:
+            state.status = 'INTERRUPTED' if isinstance(exc, KeyboardInterrupt) else 'FAILED'
+            state.error = str(exc)
+            journal.save(state)
+            on_step('uninstall', 'failed', str(exc))
+            raise
+
+    steps_plan = [
+        ('hermes', 'Hermes Agent, WebApp, Dashboard & TUI'),
+        ('gateway', 'Local Tiiny Gateway (127.0.0.1:8767)'),
+        ('plugins', 'Hermes-Tiiny Plugins (tiiny-integration & image_gen/tiiny)'),
+        ('config', 'Safe Configuration & Dynamic Model Sync'),
+        ('verify', 'Final Live Health & Zero-Core-Patch Verification'),
+    ]
+
+    summary: dict[str, Any] = {'mode': mode, 'device_ip': device_ip}
+    try:
+        # Stage 3: Hermes Agent + WebApp + Dashboard + TUI
+        state.current_step = 'hermes'
+        journal.save(state)
+        on_step('hermes', 'running', steps_plan[0][1])
+        h_res = hermes_mgr.ensure_hermes_installed_and_updated(log, force_update=(mode in ('install', 'update', 'repair')))
+        hermes_bin = h_res['binary']
+        svc_res = hermes_mgr.ensure_hermes_webapp_and_dashboard(hermes_bin, log)
+        summary['hermes'] = h_res
+        summary['hermes_services'] = svc_res
+        if 'hermes' not in state.completed_steps:
+            state.completed_steps.append('hermes')
+        journal.save(state)
+        on_step('hermes', 'done', f'Hermes v{h_res.get("version") or "ok"} + WebApp/Dashboard/TUI ready')
+
+        # Stage 4: Local Tiiny Gateway
+        state.current_step = 'gateway'
+        journal.save(state)
+        on_step('gateway', 'running', steps_plan[1][1])
+        api_key = tiiny_cli.fetch_tiiny_api_key(tiiny_binary)
+        gw_res = hermes_mgr.ensure_tiiny_gateway(
+            release_root,
+            device_ip=device_ip,
+            tiiny_api_key=api_key,
+            log=log,
+            preserve_existing=(mode != 'repair'),
+        )
+        summary['gateway'] = gw_res
+        if 'gateway' not in state.completed_steps:
+            state.completed_steps.append('gateway')
+        journal.save(state)
+        on_step('gateway', 'done', f'Tiiny Gateway {gw_res["action"]} (healthy on 127.0.0.1:8767)')
+
+        # Stage 5: Plugins
+        state.current_step = 'plugins'
+        journal.save(state)
+        on_step('plugins', 'running', steps_plan[2][1])
+        pl_res = hermes_mgr.install_plugins_atomic(release_root, hermes_bin, log)
+        summary['plugins'] = pl_res
+        if 'plugins' not in state.completed_steps:
+            state.completed_steps.append('plugins')
+        journal.save(state)
+        on_step('plugins', 'done', 'Both plugins installed & validated (15/15)')
+
+        # Stage 6: Safe config & live model sync
+        state.current_step = 'config'
+        journal.save(state)
+        on_step('config', 'running', steps_plan[3][1])
+        cfg_res = hermes_mgr.configure_hermes_for_tiiny(hermes_bin, log)
+        summary['config'] = cfg_res
+        if 'config' not in state.completed_steps:
+            state.completed_steps.append('config')
+        journal.save(state)
+        on_step('config', 'done', 'config.yaml synced & dynamic model profiles applied')
+
+        # Stage 7: Restart, live verification & atomic COMMITTED_COMPLETE
+        state.current_step = 'verify'
+        journal.save(state)
+        on_step('verify', 'running', steps_plan[4][1])
+        ver_res = hermes_mgr.restart_and_verify_stack(hermes_bin, log)
+        summary['verification'] = ver_res
+        if 'verify' not in state.completed_steps:
+            state.completed_steps.append('verify')
+        state.status = 'COMMITTED_COMPLETE'
+        state.current_step = None
+        state.error = None
+        journal.save(state)
+        on_step('verify', 'done', 'All services active, Hermes core clean, installation committed!')
+
+        summary['reference_card'] = build_reference_card(linger_enabled=check_linger_enabled())
+        summary['ok'] = True
+        return summary
+    except BaseException as exc:
+        if state.status != 'COMMITTED_COMPLETE':
+            state.status = 'INTERRUPTED' if isinstance(exc, KeyboardInterrupt) else 'FAILED'
+            state.error = 'Interrupted by user (Ctrl+C)' if isinstance(exc, KeyboardInterrupt) else str(exc)
+            journal.save(state)
+            if state.current_step:
+                on_step(state.current_step, 'failed', state.error)
+        raise

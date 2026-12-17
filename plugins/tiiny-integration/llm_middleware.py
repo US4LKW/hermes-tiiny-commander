@@ -1,0 +1,291 @@
+"""Official Hermes v1.0.4+ `llm_request` middleware for Tiiny Pocket Lab (v1.2.0).
+
+Applies live per-model profiles (`~/.hermes/tiiny-model-profiles.json`) and optional
+`single_model` NPU residency mode transparently to EVERY Hermes chat, WebApp (:9120),
+CLI, TUI, and subagent call targeting Tiiny Gateway (`127.0.0.1:8767`):
+  - Zero effect on non-Tiiny providers (OpenAI, Anthropic, OpenRouter, Google, etc.).
+  - Strict precedence: Explicit user/caller parameter > Saved model profile > Device default.
+  - Translates `reasoning_effort: "none"/"off"` into `chat_template_kwargs: {"enable_thinking": false}`
+    for ANY Tiiny model whose live `/catalog` declares `thinking.toggleable == true` (including Qwen4!).
+  - Safely maps undeclared levels (e.g. `medium` on Qwen4) to the model's valid profile level if configured.
+  - When `residency_mode == "single_model"`, safely unloads other idle resident models on `tiinyhost.local`
+    ONLY when Gateway is idle (`active=False, queued=0, uncertain=False`) and all other running instances
+    have `active_request_count == 0` and `pending == []`.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import os
+from pathlib import Path
+import time
+from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from .core.config_sync import is_tiiny_base_url
+from .core.dynamic_registry import DynamicRegistry
+from .core.gateway_client import GatewayError
+from .core.model_profiles import EXTENDED_EXTRA_BODY_KEYS, OPENAI_TOPLEVEL_KEYS
+from .service import resolve_client, resolve_hermes_home, resolve_profile_store
+
+logger = logging.getLogger(__name__)
+
+_CACHE: dict[str, Any] = {'fetched_at': 0.0, 'registry': None}
+_CACHE_TTL_S = 30.0
+_OFF_TOKENS = frozenset(('none', 'off'))
+
+
+def _get_cached_registry() -> DynamicRegistry | None:
+    now = time.monotonic()
+    if _CACHE['registry'] is not None and (now - _CACHE['fetched_at']) <= _CACHE_TTL_S:
+        return _CACHE['registry']
+    try:
+        gw = resolve_client()
+        reg = DynamicRegistry(gw.catalog(), gw.models())
+        _CACHE['registry'] = reg
+        _CACHE['fetched_at'] = now
+        return reg
+    except (GatewayError, OSError, ValueError):
+        return _CACHE['registry']
+
+
+def _load_tiiny_api_key() -> str:
+    val = os.environ.get('TIINY_API_KEY', '').strip()
+    if val:
+        return val
+    env_file = resolve_hermes_home() / '.env'
+    if env_file.is_file():
+        try:
+            for line in env_file.read_text(encoding='utf-8').splitlines():
+                if line.startswith('TIINY_API_KEY='):
+                    return line.split('=', 1)[1].strip().strip('\'"')
+        except OSError:
+            pass
+    return ''
+
+
+def _tiiny_mgmt_request(base: str, path: str, *, payload: dict[str, Any] | None = None, timeout_s: float = 10.0) -> Any:
+    url = base.rstrip('/') + path
+    headers = {'Accept': 'application/json'}
+    api_key = _load_tiiny_api_key()
+    if api_key:
+        headers['Authorization'] = f'Bearer {api_key}'
+    data = None
+    method = 'GET'
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=True, separators=(',', ':')).encode('utf-8')
+        headers['Content-Type'] = 'application/json'
+        method = 'POST'
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        raw = resp.read(2 * 1024 * 1024)
+        return json.loads(raw.decode('utf-8')) if raw else None
+
+
+def enforce_single_model_residency(
+    target_model: str,
+    *,
+    mgmt_base_url: str | None = None,
+    gateway_client: Any = None,
+) -> list[str]:
+    """Safely unload other idle resident models so ONLY target_model runs in NPU.
+
+    Fail-safe: never interrupts active requests, never stops when Gateway is busy/uncertain.
+    Returns list of unloaded model IDs.
+    """
+    unloaded: list[str] = []
+    mgmt_base = (mgmt_base_url or os.environ.get('TIINY_MGMT_URL', 'http://tiinyhost.local')).strip()
+    try:
+        gw = gateway_client or resolve_client()
+        health = gw.health()
+        if not (health.get('ok') is True and health.get('active') is False and health.get('queued') == 0 and health.get('uncertain') is False):
+            return unloaded
+
+        snap = _tiiny_mgmt_request(mgmt_base, '/api/v1/models/running', timeout_s=8.0)
+        if not isinstance(snap, dict):
+            return unloaded
+        inst = snap.get('instances') or {}
+        if inst.get('pending') or snap.get('pending'):
+            return unloaded
+        running_rows = inst.get('running') or []
+        if not isinstance(running_rows, list):
+            return unloaded
+
+        # Verify ALL running instances are completely idle (active_request_count == 0)
+        others: list[str] = []
+        for row in running_rows:
+            if not isinstance(row, dict):
+                return unloaded
+            if int(row.get('active_request_count') or 0) > 0:
+                return unloaded
+            mid = row.get('model_id') or row.get('id')
+            if isinstance(mid, str) and mid and mid != target_model:
+                others.append(mid)
+
+        for other in others:
+            enc = urllib.parse.quote(other, safe='')
+            _tiiny_mgmt_request(mgmt_base, f'/api/v1/models/{enc}/stop', payload={'model_id': other}, timeout_s=15.0)
+            unloaded.append(other)
+
+        if unloaded:
+            # Wait briefly (up to 6s) for stopped models to clear from running list
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                snap2 = _tiiny_mgmt_request(mgmt_base, '/api/v1/models/running', timeout_s=5.0)
+                still = {
+                    (r.get('model_id') or r.get('id'))
+                    for r in ((snap2 or {}).get('instances') or {}).get('running') or []
+                    if isinstance(r, dict)
+                }
+                if not (still & set(unloaded)):
+                    break
+                time.sleep(0.3)
+            _CACHE['fetched_at'] = 0.0  # Invalidate registry cache after residency change
+    except Exception as exc:
+        logger.debug('tiiny-integration single_model unload skipped: %s', exc)
+    return unloaded
+
+
+def rewrite_tiiny_request(
+    request: dict[str, Any],
+    *,
+    model: str | None = None,
+    base_url: str | None = None,
+    profile_store: Any = None,
+    registry: DynamicRegistry | None = None,
+    single_model_fn: Any = None,
+) -> dict[str, Any] | None:
+    """Core pure-ish request rewriter used by `apply_tiiny_profile_middleware`."""
+    if not isinstance(request, dict) or not is_tiiny_base_url(base_url):
+        return None
+
+    target_model = str(request.get('model') or model or '').strip()
+    if not target_model:
+        return None
+
+    store = profile_store or resolve_profile_store()
+    try:
+        profile = store.get(target_model)
+        residency_mode = store.get_residency_mode()
+    except Exception:
+        profile = None
+        residency_mode = 'multi_fit'
+
+    # Respect explicit no-eviction header if present
+    extra_headers = request.get('extra_headers') if isinstance(request.get('extra_headers'), dict) else {}
+    has_no_eviction = any(
+        k.lower() == 'x-tiiny-placement-policy' and str(v) == 'no-eviction-v1'
+        for k, v in extra_headers.items()
+    )
+    if residency_mode == 'single_model' and not has_no_eviction:
+        fn = single_model_fn or enforce_single_model_residency
+        fn(target_model)
+
+    reg = registry if registry is not None else _get_cached_registry()
+    rec = reg.records.get(target_model) if reg is not None else None
+
+    updated = copy.deepcopy(request)
+    extra_body = dict(updated.get('extra_body')) if isinstance(updated.get('extra_body'), dict) else {}
+    changed = False
+    reasons: list[str] = []
+
+    # 1. Inject saved per-model sampling/output defaults ONLY where caller did not set them
+    if isinstance(profile, dict):
+        for key in OPENAI_TOPLEVEL_KEYS:
+            if key in profile and profile[key] is not None:
+                if updated.get(key) is None and extra_body.get(key) is None:
+                    updated[key] = profile[key]
+                    changed = True
+                    reasons.append(f'profile.{key}')
+        for key in EXTENDED_EXTRA_BODY_KEYS:
+            if key in profile and profile[key] is not None:
+                if updated.get(key) is None and extra_body.get(key) is None:
+                    extra_body[key] = profile[key]
+                    changed = True
+                    reasons.append(f'profile.extra_body.{key}')
+
+    # 2. Smart Thinking translation & Qwen4 compatibility
+    top_effort = updated.get('reasoning_effort')
+    eb_effort = extra_body.get('reasoning_effort')
+    effective_effort = top_effort if top_effort is not None else eb_effort
+    ctk = dict(extra_body.get('chat_template_kwargs')) if isinstance(extra_body.get('chat_template_kwargs'), dict) else {}
+    has_explicit_ctk = 'enable_thinking' in ctk
+
+    toggleable = False
+    declared_levels: set[str] = set()
+    if rec is not None:
+        toggleable = ('off' in rec.thinking_modes and 'on' in rec.thinking_modes)
+        declared_levels = {m[6:] for m in rec.thinking_modes if m.startswith('level:')}
+
+    # 2a. Translate top-level/extra_body reasoning_effort: "none"/"off" -> chat_template_kwargs.enable_thinking=False
+    #     for toggleable models (fixes Qwen4 & any new TiinyOS 0.1.62+ toggleable models!)
+    if isinstance(effective_effort, str) and effective_effort.strip().lower() in _OFF_TOKENS and toggleable and not has_explicit_ctk:
+        updated.pop('reasoning_effort', None)
+        extra_body.pop('reasoning_effort', None)
+        ctk['enable_thinking'] = False
+        extra_body['chat_template_kwargs'] = ctk
+        changed = True
+        reasons.append('translate_off_to_enable_thinking_false')
+    # 2b. If caller sent an undeclared level (e.g., Hermes default 'medium' to Qwen4 whose levels are low/high/xhigh),
+    #     map cleanly to saved profile's valid default_thinking instead of crashing with 422!
+    elif (
+        isinstance(effective_effort, str)
+        and effective_effort.strip().lower() not in (_OFF_TOKENS | {'auto', 'default'})
+        and declared_levels
+        and effective_effort.strip() not in declared_levels
+        and isinstance(profile, dict)
+        and profile.get('default_thinking')
+    ):
+        prof_th = str(profile['default_thinking'])
+        updated.pop('reasoning_effort', None)
+        extra_body.pop('reasoning_effort', None)
+        if prof_th == 'off' and toggleable:
+            ctk['enable_thinking'] = False
+            extra_body['chat_template_kwargs'] = ctk
+        elif prof_th == 'on' and toggleable:
+            ctk['enable_thinking'] = True
+            extra_body['chat_template_kwargs'] = ctk
+        elif prof_th.startswith('level:') and prof_th[6:] in declared_levels:
+            extra_body['reasoning_effort'] = prof_th[6:]
+        changed = True
+        reasons.append(f'map_undeclared_level_to_profile:{prof_th}')
+    # 2c. No Thinking requested by caller -> apply saved profile default_thinking if configured
+    elif effective_effort is None and not has_explicit_ctk and isinstance(profile, dict) and profile.get('default_thinking'):
+        prof_th = str(profile['default_thinking'])
+        if rec is not None and prof_th in rec.thinking_wire_fields:
+            wf = rec.thinking_wire_fields[prof_th]
+            if 'chat_template_kwargs' in wf and isinstance(wf['chat_template_kwargs'], dict):
+                ctk.update(wf['chat_template_kwargs'])
+                extra_body['chat_template_kwargs'] = ctk
+                changed = True
+                reasons.append(f'profile.thinking:{prof_th}')
+            elif 'reasoning_effort' in wf:
+                extra_body['reasoning_effort'] = wf['reasoning_effort']
+                changed = True
+                reasons.append(f'profile.thinking:{prof_th}')
+
+    if not changed:
+        return None
+    if extra_body:
+        updated['extra_body'] = extra_body
+    return {
+        'request': updated,
+        'source': 'tiiny-integration',
+        'reason': ','.join(reasons),
+    }
+
+
+def apply_tiiny_profile_middleware(
+    *,
+    request: dict[str, Any] | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+    **_extra: Any,
+) -> dict[str, Any] | None:
+    """Official Hermes v1.0.4+ `llm_request` middleware entrypoint (forward-compatible **kwargs)."""
+    if not isinstance(request, dict):
+        return None
+    return rewrite_tiiny_request(request, model=model, base_url=base_url)

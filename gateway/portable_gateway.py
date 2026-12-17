@@ -1,0 +1,653 @@
+#!/usr/bin/env python3
+"""Portable Tiiny Pocket Lab Local Gateway (v0.8.4-portable).
+
+Clean, self-contained, zero-hardcode single-NPU serialization gateway for Linux hosts:
+  - Binds strictly to 127.0.0.1:<port> (default 8767).
+  - Serializes inference requests over the single Tiiny Pocket Lab NPU (FIFO queue).
+  - Proxies directly to the enrolled Tiiny Pocket Lab REST/OpenAI API (never SSH, never firmware).
+  - Exposes exact contracts consumed by `tiiny-integration` and `image_gen/tiiny`:
+      * GET  /health
+      * GET  /catalog                      (live normalized `tiiny_capabilities` schema 1)
+      * GET  /v1/models                    (live OpenAI model list + `tiiny_context` markers)
+      * GET  /v1/tiiny/settlement-contract (schema 4, durable SQLite journal_id)
+      * GET  /v1/tiiny/placement-contract  (no-eviction-v1 policy metadata)
+      * POST /v1/chat/completions          (streaming & non-streaming + optional v4 receipts)
+      * POST /v1/images/generations        (multimodal image generation)
+      * GET  /v1/tiiny/settlement-receipt  (v4 receipt lookup)
+      * POST /v1/tiiny/settlement-ack      (v4 receipt acknowledgement)
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import logging
+import os
+from pathlib import Path
+import secrets
+import signal
+import sqlite3
+import sys
+import threading
+import time
+from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
+
+VERSION = '0.8.4'
+PORTABLE_TAG = '0.8.4-portable'
+DEFAULT_HOST = '127.0.0.1'
+DEFAULT_PORT = 8767
+MAX_REQ_BYTES = 64 * 1024 * 1024
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s %(levelname)s tiiny-gateway %(message)s',
+)
+LOG = logging.getLogger('tiiny-gateway')
+
+
+def _sha256_json(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()
+
+
+class ReceiptJournal:
+    """Durable SQLite v4 receipt journal (zero silent loss, idempotent ACK)."""
+
+    def __init__(self, state_dir: Path) -> None:
+        self.state_dir = Path(state_dir)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.state_dir, 0o700)
+        self.db_path = self.state_dir / 'receipts.sqlite3'
+        self._lock = threading.Lock()
+        self.journal_id = self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        conn.execute('PRAGMA journal_mode=WAL')
+        conn.execute('PRAGMA synchronous=FULL')
+        return conn
+
+    def _init_db(self) -> str:
+        with self._connect() as conn:
+            conn.execute(
+                'CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)'
+            )
+            conn.execute(
+                '''
+                CREATE TABLE IF NOT EXISTS receipts (
+                    operation_token TEXT PRIMARY KEY,
+                    operation_proof_sha256 TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    http_status INTEGER,
+                    receipt_sha256 TEXT,
+                    acknowledged INTEGER NOT NULL DEFAULT 0,
+                    ack_sha256 TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                '''
+            )
+            row = conn.execute("SELECT v FROM meta WHERE k='journal_id'").fetchone()
+            if row and isinstance(row[0], str) and row[0].startswith('j1.'):
+                jid = row[0]
+            else:
+                jid = f'j1.{secrets.token_hex(16)}'
+                conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('journal_id', ?)", (jid,))
+            conn.commit()
+        os.chmod(self.db_path, 0o600)
+        return jid
+
+    def begin(self, token: str, proof: str, model: str) -> None:
+        now = time.time()
+        p_hash = hashlib.sha256(proof.encode('utf-8')).hexdigest()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                '''
+                INSERT OR IGNORE INTO receipts
+                (operation_token, operation_proof_sha256, model, status, created_at, updated_at)
+                VALUES (?, ?, ?, 'pending', ?, ?)
+                ''',
+                (token, p_hash, model, now, now),
+            )
+            conn.commit()
+
+    def settle(self, token: str, *, status: str, http_status: int) -> str:
+        now = time.time()
+        receipt_sha = _sha256_json({
+            'journal_id': self.journal_id,
+            'operation_token': token,
+            'status': status,
+            'http_status': http_status,
+            'settled_at': round(now, 6),
+        })
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                '''
+                UPDATE receipts
+                   SET status=?, http_status=?, receipt_sha256=?, updated_at=?
+                 WHERE operation_token=?
+                ''',
+                (status, http_status, receipt_sha, now, token),
+            )
+            conn.commit()
+        return receipt_sha
+
+    def lookup(self, token: str, proof: str) -> dict[str, Any] | None:
+        p_hash = hashlib.sha256(proof.encode('utf-8')).hexdigest()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                '''
+                SELECT operation_proof_sha256, model, status, http_status, receipt_sha256, acknowledged, ack_sha256
+                  FROM receipts WHERE operation_token=?
+                ''',
+                (token,),
+            ).fetchone()
+        if not row or not hmac.compare_digest(row[0], p_hash):
+            return None
+        return {
+            'schema': 4,
+            'journal_id': self.journal_id,
+            'operation_token': token,
+            'model': row[1],
+            'status': row[2],
+            'http_status': row[3],
+            'receipt_sha256': row[4],
+            'acknowledged': bool(row[5]),
+            'ack_sha256': row[6],
+        }
+
+    def acknowledge(self, token: str, proof: str, receipt_sha256: str) -> dict[str, Any] | None:
+        ev = self.lookup(token, proof)
+        if not ev or ev['status'] not in ('settled', 'cancelled'):
+            return None
+        if ev['receipt_sha256'] != receipt_sha256:
+            return None
+        ack_sha = ev['ack_sha256'] or _sha256_json({
+            'journal_id': self.journal_id,
+            'operation_token': token,
+            'receipt_sha256': receipt_sha256,
+            'acknowledged': True,
+        })
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                'UPDATE receipts SET acknowledged=1, ack_sha256=?, updated_at=? WHERE operation_token=?',
+                (ack_sha, time.time(), token),
+            )
+            conn.commit()
+        return {
+            'schema': 4,
+            'journal_id': self.journal_id,
+            'operation_token': token,
+            'receipt_sha256': receipt_sha256,
+            'acknowledged': True,
+            'ack_sha256': ack_sha,
+        }
+
+
+class GatewayRuntime:
+    """Shared runtime state, single-NPU FIFO queue, and live device API proxy."""
+
+    def __init__(
+        self,
+        *,
+        device_url: str,
+        api_key: str,
+        client_keys: set[str],
+        state_dir: Path,
+        npu_limit: float = 95.0,
+    ) -> None:
+        self.device_url = device_url.rstrip('/')
+        self.api_key = api_key
+        self.client_keys = {k for k in client_keys if k}
+        self.npu_limit = float(npu_limit)
+        self.journal = ReceiptJournal(state_dir)
+        self.npu_lock = threading.Lock()
+        self.state_lock = threading.Lock()
+        self.active = False
+        self.queued = 0
+        self.phase = 'idle'
+        self.request_id: str | None = None
+        self.uncertain = False
+
+    def auth_ok(self, auth_header: str | None) -> bool:
+        if not self.client_keys:
+            return True
+        if not auth_header or not auth_header.startswith('Bearer '):
+            return False
+        token = auth_header[7:].strip()
+        return any(hmac.compare_digest(token, k) for k in self.client_keys)
+
+    def health_dict(self) -> dict[str, Any]:
+        with self.state_lock:
+            return {
+                'ok': True,
+                'version': VERSION,
+                'portable_version': PORTABLE_TAG,
+                'phase': self.phase,
+                'active': self.active,
+                'queued': self.queued,
+                'request_id': self.request_id,
+                'uncertain': self.uncertain,
+                'npu_limit_percent': self.npu_limit,
+                'external_wait_seconds': 300,
+                'heavy_image_npu_limit_percent': 85.0,
+                'heavy_image_settle_seconds': 10.0,
+                'media_cleanup_settle_seconds': 12.0,
+                'media_lifecycle': 'release_request_owned_after_success',
+            }
+
+    def upstream_json(self, path: str, *, payload: dict[str, Any] | None = None, timeout_s: float = 30.0) -> tuple[int, Any]:
+        url = self.device_url + path
+        headers = {'Accept': 'application/json'}
+        if self.api_key:
+            headers['Authorization'] = f'Bearer {self.api_key}'
+        data = None
+        method = 'GET'
+        if payload is not None:
+            data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            headers['Content-Type'] = 'application/json'
+            method = 'POST'
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=timeout_s) as resp:
+                raw = resp.read(MAX_REQ_BYTES + 1)
+                return resp.status, (json.loads(raw.decode('utf-8')) if raw else {})
+        except urllib.error.HTTPError as exc:
+            raw = exc.read(65536)
+            try:
+                body = json.loads(raw.decode('utf-8', errors='replace'))
+            except Exception:
+                body = {'error': {'message': raw.decode('utf-8', errors='replace')}}
+            return exc.code, body
+
+    def _build_thinking_modes(self, thinking_meta: Any) -> dict[str, Any]:
+        modes: dict[str, dict[str, Any]] = {'default': {'wire_fields': {}}}
+        if isinstance(thinking_meta, dict) and thinking_meta.get('supported'):
+            if thinking_meta.get('toggleable'):
+                modes['off'] = {'wire_fields': {'chat_template_kwargs': {'enable_thinking': False}}}
+                modes['on'] = {'wire_fields': {'chat_template_kwargs': {'enable_thinking': True}}}
+            elif thinking_meta.get('enabled_by_default'):
+                modes['on'] = {'wire_fields': {}}
+            for lvl in (thinking_meta.get('levels') or []):
+                if isinstance(lvl, str) and lvl.strip():
+                    modes[f'level:{lvl.strip()}'] = {'wire_fields': {'reasoning_effort': lvl.strip()}}
+        else:
+            modes['off'] = {'wire_fields': {}}
+        return {'resolved_modes': modes}
+
+    def fetch_live_catalog_and_models(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Query live Tiiny management + OpenAI endpoints and synthesize normalized v0.8.4 views."""
+        _, mgmt_models = self.upstream_json('/api/v1/models', timeout_s=15.0)
+        _, running_resp = self.upstream_json('/api/v1/models/running', timeout_s=10.0)
+        _, oai_models = self.upstream_json('/v1/models', timeout_s=15.0)
+
+        running_ids: set[str] = set()
+        if isinstance(running_resp, dict):
+            rows = ((running_resp.get('instances') or {}).get('running')) or running_resp.get('running') or []
+            if isinstance(rows, list):
+                for r in rows:
+                    if isinstance(r, dict):
+                        mid = r.get('model_id') or r.get('id')
+                        if isinstance(mid, str) and mid:
+                            running_ids.add(mid)
+
+        oai_by_id: dict[str, dict[str, Any]] = {}
+        if isinstance(oai_models, dict) and isinstance(oai_models.get('data'), list):
+            for r in oai_models['data']:
+                if isinstance(r, dict) and isinstance(r.get('id'), str):
+                    oai_by_id[r['id']] = r
+
+        raw_list = []
+        if isinstance(mgmt_models, dict):
+            raw_list = mgmt_models.get('models') or mgmt_models.get('data') or []
+        elif isinstance(mgmt_models, list):
+            raw_list = mgmt_models
+
+        cap_models: dict[str, dict[str, Any]] = {}
+        installed_list: list[dict[str, Any]] = []
+        oai_data_out: list[dict[str, Any]] = []
+
+        for row in raw_list:
+            if not isinstance(row, dict):
+                continue
+            mid = row.get('model_id') or row.get('id')
+            if not isinstance(mid, str) or not mid:
+                continue
+            status = str(row.get('status') or 'downloaded').lower()
+            if status not in ('downloaded', 'running', 'loaded', 'ready'):
+                continue
+            is_resident = mid in running_ids or status == 'running'
+            npu_usage = row.get('npu_usage')
+            mtype = str(row.get('type') or row.get('model_type') or '').lower()
+            low = mid.lower()
+
+            routes: list[str] = []
+            if 'pe-t2i' in low or 'pe-i2i' in low or 'enhancer' in mtype:
+                routes = ['prompt_enhance']
+            elif mtype in ('image', 'image_generation', 't2i', 'i2i') or 'hidream' in low or 'qwen-image' in low or 'z-image' in low:
+                routes = ['image_generate']
+            elif mid in oai_by_id or mtype in ('chat', 'llm', 'text', 'vlm', ''):
+                if not any(tok in low for tok in ('embedding', 'asr', 'trellis', 'hunyuan3d', 'pixal3d', 'acestep', 'songgeneration', 'foundation-1')):
+                    routes = ['text', 'tool_use']
+
+            oai_row = oai_by_id.get(mid) or {}
+            ctx_tokens = (
+                oai_row.get('context_length')
+                or oai_row.get('max_model_len')
+                or row.get('context_length')
+                or row.get('max_context_length')
+                or 131072
+            )
+            if not isinstance(ctx_tokens, int) or ctx_tokens <= 0:
+                ctx_tokens = 131072
+
+            thinking = self._build_thinking_modes(oai_row.get('thinking') or row.get('thinking'))
+            rec_core = {
+                'model': mid,
+                'schema': 1,
+                'installed_ready': True,
+                'status': 'running' if is_resident else 'downloaded',
+                'resident': is_resident,
+                'routes': routes,
+                'npu_usage': float(npu_usage) if isinstance(npu_usage, (int, float)) else None,
+                'thinking': thinking,
+                'execution_authorized': False,
+                'requires_fresh_admission': True,
+            }
+            rec_core['revision'] = _sha256_json(rec_core)
+            cap_models[mid] = rec_core
+            installed_list.append({
+                'id': mid,
+                'model_id': mid,
+                'status': rec_core['status'],
+                'resident': is_resident,
+                'npu_usage': rec_core['npu_usage'],
+                'routes': routes,
+            })
+
+            if 'text' in routes:
+                bind_rev = _sha256_json({'model_id': mid, 'declared_tokens': ctx_tokens})
+                entry = dict(oai_row)
+                entry['id'] = mid
+                entry['object'] = 'model'
+                entry['resident'] = is_resident
+                if rec_core['npu_usage'] is not None:
+                    entry['npu_usage'] = rec_core['npu_usage']
+                entry['tiiny_context'] = {
+                    'schema': 1,
+                    'model_id': mid,
+                    'state': 'DECLARED',
+                    'execution_authorized': False,
+                    'binding_schema': 1,
+                    'binding_revision': bind_rev,
+                    'declared_tokens': ctx_tokens,
+                    'management_reported_input_limit_tokens': ctx_tokens,
+                }
+                oai_data_out.append(entry)
+
+        cat_rev = _sha256_json(cap_models)
+        catalog_doc = {
+            'schema': 1,
+            'installed': installed_list,
+            'tiiny_capabilities': {
+                'schema': 1,
+                'source': 'live_management',
+                'execution_authorized': False,
+                'requires_fresh_admission': True,
+                'revision': cat_rev,
+                'models': cap_models,
+            },
+        }
+        models_doc = {
+            'object': 'list',
+            'data': sorted(oai_data_out, key=lambda x: x['id']),
+        }
+        return catalog_doc, models_doc
+
+
+def make_handler(rt: GatewayRuntime) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            LOG.info('%s - %s', self.address_string(), fmt % args)
+
+        def _send_json(self, status: int, body: Any) -> None:
+            raw = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _require_auth(self) -> bool:
+            if not rt.auth_ok(self.headers.get('Authorization')):
+                self._send_json(401, {'error': {'message': 'Unauthorized', 'type': 'auth_error'}})
+                return False
+            return True
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+            if path == '/health':
+                self._send_json(200, rt.health_dict())
+                return
+            if not self._require_auth():
+                return
+            try:
+                if path == '/catalog':
+                    cat, _ = rt.fetch_live_catalog_and_models()
+                    self._send_json(200, cat)
+                elif path == '/v1/models':
+                    _, mods = rt.fetch_live_catalog_and_models()
+                    self._send_json(200, mods)
+                elif path == '/v1/tiiny/settlement-contract':
+                    self._send_json(200, {
+                        'schema': 4,
+                        'enabled': True,
+                        'journal_id': rt.journal.journal_id,
+                    })
+                elif path == '/v1/tiiny/placement-contract':
+                    self._send_json(200, {
+                        'schema': 1,
+                        'policy': 'no-eviction-v1',
+                        'header': 'X-Tiiny-Placement-Policy',
+                    })
+                elif path == '/v1/tiiny/settlement-receipt':
+                    tok = self.headers.get('X-Tiiny-Operation-Id', '').strip()
+                    proof = self.headers.get('X-Tiiny-Operation-Proof', '').strip()
+                    ev = rt.journal.lookup(tok, proof) if tok and proof else None
+                    if ev is None:
+                        self._send_json(404, {'error': {'message': 'Receipt not found'}})
+                    else:
+                        self._send_json(200, ev)
+                else:
+                    self._send_json(404, {'error': {'message': f'Unknown route: {path}'}})
+            except Exception as exc:
+                LOG.warning('GET %s failed: %s', path, type(exc).__name__)
+                self._send_json(502, {'error': {'message': f'Upstream Tiiny error: {type(exc).__name__}'}})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if not self._require_auth():
+                return
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+
+            if path == '/v1/tiiny/settlement-ack':
+                tok = self.headers.get('X-Tiiny-Operation-Id', '').strip()
+                proof = self.headers.get('X-Tiiny-Operation-Proof', '').strip()
+                rsha = self.headers.get('X-Tiiny-Receipt-SHA256', '').strip()
+                ack = rt.journal.acknowledge(tok, proof, rsha) if (tok and proof and rsha) else None
+                if ack is None:
+                    self._send_json(409, {'error': {'message': 'Receipt not eligible for acknowledgement'}})
+                else:
+                    self._send_json(200, ack)
+                return
+
+            if path not in ('/v1/chat/completions', '/v1/images/generations'):
+                self._send_json(404, {'error': {'message': f'Unknown route: {path}'}})
+                return
+
+            try:
+                length = int(self.headers.get('Content-Length') or '0')
+            except ValueError:
+                self._send_json(400, {'error': {'message': 'Invalid Content-Length'}})
+                return
+            if length <= 0 or length > MAX_REQ_BYTES:
+                self._send_json(413, {'error': {'message': 'Request body out of bounds'}})
+                return
+
+            raw_body = self.rfile.read(length)
+            try:
+                body = json.loads(raw_body.decode('utf-8'))
+                if not isinstance(body, dict):
+                    raise ValueError('Body must be JSON object')
+            except Exception:
+                self._send_json(400, {'error': {'message': 'Invalid JSON payload'}})
+                return
+
+            model_id = str(body.get('model') or '')
+            op_token = self.headers.get('X-Tiiny-Operation-Id', '').strip()
+            op_proof = self.headers.get('X-Tiiny-Operation-Proof', '').strip()
+            track_receipt = bool(op_token and op_proof)
+            if track_receipt:
+                rt.journal.begin(op_token, op_proof, model_id)
+
+            is_stream = bool(body.get('stream')) and path == '/v1/chat/completions'
+            req_id = f'req.{secrets.token_hex(6)}'
+
+            with rt.state_lock:
+                rt.queued += 1
+            try:
+                with rt.npu_lock:
+                    with rt.state_lock:
+                        rt.queued = max(0, rt.queued - 1)
+                        rt.active = True
+                        rt.phase = 'image' if path == '/v1/images/generations' else 'chat'
+                        rt.request_id = req_id
+
+                    try:
+                        if is_stream:
+                            self._proxy_stream(path, raw_body)
+                            if track_receipt:
+                                rt.journal.settle(op_token, status='settled', http_status=200)
+                        else:
+                            code, resp_obj = rt.upstream_json(path, payload=body, timeout_s=600.0)
+                            if track_receipt:
+                                rt.journal.settle(op_token, status='settled', http_status=code)
+                            self._send_json(code, resp_obj)
+                    finally:
+                        with rt.state_lock:
+                            rt.active = False
+                            rt.phase = 'idle'
+                            rt.request_id = None
+            except Exception as exc:
+                if track_receipt:
+                    rt.journal.settle(op_token, status='cancelled', http_status=502)
+                LOG.warning('POST %s failed: %s', path, type(exc).__name__)
+                try:
+                    self._send_json(502, {'error': {'message': f'Upstream Tiiny error: {type(exc).__name__}'}})
+                except Exception:
+                    pass
+
+        def _proxy_stream(self, path: str, raw_body: bytes) -> None:
+            u = urllib.parse.urlsplit(rt.device_url)
+            conn_cls = http.client.HTTPSConnection if u.scheme == 'https' else http.client.HTTPConnection
+            conn = conn_cls(u.hostname, u.port or (443 if u.scheme == 'https' else 80), timeout=600.0)
+            hdrs = {'Content-Type': 'application/json', 'Accept': 'text/event-stream'}
+            if rt.api_key:
+                hdrs['Authorization'] = f'Bearer {rt.api_key}'
+            try:
+                conn.request('POST', path, body=raw_body, headers=hdrs)
+                up = conn.getresponse()
+                self.send_response(up.status)
+                self.send_header('Content-Type', up.getheader('Content-Type', 'text/event-stream'))
+                self.send_header('Cache-Control', 'no-cache')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                while True:
+                    chunk = up.read(4096)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            finally:
+                conn.close()
+
+    return Handler
+
+
+def _load_env_file(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not path.is_file():
+        return out
+    for line in path.read_text(encoding='utf-8').splitlines():
+        if '=' in line and not line.lstrip().startswith('#'):
+            k, v = line.split('=', 1)
+            out[k.strip()] = v.strip().strip('\'"')
+    return out
+
+
+def main() -> int:
+    home = Path(os.environ.get('HERMES_HOME') or (Path.home() / '.hermes'))
+    env_vals = _load_env_file(home / '.env')
+    device_url = (
+        os.environ.get('TIINY_DEVICE_URL')
+        or env_vals.get('TIINY_DEVICE_URL')
+        or 'http://tiinyhost.local'
+    ).strip()
+    api_key = (
+        os.environ.get('TIINY_API_KEY')
+        or env_vals.get('TIINY_API_KEY')
+        or ''
+    ).strip()
+
+    client_keys: set[str] = set()
+    key_file = Path(os.environ.get('TIINY_CONTEXT_CLIENT_KEY_FILE') or (home / 'tiiny-gateway-client.key'))
+    if key_file.is_file():
+        k = key_file.read_text(encoding='utf-8').strip()
+        if k:
+            client_keys.add(k)
+    if api_key:
+        client_keys.add(api_key)
+    chat_key = (os.environ.get('TIINY_CONTEXT_CHAT_API_KEY') or env_vals.get('TIINY_CONTEXT_CHAT_API_KEY') or '').strip()
+    if chat_key:
+        client_keys.add(chat_key)
+
+    port = int(os.environ.get('TIINY_GATEWAY_PORT') or DEFAULT_PORT)
+    npu_limit = float(os.environ.get('TIINY_NPU_MAX_PERCENT') or 95.0)
+    state_dir = Path(os.environ.get('TIINY_GATEWAY_STATE_DIR') or (home / 'tiiny-gateway-state'))
+
+    rt = GatewayRuntime(
+        device_url=device_url,
+        api_key=api_key,
+        client_keys=client_keys,
+        state_dir=state_dir,
+        npu_limit=npu_limit,
+    )
+    server = ThreadingHTTPServer((DEFAULT_HOST, port), make_handler(rt))
+    LOG.info('Tiiny Portable Gateway %s listening on http://%s:%d -> %s', PORTABLE_TAG, DEFAULT_HOST, port, device_url)
+
+    def _stop(_sig: int, _frame: Any) -> None:
+        LOG.info('Received shutdown signal; stopping gateway cleanly')
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

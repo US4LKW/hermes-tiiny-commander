@@ -1,0 +1,765 @@
+"""Token-protected remote-safe Web Installer UI (0.0.0.0:<port>, NEVER auto-opens browser).
+
+100% English, pure Python 3 stdlib HTTP server + self-contained dark-mode HTML/CSS/JS wizard.
+Prints BOTH `http://<hostname>.local:<port>/?token=...` and `http://<lan-ip>:<port>/?token=...`.
+"""
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import secrets
+import signal
+import threading
+import time
+from typing import Any
+import urllib.parse
+
+from . import engine, tiiny_cli
+from .net_utils import build_service_urls, is_valid_ipv4, pick_free_port
+
+_INDEX_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Hermes + Tiiny Pocket Lab — Universal Linux Installer</title>
+<style>
+  :root {
+    --bg: #0b101b; --card: #131b2c; --border: #24324d; --text: #e6edf7;
+    --muted: #93a4c0; --accent: #3b82f6; --green: #22c55e; --amber: #f59e0b; --red: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); }
+  .wrap { max-width: 960px; margin: 28px auto; padding: 0 18px 48px; }
+  h1 { font-size: 1.55rem; margin: 0 0 6px; }
+  h2 { font-size: 1.15rem; margin: 0 0 12px; }
+  .sub { color: var(--muted); font-size: 0.92rem; margin-bottom: 18px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+  .stat { background: #0e1524; border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+  .stat .k { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; }
+  .stat .v { font-size: 0.98rem; font-weight: 600; margin-top: 4px; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; }
+  .b-ok { background: rgba(34,197,94,.16); color: #86efac; border: 1px solid rgba(34,197,94,.4); }
+  .b-warn { background: rgba(245,158,11,.16); color: #fcd34d; border: 1px solid rgba(245,158,11,.4); }
+  .b-err { background: rgba(239,68,68,.16); color: #fca5a5; border: 1px solid rgba(239,68,68,.4); }
+  .b-info { background: rgba(59,130,246,.16); color: #93c5fd; border: 1px solid rgba(59,130,246,.4); }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+  button { cursor: pointer; border-radius: 8px; border: 1px solid var(--border); background: #1a253b; color: var(--text); padding: 10px 16px; font-size: 0.92rem; font-weight: 600; }
+  button.primary { background: var(--accent); border-color: #60a5fa; color: #fff; }
+  button.success { background: #15803d; border-color: #22c55e; color: #fff; }
+  button.danger { background: #991b1b; border-color: #ef4444; color: #fff; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  input[type=text], input[type=password] {
+    width: 100%; padding: 9px 11px; border-radius: 8px; border: 1px solid var(--border);
+    background: #0b101b; color: var(--text); font-size: 0.92rem; margin-top: 4px;
+  }
+  label { display: block; font-size: 0.85rem; color: var(--muted); margin-top: 10px; }
+  .alert { padding: 12px 14px; border-radius: 8px; margin: 12px 0; font-size: 0.9rem; line-height: 1.45; }
+  .a-warn { background: rgba(245,158,11,.12); border: 1px solid rgba(245,158,11,.4); color: #fde68a; }
+  .a-err { background: rgba(239,68,68,.12); border: 1px solid rgba(239,68,68,.4); color: #fecaca; }
+  .a-ok { background: rgba(34,197,94,.12); border: 1px solid rgba(34,197,94,.4); color: #bbf7d0; }
+  pre { background: #070b14; border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow-x: auto; font-size: 0.83rem; line-height: 1.45; white-space: pre-wrap; }
+  .logbox { max-height: 300px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .step { display: flex; justify-content: space-between; align-items: center; padding: 8px 10px; border-bottom: 1px solid #1c2740; font-size: 0.9rem; }
+  .step:last-child { border-bottom: none; }
+  .model-row { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; border-bottom: 1px solid #1c2740; font-family: ui-monospace, monospace; font-size: 0.84rem; }
+  .hidden { display: none !important; }
+  a { color: #60a5fa; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Hermes Agent + Tiiny Pocket Lab</h1>
+  <div class="sub">Universal Portable Linux Installer, Updater, Repair &amp; Uninstaller (Zero Core Patches)</div>
+
+  <div id="global-err" class="alert a-err hidden"></div>
+  <div id="global-ok" class="alert a-ok hidden"></div>
+
+  <!-- SCREEN 1: Overview & Mode Selection -->
+  <div id="scr-overview" class="card">
+    <h2>1. Detected System State &amp; Choose Action</h2>
+    <div id="interrupted-banner" class="alert a-warn hidden"></div>
+    <div id="state-grid" class="grid"></div>
+    <div class="btn-row" id="mode-buttons">
+      <button class="primary" onclick="selectMode('install')">Install (Fresh Setup)</button>
+      <button onclick="selectMode('update')">Update All Components</button>
+      <button onclick="selectMode('repair')">Repair / Reinstall / Resume</button>
+      <button class="danger" onclick="selectMode('uninstall')">Uninstall...</button>
+    </div>
+  </div>
+
+  <!-- SCREEN 1.5: Uninstall Scope Choice -->
+  <div id="scr-uninstall" class="card hidden">
+    <h2>Choose Uninstall Scope</h2>
+    <div class="alert a-ok">
+      <strong>Protected Component:</strong> Official <strong>Tiiny CLI</strong> and your Tiiny device enrollment are <strong>NEVER</strong> removed in either mode.
+    </div>
+    <div class="grid">
+      <div class="stat">
+        <div class="k">Option 1 — Integration Only (Recommended)</div>
+        <div class="v" style="font-weight:400;font-size:0.88rem;margin-top:8px">
+          Removes <strong>hermes-tiiny-commander</strong> plugins and portable Tiiny Gateway only.<br/>
+          <strong>Keeps:</strong> Hermes Agent, chats, sessions, config, and Official Tiiny CLI.
+        </div>
+        <label style="margin-top:12px;color:var(--text)">
+          <input type="checkbox" id="chk-rm-profiles" /> Also delete saved model profiles (<code>tiiny-model-profiles.json</code>)
+        </label>
+        <div class="btn-row">
+          <button class="primary" onclick="runUninstall('integration_only')">Remove Integration Only</button>
+        </div>
+      </div>
+      <div class="stat" style="border-color:rgba(239,68,68,.5)">
+        <div class="k" style="color:#fca5a5">Option 2 — Full Removal (Integration + Hermes Agent)</div>
+        <div class="v" style="font-weight:400;font-size:0.88rem;margin-top:8px">
+          Removes <strong>hermes-tiiny-commander</strong>, portable Tiiny Gateway, <strong>AND Hermes Agent</strong> (<code>~/.hermes</code>, services, chats).<br/>
+          <strong>Keeps:</strong> Official Tiiny CLI only.
+        </div>
+        <label style="margin-top:12px">Type <code>DELETE ALL</code> to confirm full removal:
+          <input type="text" id="inp-del-confirm" placeholder="DELETE ALL" />
+        </label>
+        <div class="btn-row">
+          <button class="danger" onclick="runUninstall('full_with_hermes')">Remove Integration + Hermes Agent</button>
+        </div>
+      </div>
+    </div>
+    <div class="btn-row">
+      <button onclick="showScreen('scr-overview')">Back</button>
+    </div>
+  </div>
+
+  <!-- SCREEN 2: Mandatory Official Tiiny CLI & Enrollment -->
+  <div id="scr-tiiny" class="card hidden">
+    <h2>2. Mandatory Official Tiiny CLI &amp; Device Enrollment</h2>
+    <div id="tiiny-missing-box" class="hidden">
+      <div class="alert a-warn">
+        <strong>Official Tiiny CLI is not installed.</strong> It is a mandatory component for device discovery,
+        TiinyOS authentication, and automatic connection recovery.
+      </div>
+      <p><strong>Recommended:</strong> Install &amp; sign into Tiiny CLI manually in your terminal first, then re-run <code>./install.sh</code>:</p>
+      <pre id="manual-tiiny-cmds">curl -fsSL "https://tiiny-cli.tiiny.cloud/install-linux.sh" | bash
+source ~/.profile
+tiiny scan    # or: tiiny connect &lt;DEVICE_IP&gt;  (TiinyOS -&gt; Settings -&gt; Network)
+tiiny login
+tiiny status</pre>
+      <div class="btn-row">
+        <button onclick="copyEl('manual-tiiny-cmds')">Copy Manual Commands</button>
+        <button onclick="finishAndStop('Stopped so you can install Tiiny CLI manually first.')">Stop Installer Now (Recommended)</button>
+        <button class="primary" onclick="installTiinyCliHere()">Continue Here — Install Tiiny CLI &amp; Enroll Now</button>
+      </div>
+    </div>
+
+    <div id="tiiny-connect-box" class="hidden">
+      <p>Discovering your Tiiny Pocket Lab on the local network...</p>
+      <div id="scan-results"></div>
+      <div id="manual-ip-box" class="hidden">
+        <div class="alert a-warn">
+          No Tiiny device was found automatically (mDNS / .local may be unavailable on this network).
+          Find your device IP on Tiiny: <strong>TiinyOS &rarr; Settings &rarr; Network</strong>.
+        </div>
+        <label>Tiiny Device IP Address (IPv4)
+          <input type="text" id="inp-ip" placeholder="e.g. 192.168.1.50" />
+        </label>
+        <div class="btn-row">
+          <button class="primary" onclick="connectByIp()">Connect to IP</button>
+          <button onclick="showNetTrouble()">Stop &amp; Show Network Diagnostics</button>
+        </div>
+      </div>
+      <div id="net-trouble-box" class="hidden">
+        <pre id="net-trouble-cmds"></pre>
+        <div class="btn-row">
+          <button onclick="copyEl('net-trouble-cmds')">Copy Commands</button>
+          <button onclick="finishAndStop('Stopped for network troubleshooting. Re-run ./install.sh once tiiny status shows READY.')">Stop Installer</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="tiiny-login-box" class="hidden">
+      <div class="alert a-warn">
+        <strong>TiinyOS Authentication Required:</strong> Enter the <strong>exact username and password</strong> you use to sign into TiinyOS
+        (confirmed twice to prevent typos). Credentials are passed in memory directly to <code>tiiny login</code> and are never saved or logged.
+      </div>
+      <div class="grid">
+        <div>
+          <label>TiinyOS Username / Login <input type="text" id="inp-u1" autocomplete="username" /></label>
+          <label>Confirm TiinyOS Username <input type="text" id="inp-u2" autocomplete="username" /></label>
+        </div>
+        <div>
+          <label>TiinyOS Password <input type="password" id="inp-p1" autocomplete="current-password" /></label>
+          <label>Confirm TiinyOS Password <input type="password" id="inp-p2" autocomplete="current-password" /></label>
+        </div>
+      </div>
+      <div class="btn-row">
+        <button class="primary" onclick="submitLogin()">Authenticate &amp; Verify READY</button>
+        <button onclick="showManualIpAgain()">Change Device IP</button>
+        <button onclick="showNetTrouble()">Stop &amp; Authenticate Manually in Terminal</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- SCREEN 2.5: Live Installed Tiiny Models Preview -->
+  <div id="scr-models" class="card hidden">
+    <h2>2.5. Downloaded Models on Your Tiiny Pocket Lab</h2>
+    <div class="alert a-warn">
+      <strong>Recommendation:</strong> Before continuing, we recommend downloading all models you plan to use in TiinyOS
+      so optimal defaults and anti-loop optimizations (such as Qwen4) are applied automatically during setup.
+      You can also inspect and customize any model later in <strong>Tiiny Lab</strong>:
+      <span id="preview-tiiny-lab-links"></span>
+    </div>
+    <div id="models-list-box"></div>
+    <div class="btn-row">
+      <button class="primary" onclick="startPipeline()">Continue Installation with These Models</button>
+      <button onclick="finishAndStop('Paused so you can download more models in TiinyOS first. Re-run ./install.sh anytime to continue.')">Exit Now to Download More Models First</button>
+    </div>
+  </div>
+
+  <!-- SCREEN 3: Live Progress & Streaming Logs -->
+  <div id="scr-progress" class="card hidden">
+    <h2 id="progress-title">Installing...</h2>
+    <div id="steps-list"></div>
+    <h2 style="margin-top:16px">Live Output</h2>
+    <pre id="live-log" class="logbox"></pre>
+  </div>
+
+  <!-- SCREEN 4: Final Summary, Copyable Reference Card & Explicit Finish -->
+  <div id="scr-done" class="card hidden">
+    <h2>Installation Complete &amp; Verified</h2>
+    <div class="alert a-ok">
+      All services are active, Hermes core is 100% clean (zero core patches), and your configuration is committed.
+      Even if you close this tab or press Ctrl+C in the terminal now, the installed system will remain fully active.
+    </div>
+    <div id="final-links" class="grid" style="margin-bottom:14px"></div>
+    <div class="alert a-warn">
+      <strong>Important — Future Hermes Updates:</strong> Always prefer updating Hermes from the terminal using
+      <code>hermes update</code>. If you update via the WebApp button, the browser UI may time out while rebuilding
+      the renderer and show <em>"Backend update failed."</em> even though the server update succeeded —
+      <strong>do NOT click "Try again"</strong>; wait 1–2 minutes and hard-refresh (<code>Ctrl+F5</code>).
+    </div>
+    <pre id="ref-card"></pre>
+    <div class="btn-row">
+      <button onclick="copyEl('ref-card')">Copy Full Reference Card</button>
+      <button class="success" onclick="finishAndStop('Setup finished and confirmed by user.')">Finish &amp; Stop Installer</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const TOKEN = new URLSearchParams(window.location.search).get("token") || "";
+let STATE = { mode: "install", device_ip: null, snap: null };
+let POLL_TIMER = null;
+
+function api(path, body) {
+  const sep = path.includes("?") ? "&" : "?";
+  const opts = body !== undefined
+    ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
+    : { method: "GET" };
+  return fetch(path + sep + "token=" + encodeURIComponent(TOKEN), opts).then(async r => {
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || ("HTTP " + r.status));
+    return d;
+  });
+}
+
+function showErr(msg) {
+  const el = document.getElementById("global-err");
+  el.textContent = msg; el.classList.remove("hidden");
+}
+function clearMsg() {
+  document.getElementById("global-err").classList.add("hidden");
+  document.getElementById("global-ok").classList.add("hidden");
+}
+function showOk(msg) {
+  const el = document.getElementById("global-ok");
+  el.textContent = msg; el.classList.remove("hidden");
+}
+function showScreen(id) {
+  ["scr-overview","scr-uninstall","scr-tiiny","scr-models","scr-progress","scr-done"].forEach(s => {
+    document.getElementById(s).classList.toggle("hidden", s !== id);
+  });
+}
+function copyEl(id) {
+  const txt = document.getElementById(id).textContent;
+  navigator.clipboard.writeText(txt).then(() => showOk("Copied to clipboard!")).catch(() => showErr("Clipboard blocked; please select and copy manually."));
+}
+
+async function init() {
+  try {
+    const snap = await api("/api/inspect");
+    STATE.snap = snap;
+    STATE.device_ip = snap.tiiny_cli.device_ip;
+    if (snap.previous_state.status === "INTERRUPTED") {
+      const b = document.getElementById("interrupted-banner");
+      b.textContent = `A previous run was interrupted at step "${snap.previous_state.current_step}". "Repair / Reinstall / Resume" is recommended.`;
+      b.classList.remove("hidden");
+    }
+    const grid = document.getElementById("state-grid");
+    const items = [
+      ["Official Tiiny CLI", snap.tiiny_cli.installed ? `v${snap.tiiny_cli.version || "?"} (READY=${snap.tiiny_cli.ready})` : "Not installed"],
+      ["Hermes Agent", snap.hermes.installed ? `v${snap.hermes.version || "?"}` : "Not installed"],
+      ["Tiiny Gateway", snap.integration.tiiny_gateway_active ? "Active (127.0.0.1:8767)" : "Not running"],
+      ["Tiiny Plugins", snap.integration.plugin_tiiny_integration ? "Installed" : "Not installed"],
+      ["Docker Sandbox", snap.os_tools.docker ? "Available" : "Not detected (optional)"],
+      ["Recommended Action", snap.recommended_mode.toUpperCase()],
+    ];
+    grid.innerHTML = items.map(([k, v]) => `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
+  } catch (e) { showErr(e.message); }
+}
+
+async function selectMode(mode) {
+  clearMsg();
+  STATE.mode = mode;
+  if (mode === "uninstall") {
+    showScreen("scr-uninstall");
+    return;
+  }
+  showScreen("scr-tiiny");
+  const t = STATE.snap.tiiny_cli;
+  if (!t.installed) {
+    document.getElementById("tiiny-missing-box").classList.remove("hidden");
+    return;
+  }
+  showOk("Checking Tiiny CLI updates and status...");
+  try {
+    const r = await api("/api/tiiny/check", {});
+    STATE.device_ip = r.status.device_ip;
+    if (r.status.ready) {
+      await loadModelsPreview();
+    } else if (r.status.connected) {
+      showLoginForm(r.status.username || "");
+    } else {
+      await runScan();
+    }
+  } catch (e) { showErr(e.message); }
+}
+
+async function installTiinyCliHere() {
+  clearMsg();
+  showOk("Installing official Tiiny CLI... please wait.");
+  try {
+    await api("/api/tiiny/install", {});
+    document.getElementById("tiiny-missing-box").classList.add("hidden");
+    await runScan();
+  } catch (e) { showErr(e.message); }
+}
+
+async function runScan() {
+  document.getElementById("tiiny-connect-box").classList.remove("hidden");
+  document.getElementById("tiiny-login-box").classList.add("hidden");
+  try {
+    const r = await api("/api/tiiny/scan", {});
+    const box = document.getElementById("scan-results");
+    if (r.devices && r.devices.length) {
+      box.innerHTML = r.devices.map(d =>
+        `<div class="step"><span>${d.ip} — ${d.label}</span><button class="primary" onclick="connectDirect('${d.ip}')">Connect</button></div>`
+      ).join("") + `<div class="btn-row"><button onclick="showManualIpAgain()">Enter Custom IP</button></div>`;
+    } else {
+      box.innerHTML = "";
+      document.getElementById("manual-ip-box").classList.remove("hidden");
+    }
+  } catch (e) {
+    document.getElementById("manual-ip-box").classList.remove("hidden");
+    showErr(e.message);
+  }
+}
+
+function showManualIpAgain() {
+  document.getElementById("tiiny-connect-box").classList.remove("hidden");
+  document.getElementById("tiiny-login-box").classList.add("hidden");
+  document.getElementById("manual-ip-box").classList.remove("hidden");
+}
+
+async function connectDirect(ip) {
+  document.getElementById("inp-ip").value = ip;
+  await connectByIp();
+}
+
+async function connectByIp() {
+  clearMsg();
+  const ip = document.getElementById("inp-ip").value.trim();
+  try {
+    const r = await api("/api/tiiny/connect", { ip });
+    STATE.device_ip = ip;
+    if (r.status.ready) {
+      await loadModelsPreview();
+    } else {
+      showLoginForm(r.status.username || "");
+    }
+  } catch (e) {
+    showErr(e.message);
+    document.getElementById("manual-ip-box").classList.remove("hidden");
+  }
+}
+
+function showNetTrouble() {
+  const ip = document.getElementById("inp-ip").value.trim() || STATE.device_ip || "<DEVICE_IP>";
+  document.getElementById("net-trouble-cmds").textContent =
+    `# 1. Verify Tiiny is powered on and on the same LAN\n# 2. Check IP in TiinyOS -> Settings -> Network\nping -c 3 ${ip}\ntiiny connect ${ip}\ntiiny login\ntiiny status\n# 3. Once READY, re-run:\n./install.sh`;
+  document.getElementById("net-trouble-box").classList.remove("hidden");
+}
+
+function showLoginForm(knownUser) {
+  document.getElementById("tiiny-connect-box").classList.add("hidden");
+  document.getElementById("tiiny-login-box").classList.remove("hidden");
+  if (knownUser) {
+    document.getElementById("inp-u1").value = knownUser;
+    document.getElementById("inp-u2").value = knownUser;
+  }
+}
+
+async function submitLogin() {
+  clearMsg();
+  const u1 = document.getElementById("inp-u1").value.trim();
+  const u2 = document.getElementById("inp-u2").value.trim();
+  const p1 = document.getElementById("inp-p1").value;
+  const p2 = document.getElementById("inp-p2").value;
+  if (!u1 || u1 !== u2) return showErr("TiinyOS usernames must be non-empty and match.");
+  if (!p1 || p1 !== p2) return showErr("TiinyOS passwords must be non-empty and match.");
+  try {
+    await api("/api/tiiny/login", { username: u1, password: p1 });
+    document.getElementById("inp-p1").value = "";
+    document.getElementById("inp-p2").value = "";
+    await loadModelsPreview();
+  } catch (e) { showErr(e.message); }
+}
+
+async function loadModelsPreview() {
+  clearMsg();
+  showScreen("scr-models");
+  const tl = STATE.snap.tiiny_lab_urls;
+  document.getElementById("preview-tiiny-lab-links").innerHTML = `<code>${tl.hostname_url}</code> / <code>${tl.ip_url}</code>`;
+  const box = document.getElementById("models-list-box");
+  box.innerHTML = "<p>Loading live installed models from your Tiiny device...</p>";
+  try {
+    const inv = await api("/api/tiiny/models", { device_ip: STATE.device_ip });
+    if (!inv.ok || inv.total_count === 0) {
+      box.innerHTML = `<div class="alert a-warn">No downloaded models detected yet (${inv.error || "0 models"}). You can continue now and sync models later after downloading them in TiinyOS.</div>`;
+      return;
+    }
+    const renderGroup = (title, arr) => {
+      if (!arr || !arr.length) return "";
+      return `<h3 style="font-size:0.95rem;margin:12px 0 6px">${title} (${arr.length})</h3>` + arr.map(m => {
+        const npu = m.npu_usage != null ? `${Math.round(m.npu_usage)}% NPU` : "";
+        const opt = m.auto_optimization ? `<span class="badge b-info">${m.auto_optimization}</span>` : "";
+        const run = m.resident ? `<span class="badge b-ok">RUNNING</span>` : "";
+        return `<div class="model-row"><span>${m.model_id} ${run} ${opt}</span><span style="color:var(--muted)">${npu}</span></div>`;
+      }).join("");
+    };
+    box.innerHTML =
+      renderGroup("Chat & Reasoning Models", inv.chat_models) +
+      renderGroup("Image Generation Models", inv.image_models) +
+      renderGroup("Prompt Enhancers", inv.enhancer_models) +
+      renderGroup("Other Installed Models", inv.other_models);
+  } catch (e) {
+    box.innerHTML = `<div class="alert a-warn">Could not fetch models preview: ${e.message}. You may still continue safely.</div>`;
+  }
+}
+
+function runUninstall(scope) {
+  clearMsg();
+  if (scope === "full_with_hermes") {
+    const val = document.getElementById("inp-del-confirm").value.trim();
+    if (val !== "DELETE ALL") {
+      return showErr('Please type "DELETE ALL" to confirm full removal of Hermes Agent and the integration.');
+    }
+    startPipeline(true, "full_with_hermes");
+    return;
+  }
+  const rmProf = document.getElementById("chk-rm-profiles").checked;
+  startPipeline(rmProf, "integration_only");
+}
+
+async function startPipeline(removeProfiles = false, uninstallScope = "integration_only") {
+  clearMsg();
+  showScreen("scr-progress");
+  document.getElementById("progress-title").textContent = `Running: ${STATE.mode.toUpperCase()}`;
+  try {
+    await api("/api/run", { mode: STATE.mode, device_ip: STATE.device_ip, remove_profiles: removeProfiles, uninstall_scope: uninstallScope });
+    POLL_TIMER = setInterval(pollJob, 1000);
+    await pollJob();
+  } catch (e) { showErr(e.message); }
+}
+
+async function pollJob() {
+  try {
+    const j = await api("/api/job");
+    const stepsEl = document.getElementById("steps-list");
+    stepsEl.innerHTML = (j.steps || []).map(s => {
+      const cls = s.status === "done" ? "b-ok" : (s.status === "failed" ? "b-err" : (s.status === "running" ? "b-info" : "b-warn"));
+      return `<div class="step"><span><strong>${s.id}</strong> — ${s.detail}</span><span class="badge ${cls}">${s.status.toUpperCase()}</span></div>`;
+    }).join("");
+    const logEl = document.getElementById("live-log");
+    logEl.textContent = (j.logs || []).join("\n");
+    logEl.scrollTop = logEl.scrollHeight;
+
+    if (j.finished) {
+      clearInterval(POLL_TIMER);
+      if (j.error) {
+        showErr("Operation failed: " + j.error + " — You can re-run ./install.sh --mode repair.");
+      } else if (j.mode === "uninstall") {
+        const msg = (j.result && j.result.uninstall_scope === "full_with_hermes")
+          ? "Full removal complete: hermes-tiiny-commander and Hermes Agent were removed. Official Tiiny CLI was preserved."
+          : "Uninstalled hermes-tiiny-commander integration cleanly. Hermes Agent, chats, and official Tiiny CLI were preserved.";
+        showOk(msg);
+        document.getElementById("steps-list").innerHTML += `<div class="btn-row"><button class="success" onclick="finishAndStop('${msg}')">Finish &amp; Stop Installer</button></div>`;
+      } else {
+        showFinal(j.result);
+      }
+    }
+  } catch (e) { showErr(e.message); }
+}
+
+function showFinal(result) {
+  showScreen("scr-done");
+  const card = result.reference_card;
+  document.getElementById("ref-card").textContent = card.text;
+  document.getElementById("final-links").innerHTML = `
+    <div class="stat">
+      <div class="k">Hermes WebApp (Chat &amp; Agents)</div>
+      <div class="v"><a href="${card.webapp.hostname_url}" target="_blank">${card.webapp.hostname_url}</a><br/>
+      <a href="${card.webapp.ip_url}" target="_blank">${card.webapp.ip_url}</a></div>
+    </div>
+    <div class="stat">
+      <div class="k">Tiiny Lab (Model Parameters &amp; NPU Mode)</div>
+      <div class="v"><a href="${card.tiiny_lab.hostname_url}" target="_blank">${card.tiiny_lab.hostname_url}</a><br/>
+      <a href="${card.tiiny_lab.ip_url}" target="_blank">${card.tiiny_lab.ip_url}</a></div>
+    </div>`;
+}
+
+async function finishAndStop(msg) {
+  try {
+    await api("/api/finish", { message: msg });
+  } catch (_) {}
+  document.body.innerHTML = `<div class="wrap"><div class="card"><h2>Installer Stopped Cleanly</h2><p>${msg}</p><p style="color:var(--muted)">You can safely close this browser tab.</p></div></div>`;
+}
+
+init();
+</script>
+</body>
+</html>
+"""
+
+
+class WebInstallerSession:
+    """Thread-safe controller for the temporary Web Installer HTTP server."""
+
+    def __init__(self, release_root: Path, journal: engine.StateJournal) -> None:
+        self.release_root = release_root
+        self.journal = journal
+        self.token = secrets.token_hex(16)
+        self.lock = threading.Lock()
+        self.tiiny_binary: str | None = tiiny_cli.find_tiiny_binary()
+        self.job: dict[str, Any] = {'running': False, 'finished': False, 'mode': None, 'steps': [], 'logs': [], 'result': None, 'error': None}
+        self.stop_event = threading.Event()
+        self.finish_message = 'Installer stopped.'
+
+    def append_log(self, msg: str) -> None:
+        with self.lock:
+            self.job['logs'].append(msg)
+
+    def update_step(self, step_id: str, status: str, detail: str) -> None:
+        with self.lock:
+            for s in self.job['steps']:
+                if s['id'] == step_id:
+                    s['status'] = status
+                    s['detail'] = detail
+                    return
+            self.job['steps'].append({'id': step_id, 'status': status, 'detail': detail})
+
+    def start_job(self, *, mode: str, device_ip: str | None, remove_profiles: bool = False, uninstall_scope: str = 'integration_only') -> None:
+        with self.lock:
+            if self.job['running']:
+                raise RuntimeError('Another operation is already running.')
+            self.job = {'running': True, 'finished': False, 'mode': mode, 'steps': [], 'logs': [], 'result': None, 'error': None}
+
+        def _worker() -> None:
+            try:
+                res = engine.execute_install_pipeline(
+                    release_root=self.release_root,
+                    journal=self.journal,
+                    mode=mode,
+                    device_ip=device_ip,
+                    tiiny_binary=self.tiiny_binary,
+                    log=self.append_log,
+                    on_step=self.update_step,
+                    remove_profiles_on_uninstall=remove_profiles,
+                    uninstall_scope=uninstall_scope,
+                )
+                with self.lock:
+                    self.job['result'] = res
+            except BaseException as exc:
+                with self.lock:
+                    self.job['error'] = str(exc)
+            finally:
+                with self.lock:
+                    self.job['running'] = False
+                    self.job['finished'] = True
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+
+def make_web_handler(session: WebInstallerSession) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _send(self, code: int, body: bytes, ctype: str = 'application/json') -> None:
+            self.send_response(code)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, code: int, obj: Any) -> None:
+            self._send(code, json.dumps(obj, ensure_ascii=False).encode('utf-8'))
+
+        def _check_token(self) -> bool:
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            tok = (qs.get('token') or [''])[0]
+            if not secrets.compare_digest(tok, session.token):
+                self._json(403, {'error': 'Invalid or missing installer session token.'})
+                return False
+            return True
+
+        def _read_body(self) -> dict[str, Any]:
+            n = int(self.headers.get('Content-Length') or '0')
+            if n <= 0:
+                return {}
+            return json.loads(self.rfile.read(min(n, 1024 * 1024)).decode('utf-8'))
+
+        def do_GET(self) -> None:  # noqa: N802
+            if not self._check_token():
+                return
+            path = urllib.parse.urlsplit(self.path).path
+            if path in ('/', '/index.html'):
+                self._send(200, _INDEX_HTML.encode('utf-8'), 'text/html; charset=utf-8')
+            elif path == '/api/inspect':
+                self._json(200, engine.inspect_host(session.journal))
+            elif path == '/api/job':
+                with session.lock:
+                    self._json(200, dict(session.job))
+            else:
+                self._json(404, {'error': f'Not found: {path}'})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if not self._check_token():
+                return
+            path = urllib.parse.urlsplit(self.path).path
+            try:
+                body = self._read_body()
+                if path == '/api/tiiny/install':
+                    session.tiiny_binary = tiiny_cli.install_official_tiiny_cli(session.append_log)
+                    self._json(200, {'ok': True, 'binary': session.tiiny_binary})
+                elif path == '/api/tiiny/check':
+                    b = session.tiiny_binary or tiiny_cli.find_tiiny_binary()
+                    session.tiiny_binary = b
+                    if not b:
+                        self._json(400, {'error': 'Tiiny CLI not installed.'})
+                        return
+                    up = tiiny_cli.upgrade_tiiny_cli_if_available(b, session.append_log)
+                    st = tiiny_cli.get_tiiny_status(b)
+                    self._json(200, {'ok': True, 'upgrade': up, 'status': st})
+                elif path == '/api/tiiny/scan':
+                    b = session.tiiny_binary or tiiny_cli.find_tiiny_binary()
+                    devs = tiiny_cli.scan_tiiny_devices(b, session.append_log) if b else []
+                    self._json(200, {'ok': True, 'devices': devs})
+                elif path == '/api/tiiny/connect':
+                    ip = str(body.get('ip') or '').strip()
+                    b = session.tiiny_binary or tiiny_cli.find_tiiny_binary()
+                    if not b or not is_valid_ipv4(ip):
+                        self._json(400, {'error': 'Invalid IPv4 address or Tiiny CLI missing.'})
+                        return
+                    ok_c, msg = tiiny_cli.connect_tiiny_device(b, ip, session.append_log)
+                    if not ok_c:
+                        self._json(400, {'error': msg})
+                        return
+                    self._json(200, {'ok': True, 'status': tiiny_cli.get_tiiny_status(b)})
+                elif path == '/api/tiiny/login':
+                    b = session.tiiny_binary or tiiny_cli.find_tiiny_binary()
+                    u = str(body.get('username') or '').strip()
+                    p = str(body.get('password') or '')
+                    if not b or not u or not p:
+                        self._json(400, {'error': 'Username and password are required.'})
+                        return
+                    ok_a, msg = tiiny_cli.login_tiiny_device(b, u, p, session.append_log)
+                    p = ''
+                    if not ok_a:
+                        self._json(401, {'error': msg})
+                        return
+                    self._json(200, {'ok': True, 'status': tiiny_cli.get_tiiny_status(b)})
+                elif path == '/api/tiiny/models':
+                    b = session.tiiny_binary or tiiny_cli.find_tiiny_binary()
+                    key = tiiny_cli.fetch_tiiny_api_key(b)
+                    inv = tiiny_cli.fetch_device_models(device_ip=body.get('device_ip'), api_key=key)
+                    self._json(200, inv)
+                elif path == '/api/run':
+                    session.start_job(
+                        mode=str(body.get('mode') or 'install'),
+                        device_ip=body.get('device_ip'),
+                        remove_profiles=bool(body.get('remove_profiles', False)),
+                        uninstall_scope=str(body.get('uninstall_scope') or 'integration_only'),
+                    )
+                    self._json(200, {'ok': True})
+                elif path == '/api/finish':
+                    session.finish_message = str(body.get('message') or 'Installer finished cleanly.')
+                    self._json(200, {'ok': True})
+                    session.stop_event.set()
+                else:
+                    self._json(404, {'error': f'Not found: {path}'})
+            except Exception as exc:
+                self._json(500, {'error': str(exc)})
+
+    return Handler
+
+
+def run_web_wizard(release_root: Path, journal: engine.StateJournal, *, preferred_port: int = 8787) -> int:
+    """Start the token-protected local Web Installer server (NEVER auto-opens a browser)."""
+    session = WebInstallerSession(release_root, journal)
+    port = pick_free_port(preferred_port)
+    server = ThreadingHTTPServer(('0.0.0.0', port), make_web_handler(session))
+    urls = build_service_urls(port, path='/', query=f'token={session.token}')
+
+    print('\n====================================================================')
+    print('  HERMES + TIINY POCKET LAB — WEB INSTALLER RUNNING')
+    print('====================================================================')
+    print('  Open ONE of these URLs in your browser (not opened automatically):')
+    print(f'    Hostname URL : {urls["hostname_url"]}')
+    print(f'    LAN IP URL   : {urls["ip_url"]}')
+    print('')
+    print(f'  Firewall note: If the page does not load over LAN, allow port {port}/tcp')
+    print('                 or press Ctrl+C and run `./install.sh --console`.')
+    print('  When done, click "Finish & Stop Installer" in your browser.')
+    print('====================================================================\n', flush=True)
+
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    def _on_signal(_sig: int, _frame: Any) -> None:
+        session.stop_event.set()
+
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
+    try:
+        while not session.stop_event.is_set():
+            time.sleep(0.25)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    st = journal.load()
+    if st.status == 'COMMITTED_COMPLETE':
+        print('[OK] Installation is already complete and active — web installer stopped cleanly.')
+        return 0
+    if st.status == 'UNINSTALLED':
+        print('[OK] Uninstallation complete — web installer stopped cleanly.')
+        return 0
+    if st.status == 'RUNNING':
+        st.status = 'INTERRUPTED'
+        st.error = 'Stopped via signal before completion'
+        journal.save(st)
+        print('[WARN] Stopped before completion. Re-run `./install.sh --mode repair` to resume safely.')
+        return 130
+    print(f'[OK] {session.finish_message}')
+    return 0

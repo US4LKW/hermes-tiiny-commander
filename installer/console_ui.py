@@ -1,0 +1,439 @@
+"""Interactive 100% English Console Wizard for Hermes-Tiiny Universal Installer."""
+from __future__ import annotations
+
+import getpass
+from pathlib import Path
+import signal
+import sys
+from typing import Any
+
+from . import engine, tiiny_cli
+from .net_utils import build_service_urls, is_valid_ipv4
+
+# ANSI colors (gracefully disabled when not a TTY)
+_USE_COLOR = sys.stdout.isatty()
+C_BOLD = '\033[1m' if _USE_COLOR else ''
+C_DIM = '\033[2m' if _USE_COLOR else ''
+C_GREEN = '\033[32m' if _USE_COLOR else ''
+C_YELLOW = '\033[33m' if _USE_COLOR else ''
+C_RED = '\033[31m' if _USE_COLOR else ''
+C_CYAN = '\033[36m' if _USE_COLOR else ''
+C_RESET = '\033[0m' if _USE_COLOR else ''
+
+
+def _hdr(title: str) -> None:
+    print(f'\n{C_BOLD}{C_CYAN}=== {title} ==={C_RESET}')
+
+
+def _ok(msg: str) -> None:
+    print(f'{C_GREEN}[OK]{C_RESET}   {msg}')
+
+
+def _warn(msg: str) -> None:
+    print(f'{C_YELLOW}[WARN]{C_RESET} {msg}')
+
+
+def _err(msg: str) -> None:
+    print(f'{C_RED}[ERR]{C_RESET}  {msg}')
+
+
+def _info(msg: str) -> None:
+    print(f'{C_DIM}       {msg}{C_RESET}')
+
+
+def _ask(prompt: str, default: str = '') -> str:
+    suffix = f' [{default}]' if default else ''
+    val = input(f'{C_BOLD}{prompt}{suffix}: {C_RESET}').strip()
+    return val if val else default
+
+
+def _ask_confirmed_text(label: str, *, allow_existing: str | None = None) -> str:
+    if allow_existing:
+        ans = _ask(f'{label} (press Enter to keep "{allow_existing}", or type new)', default=allow_existing)
+        if ans == allow_existing:
+            return ans
+        confirm = _ask(f'Confirm {label}')
+        if ans == confirm and ans:
+            return ans
+        _warn(f'{label} entries did not match. Please try again.')
+    while True:
+        first = _ask(f'Enter {label}')
+        if not first:
+            _warn(f'{label} cannot be empty.')
+            continue
+        second = _ask(f'Confirm {label}')
+        if first == second:
+            return first
+        _warn(f'{label} entries did not match. Please try again.')
+
+
+def _ask_confirmed_password(label: str = 'TiinyOS Password') -> str:
+    while True:
+        first = getpass.getpass(f'{C_BOLD}Enter {label} (hidden): {C_RESET}')
+        if not first:
+            _warn(f'{label} cannot be empty.')
+            continue
+        second = getpass.getpass(f'{C_BOLD}Confirm {label} (hidden): {C_RESET}')
+        if first == second:
+            return first
+        _warn('Passwords did not match. Please re-enter carefully.')
+
+
+def _print_manual_tiiny_instructions() -> None:
+    print(f'\n{C_BOLD}How to install & authenticate official Tiiny CLI manually:{C_RESET}')
+    print('  1. Install official Tiiny CLI:')
+    print(f'       {tiiny_cli.OFFICIAL_TIINY_CLI_INSTALL_CMD}')
+    print('       source ~/.profile')
+    print('  2. Discover or connect to your Tiiny Pocket Lab:')
+    print('       tiiny scan')
+    print('       # Or connect directly by IP (find it in TiinyOS -> Settings -> Network):')
+    print('       tiiny connect <DEVICE_IP>')
+    print('  3. Sign in with your TiinyOS account and verify READY status:')
+    print('       tiiny login')
+    print('       tiiny status')
+    print('  4. Once `tiiny status` shows READY, re-run this installer:')
+    print('       ./install.sh\n')
+
+
+def _print_network_troubleshooting(ip: str | None = None) -> None:
+    target = ip or '<DEVICE_IP>'
+    print(f'\n{C_BOLD}Network & Tiiny CLI Troubleshooting Steps:{C_RESET}')
+    print('  1. Verify your Tiiny Pocket Lab is powered on and connected to the same LAN.')
+    print('  2. Check its IP address on the device screen: TiinyOS -> Settings -> Network')
+    print('  3. Test basic connectivity from this Linux host:')
+    print(f'       ping -c 3 {target}')
+    print(f'       tiiny connect {target}')
+    print('       tiiny login')
+    print('       tiiny status')
+    print('  4. Once `tiiny status` reports READY, resume setup with:')
+    print('       ./install.sh\n')
+
+
+def _stage2_tiiny_cli_gate(snapshot: dict[str, Any], *, non_interactive: bool = False) -> tuple[str | None, str | None]:
+    """Run Stage 2 (Mandatory Tiiny CLI + Discovery/IP Fallback + Double-Confirmed Login).
+
+    Returns `(tiiny_binary, device_ip)` on success, or `(None, None)` if the user chose to exit cleanly.
+    """
+    _hdr('Stage 2/7 — Mandatory Official Tiiny CLI & Device Enrollment')
+    tinfo = snapshot['tiiny_cli']
+    binary = tinfo.get('binary')
+
+    if not binary:
+        _warn('Official Tiiny CLI is NOT installed on this machine.')
+        print('Official Tiiny CLI is a mandatory component for device discovery,')
+        print('authentication, and automatic connection recovery.')
+        if non_interactive:
+            binary = tiiny_cli.install_official_tiiny_cli(print)
+        else:
+            print('\nChoose how to proceed:')
+            print(f'  {C_BOLD}[1]{C_RESET} Stop now and install & sign into Tiiny CLI manually first {C_GREEN}(Recommended){C_RESET}')
+            print(f'  {C_BOLD}[2]{C_RESET} Continue here — install official Tiiny CLI and enter TiinyOS login/password now')
+            choice = _ask('Select option (1 or 2)', default='1')
+            if choice != '2':
+                _print_manual_tiiny_instructions()
+                return None, None
+            print('\nNote: After Tiiny CLI installs, you will be asked for your exact TiinyOS')
+            print('username and password (entered twice to prevent typos). Credentials are')
+            print('kept in memory only and are never written to disk or logs.')
+            binary = tiiny_cli.install_official_tiiny_cli(print)
+    else:
+        _ok(f'Official Tiiny CLI found: {binary} (v{tinfo.get("version") or "unknown"})')
+        tiiny_cli.upgrade_tiiny_cli_if_available(binary, print)
+
+    # Check current status
+    st = tiiny_cli.get_tiiny_status(binary)
+    if st.get('ready'):
+        _ok(f'Tiiny CLI is already authenticated and READY (device IP: {st.get("device_ip") or "enrolled"}).')
+        return binary, st.get('device_ip')
+
+    device_ip = st.get('device_ip')
+
+    # Step 2C: Connect to device if not already connected
+    if not st.get('connected'):
+        devices = tiiny_cli.scan_tiiny_devices(binary, print)
+        if devices and not non_interactive:
+            print('\nDiscovered Tiiny device(s):')
+            for i, d in enumerate(devices, 1):
+                print(f'  [{i}] {d["ip"]} — {d["label"]}')
+            print(f'  [{len(devices) + 1}] Enter a different IP address manually')
+            sel = _ask(f'Select device (1-{len(devices) + 1})', default='1')
+            if sel.isdigit() and 1 <= int(sel) <= len(devices):
+                device_ip = devices[int(sel) - 1]['ip']
+                ok_conn, msg = tiiny_cli.connect_tiiny_device(binary, device_ip, print)
+                if not ok_conn:
+                    _err(f'Failed connecting to {device_ip}: {msg}')
+                    device_ip = None
+            else:
+                device_ip = None
+        elif devices and non_interactive:
+            device_ip = devices[0]['ip']
+            tiiny_cli.connect_tiiny_device(binary, device_ip, print)
+
+        # Manual IP fallback loop (never repeats `tiiny scan`!)
+        while not device_ip:
+            if non_interactive:
+                raise RuntimeError('No Tiiny device discovered and running in non-interactive mode.')
+            _warn('No Tiiny Pocket Lab device was detected automatically on the local network.')
+            print('mDNS / .local discovery may be disabled on this network.')
+            print(f'Please find your device IP on the Tiiny screen: {C_BOLD}TiinyOS -> Settings -> Network{C_RESET}')
+            entered = _ask('Enter Tiiny device IP address (or type "exit" to stop)')
+            if entered.lower() in ('exit', 'quit', 'q', 'cancel'):
+                _print_network_troubleshooting()
+                return None, None
+            if not is_valid_ipv4(entered):
+                _err(f'"{entered}" is not a valid IPv4 address (example: 192.168.1.50).')
+                continue
+            ok_conn, msg = tiiny_cli.connect_tiiny_device(binary, entered, print)
+            if ok_conn:
+                device_ip = entered
+                break
+            _err(f'Could not connect to {entered}: {msg}')
+            print('  [1] Enter a different IP address and retry')
+            print('  [2] Stop installation and troubleshoot network connectivity')
+            act = _ask('Select option (1 or 2)', default='1')
+            if act == '2':
+                _print_network_troubleshooting(entered)
+                return None, None
+
+    # Re-check status after connect
+    st = tiiny_cli.get_tiiny_status(binary)
+    if st.get('ready'):
+        _ok(f'Device {device_ip or st.get("device_ip")} is READY and authenticated.')
+        return binary, device_ip or st.get('device_ip')
+
+    # Step 2D: TiinyOS Login with double confirmation
+    if non_interactive:
+        raise RuntimeError('Tiiny CLI requires interactive `tiiny login` authentication.')
+
+    known_user = st.get('username')
+    while True:
+        print(f'\n{C_BOLD}TiinyOS Device Authentication Required{C_RESET}')
+        print('Please enter the EXACT username and password you use to sign into TiinyOS.')
+        print('To prevent typos, you will be asked to confirm them twice.')
+        username = _ask_confirmed_text('TiinyOS Username/Login', allow_existing=known_user)
+        password = _ask_confirmed_password('TiinyOS Password')
+        ok_auth, auth_msg = tiiny_cli.login_tiiny_device(binary, username, password, print)
+        password = ''
+        if ok_auth:
+            _ok(f'TiinyOS authentication verified: READY ({device_ip or "device"}).')
+            return binary, device_ip or tiiny_cli.get_tiiny_status(binary).get('device_ip')
+
+        _err(f'Authentication failed: {auth_msg}')
+        print('  [1] Re-enter TiinyOS login and password and retry')
+        print('  [2] Change Tiiny device IP address')
+        print('  [3] Stop installation and sign in manually via terminal')
+        act = _ask('Select option (1, 2, or 3)', default='1')
+        if act == '1':
+            known_user = username
+            continue
+        if act == '2':
+            new_ip = _ask('Enter Tiiny device IP (from TiinyOS -> Settings -> Network)')
+            if is_valid_ipv4(new_ip):
+                ok_c, cmsg = tiiny_cli.connect_tiiny_device(binary, new_ip, print)
+                if ok_c:
+                    device_ip = new_ip
+                else:
+                    _err(f'Connect failed: {cmsg}')
+            else:
+                _err('Invalid IPv4 address.')
+            continue
+        _print_network_troubleshooting(device_ip)
+        return None, None
+
+
+def _stage2_5_model_preview_gate(binary: str | None, device_ip: str | None, *, non_interactive: bool = False) -> bool:
+    """Stage 2.5 — Show currently downloaded Tiiny models and confirm before installing/configuring."""
+    _hdr('Stage 2.5 — Installed Tiiny Models Preview & Confirmation')
+    api_key = tiiny_cli.fetch_tiiny_api_key(binary)
+    inv = tiiny_cli.fetch_device_models(device_ip=device_ip, api_key=api_key)
+    tiiny_lab_urls = build_service_urls(9119, path='/tiiny')
+
+    if not inv.get('ok'):
+        _warn(f'Could not query live model list yet ({inv.get("error")}). Setup can still continue safely.')
+    elif inv['total_count'] == 0:
+        _warn('No downloaded models were found on your Tiiny Pocket Lab yet.')
+    else:
+        _ok(f'Found {inv["total_count"]} downloaded model(s) on your Tiiny Pocket Lab:')
+        if inv['chat_models']:
+            print(f'\n  {C_BOLD}Chat & Reasoning Models ({len(inv["chat_models"])}):{C_RESET}')
+            for m in inv['chat_models']:
+                npu = f'{int(m["npu_usage"])}% NPU' if isinstance(m.get('npu_usage'), (int, float)) else 'NPU ?'
+                tag = f' {C_GREEN}[RUNNING]{C_RESET}' if m.get('resident') else ''
+                opt = f' {C_CYAN}[{m["auto_optimization"]}]{C_RESET}' if m.get('auto_optimization') else ''
+                print(f'    - {m["model_id"]} ({npu}){tag}{opt}')
+        if inv['image_models']:
+            print(f'\n  {C_BOLD}Image Generation Models ({len(inv["image_models"])}):{C_RESET}')
+            for m in inv['image_models']:
+                npu = f'{int(m["npu_usage"])}% NPU' if isinstance(m.get('npu_usage'), (int, float)) else ''
+                print(f'    - {m["model_id"]} {f"({npu})" if npu else ""}')
+        if inv['enhancer_models']:
+            print(f'\n  {C_BOLD}Prompt Enhancers ({len(inv["enhancer_models"])}):{C_RESET}')
+            for m in inv['enhancer_models']:
+                print(f'    - {m["model_id"]}')
+        if inv['other_models']:
+            print(f'\n  {C_BOLD}Other Models ({len(inv["other_models"])}):{C_RESET}')
+            for m in inv['other_models']:
+                print(f'    - {m["model_id"]}')
+
+    print(f'\n{C_YELLOW}Recommendation:{C_RESET}')
+    print('  Before continuing, we recommend downloading all models you plan to use in TiinyOS')
+    print('  so optimal defaults and anti-loop optimizations (such as Qwen4) are configured')
+    print('  automatically during installation.')
+    print('  After installation, you can inspect and tune every model at any time in Tiiny Lab:')
+    print(f'    {C_CYAN}{tiiny_lab_urls["hostname_url"]}{C_RESET}')
+    print(f'    {C_CYAN}{tiiny_lab_urls["ip_url"]}{C_RESET}')
+
+    if non_interactive:
+        return True
+
+    print('\nAre you ready to continue with this model list?')
+    print(f'  {C_BOLD}[1]{C_RESET} Continue installation with these models')
+    print(f'  {C_BOLD}[2]{C_RESET} Exit now to download more models in TiinyOS first')
+    choice = _ask('Select option (1 or 2)', default='1')
+    if choice != '1':
+        print('\nInstallation paused cleanly. Download your desired models in TiinyOS,')
+        print('then resume setup anytime by running:')
+        print('  ./install.sh\n')
+        return False
+    return True
+
+
+def run_console_wizard(
+    release_root: Path,
+    journal: engine.StateJournal,
+    *,
+    preset_mode: str | None = None,
+    non_interactive: bool = False,
+) -> int:
+    """Run the complete interactive English Console installer/updater/repair/uninstaller."""
+    def _on_signal(_sig: int, _frame: Any) -> None:
+        st = journal.load()
+        if st.status == 'COMMITTED_COMPLETE':
+            print(f'\n{C_GREEN}[OK]{C_RESET} Installation is already complete and active — safe exit.')
+            raise SystemExit(0)
+        raise KeyboardInterrupt()
+
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
+    try:
+        _hdr('Hermes Agent + Tiiny Pocket Lab — Universal Linux Installer (Console Mode)')
+        snap = engine.inspect_host(journal)
+        prev = snap['previous_state']
+
+        if prev.get('status') == 'INTERRUPTED':
+            _warn(f'A previous installation was interrupted at step "{prev.get("current_step")}". Repair / Resume is recommended.')
+
+        print('\nDetected System State:')
+        print(f'  - Official Tiiny CLI : {"Installed v" + (snap["tiiny_cli"]["version"] or "?") if snap["tiiny_cli"]["installed"] else "Not installed"} (READY={snap["tiiny_cli"]["ready"]})')
+        print(f'  - Hermes Agent       : {"Installed v" + (snap["hermes"]["version"] or "?") if snap["hermes"]["installed"] else "Not installed"}')
+        print(f'  - Tiiny Gateway      : {"active" if snap["integration"]["tiiny_gateway_active"] else "inactive"}')
+        print(f'  - Tiiny Plugins      : tiiny-integration={snap["integration"]["plugin_tiiny_integration"]}, image_gen/tiiny={snap["integration"]["plugin_image_gen_tiiny"]}')
+        print(f'  - Docker Sandbox     : {"available" if snap["os_tools"]["docker"] else "not detected (optional)"}')
+
+        mode = preset_mode
+        if not mode:
+            rec = snap['recommended_mode']
+            if non_interactive:
+                mode = rec
+            else:
+                print('\nSelect Operation:')
+                opts = [('1', 'install', 'Fresh Install'), ('2', 'update', 'Update All Components'), ('3', 'repair', 'Repair / Reinstall / Resume'), ('4', 'uninstall', 'Uninstall (Integration Only OR Full + Hermes)')]
+                default_num = next((k for k, m, _ in opts if m == rec), '1')
+                for k, m, label in opts:
+                    badge = f' {C_GREEN}(Recommended){C_RESET}' if m == rec else ''
+                    print(f'  {C_BOLD}[{k}]{C_RESET} {label}{badge}')
+                print(f'  {C_BOLD}[5]{C_RESET} Exit')
+                picked = _ask('Choose operation (1-5)', default=default_num)
+                if picked == '5':
+                    print('Exited without changes.')
+                    return 0
+                mode = next((m for k, m, _ in opts if k == picked), rec)
+
+        remove_profiles = False
+        uninstall_scope = 'integration_only'
+        tiiny_binary: str | None = snap['tiiny_cli'].get('binary')
+        device_ip: str | None = snap['tiiny_cli'].get('device_ip')
+
+        if mode == 'uninstall':
+            if not non_interactive:
+                _hdr('Uninstall Scope Selection')
+                print(f'{C_CYAN}Note:{C_RESET} Official Tiiny CLI and your Tiiny device enrollment are NEVER removed.\n')
+                print(f'  {C_BOLD}[1]{C_RESET} Remove {C_BOLD}hermes-tiiny-commander{C_RESET} integration only (gateway & plugins) — {C_GREEN}Keep Hermes Agent & chats (Recommended){C_RESET}')
+                print(f'  {C_BOLD}[2]{C_RESET} {C_RED}Full Removal{C_RESET}: Remove {C_BOLD}hermes-tiiny-commander{C_RESET} AND {C_BOLD}Hermes Agent{C_RESET} (all Hermes data/chats) — Keep Official Tiiny CLI')
+                print(f'  {C_BOLD}[3]{C_RESET} Cancel and exit')
+                u_choice = _ask('Select uninstall option (1, 2, or 3)', default='1')
+                if u_choice == '3':
+                    print('Uninstall cancelled.')
+                    return 0
+                if u_choice == '2':
+                    _warn('FULL REMOVAL selected: this will delete Hermes Agent (~/.hermes, chats, config) and this integration.')
+                    print('Official Tiiny CLI will remain installed and untouched.')
+                    confirm_phrase = _ask('Type "DELETE ALL" to confirm full removal (or press Enter to cancel)')
+                    if confirm_phrase != 'DELETE ALL':
+                        print('Full removal cancelled.')
+                        return 0
+                    uninstall_scope = 'full_with_hermes'
+                else:
+                    uninstall_scope = 'integration_only'
+                    ans = _ask('Also remove saved per-model profiles (~/.hermes/tiiny-model-profiles.json)? (y/N)', default='n')
+                    remove_profiles = ans.lower().startswith('y')
+        else:
+            tiiny_binary, device_ip = _stage2_tiiny_cli_gate(snap, non_interactive=non_interactive)
+            if tiiny_binary is None:
+                return 0
+            if not _stage2_5_model_preview_gate(tiiny_binary, device_ip, non_interactive=non_interactive):
+                return 0
+
+        _hdr(f'Executing Operation: {mode.upper()}')
+
+        def on_step(step_id: str, status: str, detail: str) -> None:
+            if status == 'running':
+                print(f'\n{C_CYAN}[RUN]{C_RESET}  [{step_id}] {detail}')
+            elif status == 'done':
+                _ok(f'[{step_id}] {detail}')
+            elif status == 'failed':
+                _err(f'[{step_id}] {detail}')
+
+        result = engine.execute_install_pipeline(
+            release_root=release_root,
+            journal=journal,
+            mode=mode,
+            device_ip=device_ip,
+            tiiny_binary=tiiny_binary,
+            log=_info,
+            on_step=on_step,
+            remove_profiles_on_uninstall=remove_profiles,
+            uninstall_scope=uninstall_scope,
+        )
+
+        if mode == 'uninstall':
+            if uninstall_scope == 'full_with_hermes':
+                _ok('Full removal completed: hermes-tiiny-commander and Hermes Agent were removed. Official Tiiny CLI was preserved.')
+            else:
+                _ok('hermes-tiiny-commander integration uninstalled cleanly. Your Hermes Agent, chats, and official Tiiny CLI were preserved.')
+            return 0
+
+        # Stage 8: Final Reference Card & Explicit Finish Confirmation
+        card = result['reference_card']
+        print('\n' + card['text'] + '\n')
+        _ok('Installation is COMPLETE and COMMITTED. All services are verified and active.')
+        if not non_interactive:
+            try:
+                input(f'{C_BOLD}Copy the reference card above, then press [Enter] to finish and exit: {C_RESET}')
+            except (KeyboardInterrupt, EOFError):
+                print(f'\n{C_GREEN}[OK]{C_RESET} Installation is already complete and active — safe exit.')
+        return 0
+
+    except KeyboardInterrupt:
+        st = journal.load()
+        if st.status == 'COMMITTED_COMPLETE':
+            print(f'\n{C_GREEN}[OK]{C_RESET} Installation is already complete and active — safe exit.')
+            return 0
+        _warn('Interrupted safely before completion. No corrupted partial files were committed.')
+        print('Re-run `./install.sh` at any time to automatically detect and repair/resume.\n')
+        return 130
+    except Exception as exc:
+        _err(f'Installation stopped with error: {exc}')
+        print('Re-run `./install.sh --mode repair` after fixing the issue to resume cleanly.\n')
+        return 1

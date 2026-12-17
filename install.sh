@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# ============================================================================
+# Hermes Agent + Tiiny Pocket Lab — Universal Linux Installer
+# ============================================================================
+# Usage (one-line remote install on any supported Linux host):
+#   curl -fsSL https://raw.githubusercontent.com/US4LKW/hermes-tiiny-commander/main/install.sh | bash
+#
+# Usage (from cloned repository):
+#   ./install.sh
+#   ./install.sh --web --port 8787
+#   ./install.sh --console --mode install|update|repair|uninstall
+# ============================================================================
+set -euo pipefail
+
+if [ "$(uname -s)" != "Linux" ]; then
+  echo "Error: This installer targets Linux hosts with systemd." >&2
+  exit 1
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Error: python3 (>= 3.10) is required. Install it via: sudo apt-get install -y python3" >&2
+  exit 1
+fi
+
+python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' || {
+  echo "Error: Python 3.10+ is required (found $(python3 --version 2>&1))." >&2
+  exit 1
+}
+
+SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
+SCRIPT_DIR=""
+if [ -n "$SCRIPT_SOURCE" ] && [ -f "$SCRIPT_SOURCE" ]; then
+  SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_SOURCE")" && pwd)"
+fi
+
+WORK_ROOT="$SCRIPT_DIR"
+CLEANUP_DIR=""
+
+if [ -z "$WORK_ROOT" ] || [ ! -d "$WORK_ROOT/installer" ]; then
+  REPO="${HERMES_TIINY_REPO:-US4LKW/hermes-tiiny-commander}"
+  BRANCH="${HERMES_TIINY_BRANCH:-main}"
+  if [ -z "$REPO" ]; then
+    echo "Error: installer/ directory not found alongside install.sh." >&2
+    echo "Clone the repository first, or set HERMES_TIINY_REPO=<owner>/<repo>." >&2
+    exit 1
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "Error: curl is required for remote bootstrap." >&2
+    exit 1
+  fi
+  CLEANUP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hermes-tiiny-release.XXXXXX")"
+  trap 'rm -rf "$CLEANUP_DIR"' EXIT
+  TAR_URL="https://github.com/${REPO}/archive/refs/heads/${BRANCH}.tar.gz"
+  echo "Fetching release bundle from ${TAR_URL}..."
+  curl -fsSL "$TAR_URL" | tar -xzf - -C "$CLEANUP_DIR"
+  WORK_ROOT="$(find "$CLEANUP_DIR" -maxdepth 3 -type d -name installer -printf '%h\n' | head -n 1)"
+  if [ -z "$WORK_ROOT" ] || [ ! -d "$WORK_ROOT/installer" ]; then
+    echo "Error: Downloaded archive does not contain an installer/ directory." >&2
+    exit 1
+  fi
+fi
+
+# Prevent inherited PYTHONPATH / PYTHONHOME from shadowing stdlib or Hermes runtime
+unset PYTHONPATH PYTHONHOME
+
+# Reattach stdin to /dev/tty when launched via `curl ... | bash` so interactive menus and
+# masked password prompts work smoothly without EOFError.
+if [ ! -t 0 ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
+  exec env PYTHONPATH="$WORK_ROOT" python3 -B -m installer "$@" </dev/tty
+else
+  exec env PYTHONPATH="$WORK_ROOT" python3 -B -m installer "$@"
+fi
