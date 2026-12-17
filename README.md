@@ -1,4 +1,4 @@
-# Tiiny Commander for Hermes Agent (`hermes-tiiny-commander`)
+# Tiiny Commander for Hermes Agent
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Linux](https://img.shields.io/badge/Platform-Linux%20(systemd)-22c55e.svg)](#prerequisites)
@@ -45,7 +45,7 @@ Tiiny Commander is a lightweight, zero-core-patch add-on suite that gives **Herm
   - **Single-Model Only:** Safely unloads idle other models before running the target model for maximum single-model inference speed.
 - **Dynamic Local Image & Prompt-Enhancer Provider (`image_gen/tiiny`):** Translates non-English prompts on the already-resident chat model (zero extra swap), supports explicit prompt enhancers (such as `Qwen-Image-2.1-PE-T2I`), and generates images on any installed Tiiny image model.
 - **Native Tiiny Lab Web Control Panel + CLI + Slash Commands:** Manage models, profiles, NPU residency mode, and safe dead-model `config.yaml` sync from Hermes Web Dashboard (`/tiiny`), CLI (`hermes tiiny ...`), or in-chat (`/tiiny ...`).
-- **Safe Single-NPU Queue & Docker Sandbox Ready:** Local Tiiny Gateway (`127.0.0.1:8767`) serializes NPU calls via FIFO with durable SQLite v4 receipts, and Hermes runs autonomous coding & tests inside its isolated rootless Docker sandbox without exposing host credentials.
+- **Safe Single-NPU Queue & Optional Docker Code Sandbox:** Local Tiiny Gateway (`127.0.0.1:8767`) serializes NPU calls via FIFO with durable SQLite v4 receipts. If Docker is installed, Hermes uses an isolated container sandbox for autonomous coding & tests without exposing host credentials; if Docker is skipped, Hermes dynamically adapts and never assumes a Docker sandbox exists.
 
 ---
 
@@ -69,37 +69,43 @@ For deep technical details, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ### Prerequisites
 - Debian 12/13, Ubuntu 22.04/24.04+, or compatible systemd Linux host (`x86_64` / `arm64`)
-- Python 3.10+, `curl`, `git` (zero extra `pip` packages needed to start)
+- Python 3.10+, `curl`, `tar`, `git` (zero extra `pip` packages needed to start)
 - A Tiiny Pocket Lab connected to your local network
 
 ### Choose Your Interface
 | Interface | Command | Best For |
 |---|---|---|
 | **Console Mode** | `./install.sh --console` | Fast interactive terminal wizard directly over SSH |
-| **Web Installer Mode** | `./install.sh --web` (or `--port 8787`) | Visual browser wizard from another PC on your LAN. Token-protected (`?token=...`), **never auto-opens a browser on the server**, and prints **both** `http://<hostname>.local:<port>/?token=...` and `http://<lan-ip>:<port>/?token=...`. |
+| **Web Installer Mode** | `./install.sh --web` (or `--port 8787`) | Visual browser wizard from another PC on your LAN. Token-protected (`?token=...`), **never auto-opens a browser on the server**, prints clickable OSC 8 links for **both** `http://<hostname>.local:<port>/?token=...` and `http://<lan-ip>:<port>/?token=...`, offers 1-key SSH clipboard copy (`[1]`/`[2]` via OSC 52), and includes a double-`Ctrl+C` guard so copying a URL never kills the installer. |
 
-### Supported Operations (Available in Both Console & Web UI)
-- **`Install`** — Fresh end-to-end installation from scratch.
-- **`Update`** — Updates Tiiny CLI, Hermes Agent, Tiiny Gateway, and both plugins while preserving `config.yaml`, `tiiny-model-profiles.json`, `.env`, and user sessions.
-- **`Repair / Reinstall`** — Audits every component, recovers interrupted installations, validates plugins, and heals dead models in `config.yaml`.
-- **`Uninstall`** — Gives you an explicit **2-option choice** (and **NEVER removes Official Tiiny CLI** in either mode):
+### Supported Operations (State-Aware in Both Console & Web UI)
+Unavailable actions are automatically disabled/hidden based on your host's real detected state (e.g., on a fresh machine only `Install` is enabled):
+- **`Install`** — Fresh end-to-end installation from scratch (or add-on install if Hermes is already installed).
+- **`Update`** — Updates Tiiny CLI (`tiiny cli upgrade`), Hermes Agent (`hermes update`), Tiiny Gateway, and both plugins while preserving `config.yaml`, `tiiny-model-profiles.json`, `.env`, and user sessions.
+- **`Repair / Reinstall`** — Audits every component, recovers interrupted/failed installations, validates plugins, and heals dead models in `config.yaml`.
+- **`Uninstall`** — Gives you explicit, safe layered choices (and **NEVER removes Official Tiiny CLI** in any mode):
   1. **Remove Integration Only *(Recommended)*:** Removes `hermes-tiiny-commander` plugins & portable gateway while preserving Hermes Agent, chats, and Official Tiiny CLI.
   2. **Full Removal *(requires typing `DELETE ALL`)*:** Removes `hermes-tiiny-commander` **and** Hermes Agent (`~/.hermes`), keeping Official Tiiny CLI untouched.
+  3. **Optional Docker Sandbox Cleanup:** Safely clean up **only** Hermes/Tiiny sandbox containers & base image (keeping Docker Engine and all your other containers), OR opt into system-wide Docker Engine removal (protected by origin detection, container count warning, double confirmation `REMOVE DOCKER`, and launching-terminal `sudo`).
 
 ### What Happens During Installation
-1. **Preflight & State Journal:** Checks OS dependencies, `systemd --user`, and `loginctl` linger status; creates a crash-safe state journal (`~/.local/state/hermes-tiiny-installer/state.json`).
-2. **Mandatory Official Tiiny CLI & Enrollment:**
+1. **Preflight & State Journal:** Checks OS dependencies (`python3`, `curl`, `tar`, `git`), `systemd --user`, `loginctl` linger, and live `docker info` status; creates a crash-safe state journal (`~/.local/state/hermes-tiiny-installer/state.json`).
+2. **Mandatory Official Tiiny CLI, Activation Gate & Zero-Browser-Password Login:**
    - Official Tiiny CLI is mandatory for device discovery, authentication, and automatic connection recovery.
-   - If missing, the installer recommends exiting with copyable manual commands OR lets you install & enroll right inside the wizard (with double-confirmed masked TiinyOS username/password kept in RAM only).
-   - If already installed, checks & updates Tiiny CLI to the latest official version and reuses any existing `READY` enrollment automatically.
-   - Runs `tiiny scan`; if mDNS discovery finds no device, immediately prompts for your device's IP (**`TiinyOS -> Settings -> Network`**) and connects directly without looping scan.
-3. **Downloaded Models Preview & Confirmation (Stage 2.5):**
+   - **Zero passwords over HTTP:** Neither TiinyOS passwords (`tiiny login`) nor optional `sudo` passwords are ever entered in the browser or transmitted over HTTP — all credential prompts run directly in the launching terminal (`/dev/tty`).
+   - If Tiiny CLI is missing, the installer pauses and recommends stopping with copyable manual commands (including activation via **TiinyOS** or `tiiny init`) OR lets you install it directly here.
+   - If already installed, safely checks & updates the CLI via `tiiny cli check` / `tiiny cli upgrade` (never device firmware `tiiny upgrade`) and reuses any existing `Connected: True` / `Activated: True` enrollment automatically.
+   - Runs `tiiny scan`; if mDNS discovery finds no device, prompts for your device's IP (**`TiinyOS -> Settings -> Network`**) and connects directly without looping scan.
+   - **Strict Activation Check:** If the connected Tiiny device reports `Activated: False`, setup stops cleanly and instructs you to activate it via **TiinyOS** or `tiiny init` before re-running the installer.
+3. **Optional Isolated Docker Code Sandbox:**
+   - Optional — chat, reasoning, image generation, and Tiiny Lab work without Docker. If Docker is not installed or accessible, both Web and Console installers let you either skip it (Hermes automatically knows no Docker sandbox exists) or install/enable it via safe `sudo` in the launching terminal.
+4. **Downloaded Models Preview & Confirmation (Stage 2.5):**
    - Displays all models currently downloaded on your Tiiny device (Chat + NPU % + auto-optimization badges, Image models, Prompt Enhancers, and Other models).
    - Recommends downloading all models you plan to use in TiinyOS beforehand so optimal defaults & anti-loop profiles apply automatically, and lets you **Continue** or **Exit & Download More Models First**.
-4. **Official Hermes Agent + WebApp + Dashboard + TUI:** Installs Hermes if missing or updates it via `hermes update`, and verifies WebApp (`:9120`), Web Dashboard (`:9119`), and TUI services.
-5. **Local Tiiny Gateway & Plugins:** Preserves an existing healthy `tiiny-gateway.service` (or installs the clean portable gateway), atomically installs `tiiny-integration` and `image_gen/tiiny`, and verifies both with `hermes plugins validate` and `hermes plugins doctor`.
-6. **Dynamic Configuration & Live Verification:** Safely updates `config.yaml` under `config.yaml.lock` (with `0600` backup), syncs live models, auto-applies Qwen4 anti-loop settings if Qwen4 is installed, verifies all services & zero core patches, and atomically commits `COMMITTED_COMPLETE`.
-7. **Copyable Reference Card & `Ctrl+C` Safety:** Displays both your **Hermes WebApp** and **Tiiny Lab** URLs (`.local` and LAN IP), a 1-click Copy button in Web UI, and waits for explicit confirmation (**Finish & Stop Installer**). Pressing `Ctrl+C` after commit safely stops only the installer without affecting the running system; pressing `Ctrl+C` mid-install records the exact step for automatic `--mode repair` recovery.
+5. **Official Hermes Agent + WebApp + Dashboard + TUI:** Installs Hermes if missing or updates it via `hermes update`, and ensures WebApp (`:9120`), Web Dashboard / Tiiny Lab (`:9119`), and TUI services are active.
+6. **Local Tiiny Gateway & Plugins:** Preserves an existing healthy `tiiny-gateway.service` (or installs the clean portable gateway), atomically installs `tiiny-integration` and `image_gen/tiiny`, and verifies both with `hermes plugins validate` and `hermes plugins doctor`.
+7. **Dynamic Configuration & Live Verification:** Safely updates `config.yaml` under `config.yaml.lock` (with `0600` backup), selects the optimal live default Tiiny model on fresh setups, syncs live models, auto-applies Qwen4 anti-loop settings if Qwen4 is installed, verifies all services & zero core patches, and atomically commits `COMMITTED_COMPLETE`.
+8. **Copyable Reference Card & `Ctrl+C` Safety:** Displays both your **Hermes WebApp** and **Tiiny Lab** URLs (`.local` and LAN IP), a 1-click Copy button in Web UI (and `[c]` clipboard copy in Console Mode), and waits for explicit confirmation (**Finish & Stop Installer**). Pressing `Ctrl+C` after commit safely stops only the installer without affecting the running system; pressing `Ctrl+C` mid-install records the exact step for automatic `--mode repair` recovery.
 
 ---
 

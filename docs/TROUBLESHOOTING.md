@@ -7,15 +7,17 @@ Many LANs, VLANs, or Wi-Fi APs block mDNS (`.local`) multicast discovery.
    ```bash
    ping -c 3 <DEVICE_IP>
    tiiny connect <DEVICE_IP>
+   # If device is not activated yet:
+   tiiny init
    tiiny login
    tiiny status
    ```
-3. Once `tiiny status` reports `READY`, re-run `./install.sh`.
+3. Once `tiiny status` reports `Connected: True` and `Activated: True`, re-run the installer (`./install.sh` or the `curl` one-liner).
 
 ## 2. Web Installer URL Does Not Open From Another Computer
 - Ensure you are using the printed `http://<lan-ip>:8787/?token=...` or `http://<hostname>.local:8787/?token=...` URL (never `127.0.0.1` from a remote machine).
 - Check your host firewall (e.g., `sudo ufw allow 8787/tcp`, plus `9119/tcp` and `9120/tcp` for Dashboard and WebApp).
-- Or press `Ctrl+C` and run `./install.sh --console` directly over SSH.
+- Or type `q` + Enter (or press `Ctrl+C` twice within 3s) and run `./install.sh --console` directly over SSH.
 
 ## 3. Services Stop After You Close SSH
 Enable systemd user lingering so user services stay running 24/7:

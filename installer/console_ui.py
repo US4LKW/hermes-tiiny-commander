@@ -1,7 +1,6 @@
 """Interactive 100% English Console Wizard for Hermes-Tiiny Universal Installer."""
 from __future__ import annotations
 
-import getpass
 from pathlib import Path
 import signal
 import sys
@@ -57,38 +56,6 @@ def _ask_choice(prompt: str, valid_keys: list[str], *, default: str, allow_quit:
         if raw in valid_set:
             return raw
         _warn(f'Invalid choice "{raw}". Please enter one of: {", ".join(valid_keys)}.')
-
-
-def _ask_confirmed_text(label: str, *, allow_existing: str | None = None) -> str:
-    if allow_existing:
-        ans = _ask(f'{label} (press Enter to keep "{allow_existing}", or type new)', default=allow_existing)
-        if ans == allow_existing:
-            return ans
-        confirm = _ask(f'Confirm {label}')
-        if ans == confirm and ans:
-            return ans
-        _warn(f'{label} entries did not match. Please try again.')
-    while True:
-        first = _ask(f'Enter {label}')
-        if not first:
-            _warn(f'{label} cannot be empty.')
-            continue
-        second = _ask(f'Confirm {label}')
-        if first == second:
-            return first
-        _warn(f'{label} entries did not match. Please try again.')
-
-
-def _ask_confirmed_password(label: str = 'TiinyOS Password') -> str:
-    while True:
-        first = getpass.getpass(f'{C_BOLD}Enter {label} (hidden): {C_RESET}')
-        if not first:
-            _warn(f'{label} cannot be empty.')
-            continue
-        second = getpass.getpass(f'{C_BOLD}Confirm {label} (hidden): {C_RESET}')
-        if first == second:
-            return first
-        _warn('Passwords did not match. Please re-enter carefully.')
 
 
 def _print_manual_tiiny_instructions() -> None:

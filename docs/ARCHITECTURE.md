@@ -18,6 +18,6 @@
    - `Explicit Caller / User Choice > Saved Model Profile (~/.hermes/tiiny-model-profiles.json) > TiinyOS Default`
    - Enforced transparently on every chat, WebApp, CLI, TUI, and delegated subagent request via Hermes's official `llm_request` middleware.
 5. **Security & Isolation:**
-   - Official Tiiny CLI handles device enrollment and authentication (`READY`); no user passwords are stored, no SSH to Tiiny, no firmware operations.
+   - Official Tiiny CLI handles device enrollment and authentication (`Connected: True`, `Activated: True`); no user passwords are stored or transmitted over browser HTTP, no SSH to Tiiny, and no device firmware operations (`tiiny upgrade` is never called — only `tiiny cli check` / `tiiny cli upgrade`).
    - All key/profile/backup files use `0600` permissions and atomic `temp + fsync + os.replace()` writes.
-   - Code execution and verification run inside Hermes's isolated Docker sandbox (`terminal.backend: docker`), keeping host credentials (`.env`, client keys, auth profiles) inaccessible from containers.
+   - Docker code sandboxing is **optional and live-detected**: when Docker is accessible, `prompt_section.py` instructs Hermes to use isolated container execution without exposing host credentials; when Docker is absent, Hermes is explicitly informed so it never assumes container sandboxing exists.
