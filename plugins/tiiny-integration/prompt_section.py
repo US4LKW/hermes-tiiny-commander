@@ -6,6 +6,8 @@ Zero hardcoded model IDs: automatically adapts whenever models are added or dele
 """
 from __future__ import annotations
 
+import shutil
+import subprocess
 import time
 from typing import Any
 
@@ -13,6 +15,22 @@ from .service import get_tiiny_status, list_tiiny_models
 
 _PROMPT_CACHE: dict[str, Any] = {'at': 0.0, 'text': ''}
 _PROMPT_TTL_S = 30.0
+
+
+def is_docker_sandbox_ready() -> bool:
+    """Live runtime check for whether Docker daemon is installed and accessible to Hermes."""
+    if not shutil.which('docker'):
+        return False
+    try:
+        proc = subprocess.run(
+            ['docker', 'info'],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.5,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
 
 
 def _infer_role_hint(model_id: str, npu: float | None, routes: list[str], resident: bool) -> str:
@@ -43,6 +61,7 @@ def build_tiiny_prompt_section(
     *,
     status_fn: Any = None,
     models_fn: Any = None,
+    docker_ready: bool | None = None,
     max_chars: int = 2400,
 ) -> str:
     """Build live dynamic Markdown summary for Hermes's system prompt (never raises)."""
@@ -98,11 +117,22 @@ def build_tiiny_prompt_section(
         pe_str = ', '.join(f'`{m["model_id"]}`' for m in pe_models)
         lines.append(f'- Installed prompt enhancers: {pe_str}.')
 
+    sandbox_ok = is_docker_sandbox_ready() if docker_ready is None else bool(docker_ready)
+    sandbox_rule = (
+        '  3. Code Sandbox: Isolated Docker sandbox is AVAILABLE (`docker` daemon accessible). '
+        'For programming, tests, and code execution, use the isolated Docker sandbox (`terminal` tool) '
+        'and verify tests independently before claiming success.'
+        if sandbox_ok
+        else '  3. Code Sandbox: Docker sandbox is NOT installed or not accessible on this host. '
+        'Do NOT assume or claim Docker container sandboxing is available; use standard local tools only '
+        'and confirm with the user before executing untrusted scripts.'
+    )
+
     lines.extend([
         '- Orchestration & Safety Rules:',
         '  1. Respect the user\'s explicit model/Thinking choice; never silently substitute it.',
         '  2. Single NPU hardware: serialize heavy delegations (`delegate_task` roles: `fast`, `general`, `coding`, `deep_coding`) — avoid launching multiple heavy models simultaneously. If a task stalls on one model, delegate/escalate cleanly to a stronger specialist and return verified results.',
-        '  3. For programming, tests, and code execution, use the isolated Docker sandbox (`terminal` tool) and verify tests independently before claiming success.',
+        sandbox_rule,
         '  4. Use `tiiny_status` / `tiiny_models` for live refresh, `tiiny_profile` for per-model sampling/Thinking defaults, and `tiiny_sync_models` if models were added/removed on Tiiny.',
     ])
 

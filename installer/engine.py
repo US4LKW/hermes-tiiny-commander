@@ -21,7 +21,7 @@ import subprocess
 import time
 from typing import Any, Callable
 
-from . import hermes_mgr, tiiny_cli
+from . import docker_mgr, hermes_mgr, tiiny_cli
 from .net_utils import build_service_urls
 
 LogFn = Callable[[str], None]
@@ -37,6 +37,8 @@ class InstallState:
     completed_steps: list[str] = field(default_factory=list)
     device_ip: str | None = None
     error: str | None = None
+    docker_installed_by_installer: bool = False
+    sandbox_image_pulled_by_installer: bool = False
     updated_at: float = field(default_factory=time.time)
 
     def to_dict(self) -> dict[str, Any]:
@@ -48,6 +50,8 @@ class InstallState:
             'completed_steps': list(self.completed_steps),
             'device_ip': self.device_ip,
             'error': self.error,
+            'docker_installed_by_installer': self.docker_installed_by_installer,
+            'sandbox_image_pulled_by_installer': self.sandbox_image_pulled_by_installer,
             'updated_at': self.updated_at,
         }
 
@@ -61,6 +65,8 @@ class InstallState:
             completed_steps=list(raw.get('completed_steps') or []),
             device_ip=raw.get('device_ip'),
             error=raw.get('error'),
+            docker_installed_by_installer=bool(raw.get('docker_installed_by_installer', False)),
+            sandbox_image_pulled_by_installer=bool(raw.get('sandbox_image_pulled_by_installer', False)),
             updated_at=float(raw.get('updated_at', time.time())),
         )
 
@@ -106,45 +112,8 @@ def check_linger_enabled() -> bool | None:
 
 
 def check_docker_status() -> dict[str, Any]:
-    """Check whether Docker CLI is installed AND whether the daemon is accessible to the current user."""
-    installed = bool(shutil.which('docker'))
-    if not installed:
-        return {
-            'installed': False,
-            'accessible': False,
-            'status': 'not_installed',
-            'label': 'Not installed (optional — for isolated code sandbox)',
-        }
-    try:
-        p = subprocess.run(['docker', 'info'], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=4.0)
-        if p.returncode == 0:
-            return {
-                'installed': True,
-                'accessible': True,
-                'status': 'ready',
-                'label': 'Ready (daemon accessible)',
-            }
-        err = (p.stderr or '').lower()
-        if 'permission denied' in err:
-            return {
-                'installed': True,
-                'accessible': False,
-                'status': 'permission_denied',
-                'label': 'Installed (add user to docker group for sandbox)',
-            }
-        return {
-            'installed': True,
-            'accessible': False,
-            'status': 'daemon_stopped',
-            'label': 'Installed (Docker daemon not running)',
-        }
-    except Exception:
-        return {
-            'installed': True,
-            'accessible': False,
-            'status': 'unavailable',
-            'label': 'Installed (daemon check timed out)',
-        }
+    """Delegate rich Docker status inspection to `docker_mgr`."""
+    return docker_mgr.check_docker_status()
 
 
 def check_systemd_user_ready() -> bool:
@@ -239,6 +208,8 @@ def inspect_host(journal: StateJournal) -> dict[str, Any]:
     gw_health = hermes_mgr.gateway_health_ok()
     linger = check_linger_enabled()
     docker_info = check_docker_status()
+    docker_info['installed_by_installer'] = bool(prev.docker_installed_by_installer)
+    docker_info['sandbox_image_pulled_by_installer'] = bool(prev.sandbox_image_pulled_by_installer)
     systemd_user_ok = check_systemd_user_ready()
 
     hermes_present = bool(hermes_info.get('installed')) or hhome.is_dir()
@@ -384,6 +355,8 @@ def execute_install_pipeline(
     on_step: StepCallback,
     remove_profiles_on_uninstall: bool = False,
     uninstall_scope: str = 'integration_only',
+    cleanup_sandbox_on_uninstall: bool = False,
+    uninstall_docker_engine: bool = False,
 ) -> dict[str, Any]:
     """Execute stages 3..7 (or uninstall) atomically, updating durable state.json at each boundary."""
     state = journal.load()
@@ -412,11 +385,29 @@ def execute_install_pipeline(
             else:
                 res = hermes_mgr.uninstall_integration_only(log, remove_profiles=remove_profiles_on_uninstall)
                 done_msg = 'Integration removed cleanly (Hermes Agent, chats, and official Tiiny CLI preserved).'
+
+            docker_cleanup_res: dict[str, Any] = {'skipped': True}
+            if uninstall_docker_engine:
+                on_step('docker_cleanup', 'running', 'Removing Docker Engine system-wide (`sudo` prompt in launching terminal)...')
+                docker_cleanup_res = docker_mgr.uninstall_docker_engine(journal, log)
+                on_step('docker_cleanup', 'done', 'Docker Engine removed system-wide (Official Tiiny CLI preserved).')
+            elif cleanup_sandbox_on_uninstall:
+                on_step('docker_cleanup', 'running', 'Cleaning up Hermes/Tiiny sandbox containers & base image only...')
+                docker_cleanup_res = docker_mgr.cleanup_sandbox_artifacts(journal, log, remove_image=True)
+                on_step('docker_cleanup', 'done', 'Sandbox containers/image cleaned (Docker Engine and your other containers preserved).')
+
+            state = journal.load()
             state.status = 'UNINSTALLED'
             state.current_step = None
             journal.save(state)
             on_step('uninstall', 'done', done_msg)
-            return {'ok': True, 'mode': 'uninstall', 'uninstall_scope': uninstall_scope, 'result': res}
+            return {
+                'ok': True,
+                'mode': 'uninstall',
+                'uninstall_scope': uninstall_scope,
+                'docker_cleanup': docker_cleanup_res,
+                'result': res,
+            }
         except BaseException as exc:
             state.status = 'INTERRUPTED' if isinstance(exc, KeyboardInterrupt) else 'FAILED'
             state.error = str(exc)

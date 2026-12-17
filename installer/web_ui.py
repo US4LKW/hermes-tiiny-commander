@@ -20,7 +20,7 @@ import time
 from typing import Any
 import urllib.parse
 
-from . import engine, tiiny_cli
+from . import docker_mgr, engine, tiiny_cli
 from .net_utils import build_service_urls, is_valid_ipv4, pick_free_port
 
 _INDEX_HTML = r"""<!DOCTYPE html>
@@ -94,6 +94,21 @@ _INDEX_HTML = r"""<!DOCTYPE html>
       <button id="btn-mode-uninstall" class="danger" onclick="selectMode('uninstall')">Uninstall...</button>
     </div>
     <p id="mode-hint" class="muted" style="margin-top:10px;font-size:0.86rem"></p>
+
+    <div id="docker-opt-box" class="stat hidden" style="margin-top:16px;border-color:rgba(59,130,246,.45)">
+      <div class="k" style="color:#93c5fd">Optional: Isolated Docker Code Sandbox</div>
+      <div class="v" style="font-weight:400;font-size:0.88rem;margin-top:8px">
+        <strong>Not required:</strong> Chat, reasoning, image generation, and Tiiny Lab work completely without Docker.
+        If you skip it, Hermes is automatically informed that no Docker sandbox exists (zero false assumptions).<br/>
+        <strong>Optional upgrade:</strong> Installing Docker unlocks an isolated container sandbox so Hermes can safely run generated scripts &amp; unit tests.<br/>
+        <span style="color:#fcd34d"><strong>Terminal sudo notice:</strong> Clicking the button below will prompt for your <code>sudo</code> password safely inside the terminal where you launched this installer (passwords are NEVER sent through your browser).</span>
+      </div>
+      <div id="docker-opt-status" class="muted" style="margin-top:8px;font-size:0.86rem"></div>
+      <div class="btn-row">
+        <button id="btn-install-docker" class="primary" onclick="installDockerSandbox()">Install / Enable Docker Sandbox (sudo in terminal)</button>
+        <button onclick="init()">Re-check Docker Status</button>
+      </div>
+    </div>
   </div>
 
   <!-- SCREEN 1.5: Uninstall Scope Choice -->
@@ -130,6 +145,28 @@ _INDEX_HTML = r"""<!DOCTYPE html>
         </div>
       </div>
     </div>
+
+    <div id="uninstall-docker-box" class="stat hidden" style="margin-top:14px">
+      <div class="k">Optional Docker Sandbox Cleanup (applies to Option 1 or Option 2 above)</div>
+      <div id="uninstall-docker-origin" style="font-size:0.86rem;color:var(--muted);margin-top:6px"></div>
+      <label style="margin-top:10px;color:var(--text)">
+        <input type="checkbox" id="chk-cleanup-sandbox" /> Remove ONLY Hermes/Tiiny sandbox containers &amp; base image (Safe — keeps Docker Engine and all your other containers)
+      </label>
+      <div style="margin-top:12px;padding:10px;border:1px solid rgba(239,68,68,.45);border-radius:8px;background:rgba(239,68,68,.07)">
+        <label style="color:#fca5a5;margin:0">
+          <input type="checkbox" id="chk-rm-docker-engine" onchange="toggleDockerConfirmBox()" /> <strong>Also uninstall Docker Engine system-wide (DESTRUCTIVE)</strong>
+        </label>
+        <div style="font-size:0.84rem;color:#fecaca;margin-top:6px">
+          <strong>WARNING:</strong> Do NOT enable this if you have any other Docker containers or projects on this machine — removing Docker deletes ALL containers, volumes, and images system-wide. Your <code>sudo</code> password will be requested safely in the launching terminal.
+        </div>
+        <div id="docker-confirm-wrap" class="hidden" style="margin-top:8px">
+          <label style="color:#fecaca">Double confirmation — type <code>REMOVE DOCKER</code> to allow system-wide Docker removal:
+            <input type="text" id="inp-docker-confirm" placeholder="REMOVE DOCKER" />
+          </label>
+        </div>
+      </div>
+    </div>
+
     <div class="btn-row">
       <button onclick="showScreen('scr-overview')">Back</button>
     </div>
@@ -355,7 +392,75 @@ async function init() {
       uIntBtn.disabled = !actions.uninstall.integration_only_enabled;
       if (uIntBtn.disabled) uIntBtn.title = "Tiiny Commander integration is not installed.";
     }
+
+    // Optional Docker Sandbox card (shown on Overview only if Docker is not already Ready)
+    const dBox = document.getElementById("docker-opt-box");
+    if (dBox) {
+      dBox.classList.toggle("hidden", dInfo.status === "ready");
+    }
+    // Optional Docker Cleanup section on Uninstall screen (shown only if Docker is installed)
+    const uDBox = document.getElementById("uninstall-docker-box");
+    if (uDBox) {
+      uDBox.classList.toggle("hidden", !dInfo.installed);
+      const uOrigin = document.getElementById("uninstall-docker-origin");
+      if (uOrigin && dInfo.installed) {
+        const originTxt = dInfo.installed_by_installer
+          ? "Origin: Installed by this installer."
+          : "Origin: Already installed BEFORE this installer — system-wide Docker removal is NOT recommended.";
+        const otherTxt = (dInfo.other_containers_count > 0)
+          ? ` Detected ${dInfo.other_containers_count} other non-Hermes Docker container(s) on this host!`
+          : "";
+        uOrigin.textContent = originTxt + otherTxt;
+      }
+    }
   } catch (e) { showErr(e.message); }
+}
+
+let DOCKER_POLL = null;
+async function installDockerSandbox() {
+  clearMsg();
+  const btn = document.getElementById("btn-install-docker");
+  const stEl = document.getElementById("docker-opt-status");
+  if (btn) btn.disabled = true;
+  if (stEl) stEl.textContent = "Waiting for your sudo password in the terminal where you launched this installer...";
+  showOk("Action required in your terminal: please enter your sudo password there to install/enable Docker Sandbox.");
+  try {
+    await api("/api/docker/install", {});
+    DOCKER_POLL = setInterval(async () => {
+      try {
+        const dj = await api("/api/docker/job");
+        if (stEl && dj.logs && dj.logs.length) {
+          stEl.textContent = dj.logs[dj.logs.length - 1];
+        }
+        if (dj.finished) {
+          clearInterval(DOCKER_POLL);
+          if (btn) btn.disabled = false;
+          if (dj.error) {
+            showErr("Docker setup did not complete: " + dj.error);
+          } else {
+            const relog = dj.result && dj.result.relogin_recommended
+              ? " Note: log out and back in once after installation so background services inherit the docker group."
+              : "";
+            showOk("Docker Sandbox setup completed!" + relog);
+            await init();
+          }
+        }
+      } catch (e) {
+        clearInterval(DOCKER_POLL);
+        if (btn) btn.disabled = false;
+        showErr(e.message);
+      }
+    }, 1000);
+  } catch (e) {
+    if (btn) btn.disabled = false;
+    showErr(e.message);
+  }
+}
+
+function toggleDockerConfirmBox() {
+  const chk = document.getElementById("chk-rm-docker-engine");
+  const wrap = document.getElementById("docker-confirm-wrap");
+  if (wrap) wrap.classList.toggle("hidden", !(chk && chk.checked));
 }
 
 async function backToOverview() {
@@ -524,24 +629,42 @@ async function loadModelsPreview() {
 
 function runUninstall(scope) {
   clearMsg();
+  const cleanupSandbox = !!(document.getElementById("chk-cleanup-sandbox") && document.getElementById("chk-cleanup-sandbox").checked);
+  const rmDocker = !!(document.getElementById("chk-rm-docker-engine") && document.getElementById("chk-rm-docker-engine").checked);
+  if (rmDocker) {
+    const dVal = (document.getElementById("inp-docker-confirm").value || "").trim();
+    if (dVal !== "REMOVE DOCKER") {
+      return showErr('Double confirmation required: type "REMOVE DOCKER" to confirm system-wide Docker Engine removal, or uncheck that box.');
+    }
+  }
   if (scope === "full_with_hermes") {
     const val = document.getElementById("inp-del-confirm").value.trim();
     if (val !== "DELETE ALL") {
       return showErr('Please type "DELETE ALL" to confirm full removal of Hermes Agent and the integration.');
     }
-    startPipeline(true, "full_with_hermes");
+    startPipeline(true, "full_with_hermes", cleanupSandbox, rmDocker);
     return;
   }
   const rmProf = document.getElementById("chk-rm-profiles").checked;
-  startPipeline(rmProf, "integration_only");
+  startPipeline(rmProf, "integration_only", cleanupSandbox, rmDocker);
 }
 
-async function startPipeline(removeProfiles = false, uninstallScope = "integration_only") {
+async function startPipeline(removeProfiles = false, uninstallScope = "integration_only", cleanupSandbox = false, uninstallDocker = false) {
   clearMsg();
   showScreen("scr-progress");
   document.getElementById("progress-title").textContent = `Running: ${STATE.mode.toUpperCase()}`;
+  if (uninstallDocker) {
+    showOk("Terminal notice: system-wide Docker removal will ask for your sudo password inside the launching terminal.");
+  }
   try {
-    await api("/api/run", { mode: STATE.mode, device_ip: STATE.device_ip, remove_profiles: removeProfiles, uninstall_scope: uninstallScope });
+    await api("/api/run", {
+      mode: STATE.mode,
+      device_ip: STATE.device_ip,
+      remove_profiles: removeProfiles,
+      uninstall_scope: uninstallScope,
+      cleanup_sandbox: cleanupSandbox,
+      uninstall_docker_engine: uninstallDocker,
+    });
     POLL_TIMER = setInterval(pollJob, 1000);
     await pollJob();
   } catch (e) { showErr(e.message); }
@@ -627,12 +750,38 @@ class WebInstallerSession:
         self.lock = threading.Lock()
         self.tiiny_binary: str | None = tiiny_cli.find_tiiny_binary()
         self.job: dict[str, Any] = {'running': False, 'finished': False, 'mode': None, 'steps': [], 'logs': [], 'result': None, 'error': None}
+        self.docker_job: dict[str, Any] = {'running': False, 'finished': False, 'logs': [], 'result': None, 'error': None}
         self.stop_event = threading.Event()
         self.finish_message = 'Installer stopped.'
 
     def append_log(self, msg: str) -> None:
         with self.lock:
             self.job['logs'].append(msg)
+
+    def start_docker_install_job(self) -> None:
+        with self.lock:
+            if self.docker_job['running'] or self.job['running']:
+                raise RuntimeError('Another operation is already running.')
+            self.docker_job = {'running': True, 'finished': False, 'logs': [], 'result': None, 'error': None}
+
+        def _dlog(msg: str) -> None:
+            with self.lock:
+                self.docker_job['logs'].append(msg)
+
+        def _dworker() -> None:
+            try:
+                res = docker_mgr.install_or_enable_docker_sandbox(self.journal, _dlog)
+                with self.lock:
+                    self.docker_job['result'] = res
+            except BaseException as exc:
+                with self.lock:
+                    self.docker_job['error'] = str(exc)
+            finally:
+                with self.lock:
+                    self.docker_job['running'] = False
+                    self.docker_job['finished'] = True
+
+        threading.Thread(target=_dworker, daemon=True).start()
 
     def update_step(self, step_id: str, status: str, detail: str) -> None:
         with self.lock:
@@ -643,7 +792,16 @@ class WebInstallerSession:
                     return
             self.job['steps'].append({'id': step_id, 'status': status, 'detail': detail})
 
-    def start_job(self, *, mode: str, device_ip: str | None, remove_profiles: bool = False, uninstall_scope: str = 'integration_only') -> None:
+    def start_job(
+        self,
+        *,
+        mode: str,
+        device_ip: str | None,
+        remove_profiles: bool = False,
+        uninstall_scope: str = 'integration_only',
+        cleanup_sandbox: bool = False,
+        uninstall_docker_engine: bool = False,
+    ) -> None:
         with self.lock:
             if self.job['running']:
                 raise RuntimeError('Another operation is already running.')
@@ -661,6 +819,8 @@ class WebInstallerSession:
                     on_step=self.update_step,
                     remove_profiles_on_uninstall=remove_profiles,
                     uninstall_scope=uninstall_scope,
+                    cleanup_sandbox_on_uninstall=cleanup_sandbox,
+                    uninstall_docker_engine=uninstall_docker_engine,
                 )
                 with self.lock:
                     self.job['result'] = res
@@ -716,6 +876,9 @@ def make_web_handler(session: WebInstallerSession) -> type[BaseHTTPRequestHandle
             elif path == '/api/job':
                 with session.lock:
                     self._json(200, dict(session.job))
+            elif path == '/api/docker/job':
+                with session.lock:
+                    self._json(200, dict(session.docker_job))
             else:
                 self._json(404, {'error': f'Not found: {path}'})
 
@@ -770,12 +933,17 @@ def make_web_handler(session: WebInstallerSession) -> type[BaseHTTPRequestHandle
                     key = tiiny_cli.fetch_tiiny_api_key(b)
                     inv = tiiny_cli.fetch_device_models(device_ip=body.get('device_ip'), api_key=key)
                     self._json(200, inv)
+                elif path == '/api/docker/install':
+                    session.start_docker_install_job()
+                    self._json(200, {'ok': True})
                 elif path == '/api/run':
                     session.start_job(
                         mode=str(body.get('mode') or 'install'),
                         device_ip=body.get('device_ip'),
                         remove_profiles=bool(body.get('remove_profiles', False)),
                         uninstall_scope=str(body.get('uninstall_scope') or 'integration_only'),
+                        cleanup_sandbox=bool(body.get('cleanup_sandbox', False)),
+                        uninstall_docker_engine=bool(body.get('uninstall_docker_engine', False)),
                     )
                     self._json(200, {'ok': True})
                 elif path == '/api/finish':
@@ -913,12 +1081,12 @@ def run_web_wizard(release_root: Path, journal: engine.StateJournal, *, preferre
 
     try:
         while not session.stop_event.is_set():
-            if interactive_stdin:
+            if interactive_stdin and not docker_mgr.TTY_SUDO_ACTIVE.is_set():
                 try:
                     ready, _, _ = select.select([sys.stdin], [], [], 0.25)
                 except (InterruptedError, ValueError, OSError):
                     ready = []
-                if ready:
+                if ready and not docker_mgr.TTY_SUDO_ACTIVE.is_set():
                     line = sys.stdin.readline()
                     if line == '':
                         interactive_stdin = False

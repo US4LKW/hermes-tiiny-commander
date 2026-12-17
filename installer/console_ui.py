@@ -7,7 +7,7 @@ import signal
 import sys
 from typing import Any
 
-from . import engine, tiiny_cli
+from . import docker_mgr, engine, tiiny_cli
 from .net_utils import build_service_urls, is_valid_ipv4
 
 # ANSI colors (gracefully disabled when not a TTY)
@@ -400,6 +400,8 @@ def run_console_wizard(
 
         remove_profiles = False
         uninstall_scope = 'integration_only'
+        cleanup_sandbox = False
+        uninstall_docker = False
         tiiny_binary: str | None = snap['tiiny_cli'].get('binary')
         device_ip: str | None = snap['tiiny_cli'].get('device_ip')
 
@@ -439,10 +441,64 @@ def run_console_wizard(
                     uninstall_scope = 'integration_only'
                     ans = _ask('Also remove saved per-model profiles (~/.hermes/tiiny-model-profiles.json)? (y/N)', default='n')
                     remove_profiles = ans.lower().startswith('y')
+
+                # Optional Docker Sandbox cleanup (protects user's own Docker containers!)
+                dinfo = snap['os_tools'].get('docker_info') or {}
+                if dinfo.get('installed'):
+                    print(f'\n{C_BOLD}Optional Docker Sandbox Cleanup:{C_RESET}')
+                    other_c = int(dinfo.get('other_containers_count') or 0)
+                    origin = (
+                        'installed by this installer'
+                        if dinfo.get('installed_by_installer')
+                        else 'installed BEFORE this installer — system-wide removal NOT recommended'
+                    )
+                    print(f'  Docker status : {dinfo.get("label")} ({origin})')
+                    if other_c > 0:
+                        _warn(f'Detected {other_c} other non-Hermes Docker container(s) on this host!')
+                    print(f'  {C_BOLD}[1]{C_RESET} Keep Docker Engine and all images untouched {C_GREEN}(Safest default){C_RESET}')
+                    print(f'  {C_BOLD}[2]{C_RESET} Remove ONLY Hermes/Tiiny sandbox containers & base image (keeps Docker & your other containers)')
+                    print(f'  {C_BOLD}[3]{C_RESET} {C_RED}Uninstall Docker Engine system-wide{C_RESET} (DANGEROUS: deletes ALL containers & images on this host; requires sudo)')
+                    d_pick = _ask_choice('Choose Docker cleanup option (1, 2, or 3)', ['1', '2', '3'], default='1')
+                    if d_pick == '2':
+                        cleanup_sandbox = True
+                    elif d_pick == '3':
+                        _warn('WARNING: Uninstalling Docker Engine deletes ALL Docker containers, volumes, and images on this entire machine!')
+                        print('If you run any other containers or projects on this PC, press Enter to cancel Docker removal.')
+                        d_confirm = _ask('Type "REMOVE DOCKER" to confirm system-wide Docker removal (or press Enter to keep Docker)')
+                        if d_confirm == 'REMOVE DOCKER':
+                            uninstall_docker = True
+                        else:
+                            print('System-wide Docker removal skipped — Docker Engine will be preserved.')
         else:
             tiiny_binary, device_ip = _stage2_tiiny_cli_gate(snap, non_interactive=non_interactive)
             if tiiny_binary is None:
                 return 0
+
+            # Optional Stage 2.2: Isolated Docker Code Sandbox (only prompted when not already ready)
+            dinfo = snap['os_tools'].get('docker_info') or {}
+            if not non_interactive and dinfo.get('status') != 'ready':
+                _hdr('Stage 2.2 — Optional Isolated Docker Code Sandbox')
+                print('Docker Sandbox is OPTIONAL:')
+                print('  - Chat, reasoning, image generation, and Tiiny Lab work completely without Docker.')
+                print('  - If installed, Hermes gains an isolated container sandbox for safely running generated scripts & tests.')
+                print('  - If you skip Docker, Hermes is automatically informed that no Docker sandbox exists (zero false assumptions).')
+                print(f'  Current Docker status: {C_YELLOW}{dinfo.get("label") or "Not installed"}{C_RESET}\n')
+                print(f'  {C_BOLD}[1]{C_RESET} Skip Docker Sandbox for now {C_GREEN}(continue without sudo){C_RESET}')
+                print(f'  {C_BOLD}[2]{C_RESET} Install / Enable Docker Sandbox now (will prompt for sudo password in this terminal)')
+                d_choice = _ask_choice('Select option (1 or 2)', ['1', '2'], default='1')
+                if d_choice == '2':
+                    try:
+                        d_res = docker_mgr.install_or_enable_docker_sandbox(journal, _info)
+                        if d_res.get('relogin_recommended'):
+                            _warn('Docker was installed. Log out and back in once after setup so background services inherit the `docker` group.')
+                        else:
+                            _ok('Docker Sandbox is ready!')
+                    except Exception as dexc:
+                        _err(f'Docker setup did not finish: {dexc}')
+                        cont = _ask_choice('Continue installing Hermes + Tiiny without Docker Sandbox? (1=Yes, 2=Exit)', ['1', '2'], default='1')
+                        if cont != '1':
+                            return 0
+
             if not _stage2_5_model_preview_gate(tiiny_binary, device_ip, non_interactive=non_interactive):
                 return 0
 
@@ -466,6 +522,8 @@ def run_console_wizard(
             on_step=on_step,
             remove_profiles_on_uninstall=remove_profiles,
             uninstall_scope=uninstall_scope,
+            cleanup_sandbox_on_uninstall=cleanup_sandbox,
+            uninstall_docker_engine=uninstall_docker,
         )
 
         if mode == 'uninstall':

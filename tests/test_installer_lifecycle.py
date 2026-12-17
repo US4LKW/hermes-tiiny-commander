@@ -567,6 +567,65 @@ class UniversalInstallerTests(unittest.TestCase):
             rc_ni = console_ui.run_console_wizard(RELEASE_ROOT, self.journal, preset_mode='uninstall', non_interactive=True)
             self.assertEqual(rc_ni, 2)
 
+    def test_12_docker_sandbox_awareness_and_safe_cleanup(self) -> None:
+        from installer import docker_mgr
+
+        # 1. Hermes dynamic prompt_section MUST honestly reflect Docker availability (zero false belief!)
+        sys.path.insert(0, str(RELEASE_ROOT / 'plugins'))
+        try:
+            import importlib
+            ps = importlib.import_module('tiiny-integration.prompt_section')
+        finally:
+            if str(RELEASE_ROOT / 'plugins') in sys.path:
+                sys.path.remove(str(RELEASE_ROOT / 'plugins'))
+
+        fake_st = {
+            'ok': True,
+            'residency_mode': 'multi_fit',
+            'resident_models': ['Qwen/Qwen3.5-9B-Turbo'],
+            'gateway_health': {'version': '0.8.4', 'phase': 'idle', 'resident_allocated_percent': 24, 'npu_limit_percent': 95, 'available_headroom_percent': 71},
+        }
+        fake_ml = {'ok': True, 'models': [{'model_id': 'Qwen/Qwen3.5-9B-Turbo', 'routes': ['text', 'tool_use'], 'npu_usage': 24, 'resident': True}]}
+
+        txt_no_docker = ps.build_tiiny_prompt_section(status_fn=lambda: fake_st, models_fn=lambda: fake_ml, docker_ready=False)
+        self.assertIn('Docker sandbox is NOT installed', txt_no_docker)
+        self.assertIn('Do NOT assume or claim Docker container sandboxing is available', txt_no_docker)
+
+        txt_with_docker = ps.build_tiiny_prompt_section(status_fn=lambda: fake_st, models_fn=lambda: fake_ml, docker_ready=True)
+        self.assertIn('Isolated Docker sandbox is AVAILABLE', txt_with_docker)
+
+        # 2. docker_mgr counts sandbox vs other containers accurately and never deletes user's containers
+        def fake_quiet(argv, **_kw):
+            if argv == ['docker', 'info']:
+                return 0, 'Server Version: 27.0', ''
+            if argv[:3] == ['docker', 'images', '-q']:
+                return 0, 'abc123\n', ''
+            if argv[:3] == ['docker', 'ps', '-a']:
+                return 0, 'my-postgres\nhermes-tiiny-sandbox-1\nmy-redis\n', ''
+            if argv[:3] == ['docker', 'ps', '-aq']:
+                return 0, 'cid_sandbox_1\n', ''
+            if argv[:3] == ['docker', 'rm', '-f']:
+                return 0, argv[3], ''
+            if argv[:2] == ['docker', 'rmi']:
+                return 0, 'Untagged', ''
+            raise AssertionError(f'Unexpected docker call: {argv}')
+
+        with mock.patch.object(docker_mgr.shutil, 'which', return_value='/usr/bin/docker'), \
+             mock.patch.object(docker_mgr, '_quiet_run', side_effect=fake_quiet):
+            st = docker_mgr.check_docker_status()
+            self.assertEqual(st['status'], 'ready')
+            self.assertEqual(st['sandbox_containers_count'], 1)
+            self.assertEqual(st['other_containers_count'], 2)
+            logs: list[str] = []
+            res = docker_mgr.cleanup_sandbox_artifacts(self.journal, logs.append, remove_image=True)
+            self.assertEqual(res['removed_containers'], ['cid_sandbox_1'])
+            self.assertTrue(res['removed_image'])
+
+        # 3. Web UI contains explicit terminal sudo notice & REMOVE DOCKER double-confirmation guard
+        self.assertIn('sudo</code> password safely inside the terminal', web_ui._INDEX_HTML)
+        self.assertIn('REMOVE DOCKER', web_ui._INDEX_HTML)
+        self.assertIn('/api/docker/install', web_ui._INDEX_HTML)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
