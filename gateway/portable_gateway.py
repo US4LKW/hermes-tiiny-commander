@@ -326,16 +326,29 @@ class GatewayRuntime:
             is_resident = mid in running_ids or status == 'running'
             npu_usage = row.get('npu_usage')
             mtype = str(row.get('type') or row.get('model_type') or '').lower()
+            caps = {str(c).lower() for c in (row.get('capabilities') or []) if isinstance(c, str)}
+            out_mod = str(row.get('output') or '').lower()
             low = mid.lower()
 
             routes: list[str] = []
             if 'pe-t2i' in low or 'pe-i2i' in low or 'enhancer' in mtype:
                 routes = ['prompt_enhance']
-            elif mtype in ('image', 'image_generation', 't2i', 'i2i') or 'hidream' in low or 'qwen-image' in low or 'z-image' in low:
+            elif (
+                any(c in caps for c in ('3d', 'video', 'music', 'audio', 'embedding'))
+                or any(t in mtype for t in ('video', '3d', 'music', 'asr', 'embedding'))
+                or any(tok in low for tok in ('embedding', 'asr', 'trellis', 'hunyuan3d', 'pixal3d', 'acestep', 'songgeneration', 'foundation-1'))
+            ):
+                routes = []
+            elif (
+                'image' in caps
+                or 'text-to-image' in mtype
+                or mtype in ('image', 'image_generation', 't2i', 'i2i')
+                or out_mod == 'image'
+                or any(tok in low for tok in ('hidream', 'qwen-image', 'z-image', 'flux'))
+            ):
                 routes = ['image_generate']
-            elif mid in oai_by_id or mtype in ('chat', 'llm', 'text', 'vlm', ''):
-                if not any(tok in low for tok in ('embedding', 'asr', 'trellis', 'hunyuan3d', 'pixal3d', 'acestep', 'songgeneration', 'foundation-1')):
-                    routes = ['text', 'tool_use']
+            elif 'main' in caps or mid in oai_by_id or mtype in ('chat', 'llm', 'text', 'vlm', 'text generation', 'image-text-to-text', ''):
+                routes = ['text', 'tool_use']
 
             oai_row = oai_by_id.get(mid) or {}
             ctx_tokens = (

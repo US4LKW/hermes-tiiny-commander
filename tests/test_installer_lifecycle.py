@@ -262,7 +262,7 @@ class UniversalInstallerTests(unittest.TestCase):
                 )
                 with urllib.request.urlopen(req_fin, timeout=5) as r:
                     self.assertEqual(r.status, 200)
-                self.assertTrue(sess.stop_event.is_set())
+                self.assertTrue(sess.stop_event.wait(timeout=2.0))
             finally:
                 wsrv.shutdown()
                 wsrv.server_close()
@@ -370,6 +370,64 @@ class UniversalInstallerTests(unittest.TestCase):
             # Official Tiiny CLI MUST STILL EXIST UNTOUCHED!
             self.assertTrue((fake_home / '.local/bin/tiiny').is_file())
             self.assertTrue((fake_home / '.tiiny/profile.json').is_file())
+
+    def test_07_real_tiiny_cli_status_version_and_api_key_parsers(self) -> None:
+        real_status_out = (
+            'Device: fe80::1234:5678:9abc:def0%eth0\n'
+            'Serial number: TNYM00000000000000X\n'
+            'Connected: True\n'
+            'Activated: True\n'
+            'Service version: 0.1.62\n'
+        )
+        real_auth_info = 'Username: alice\nEmail: alice@example.com\n'
+        real_auth_key = (
+            'API Credentials: tiiny_test_1234567890abcdef123456\n'
+            'openai: http://openai.api.tiiny/v1\n'
+            'anthropic: http://anthropic.api.tiiny\n'
+        )
+
+        def fake_run(argv, **_kw):
+            if argv[1:] == ['cli', 'version']:
+                return 0, 'tiiny-cli-linux-amd64-v0.0.11\n', ''
+            if argv[1:] == ['status']:
+                return 0, real_status_out, ''
+            if argv[1:] == ['auth', 'info']:
+                return 0, real_auth_info, ''
+            if argv[1:] == ['auth', 'key']:
+                return 0, real_auth_key, ''
+            raise AssertionError(f'Unexpected command: {argv}')
+
+        with mock.patch.object(tiiny_cli, '_run_cmd', side_effect=fake_run):
+            self.assertEqual(tiiny_cli.get_tiiny_version('/fake/tiiny'), '0.0.11')
+            st = tiiny_cli.get_tiiny_status('/fake/tiiny')
+            self.assertTrue(st['ready'])
+            self.assertTrue(st['connected'])
+            self.assertTrue(st['authenticated'])
+            self.assertEqual(st['username'], 'alice')
+            with mock.patch.object(Path, 'home', return_value=self.tmp / 'empty-home'):
+                key = tiiny_cli.fetch_tiiny_api_key('/fake/tiiny')
+                self.assertEqual(key, 'tiiny_test_1234567890abcdef123456')
+
+        # Verify real Tiiny /api/v1/models schema classification (Text-to-Image, Text-to-Video, 3D, Chat, PE)
+        sample_api_payload = {
+            'object': 'list',
+            'data': [
+                {'model_id': 'orcarouter/Qwen4-35B-A3B-Uncensored', 'status': 'downloaded', 'type': 'Image-Text-to-Text', 'capabilities': ['main'], 'output': 'Text', 'npu_usage': 48},
+                {'model_id': 'black-forest-labs/flux-3-image-klein', 'status': 'downloaded', 'type': 'Text-to-Image', 'capabilities': ['image'], 'output': 'Image', 'npu_usage': 22},
+                {'model_id': 'lightx2v/MiniMax-H3-Turbo', 'status': 'downloaded', 'type': 'Text-to-Video', 'capabilities': ['Video'], 'output': 'Video', 'npu_usage': 28},
+                {'model_id': 'TencentARC/Pixal3D', 'status': 'downloaded', 'type': 'Image-to-3D', 'capabilities': ['Image', '3d'], 'output': '3D', 'npu_usage': 24},
+                {'model_id': 'Qwen/Qwen-Image-2.1-PE-T2I', 'status': 'downloaded', 'type': 'Text Generation', 'capabilities': ['main'], 'output': 'Text', 'npu_usage': 19},
+            ],
+        }
+        norm = tiiny_cli._normalize_preview_models(sample_api_payload, source='http://tiinyhost.local/api/v1/models')
+        self.assertEqual([m['model_id'] for m in norm['chat_models']], ['orcarouter/Qwen4-35B-A3B-Uncensored'])
+        self.assertEqual([m['model_id'] for m in norm['image_models']], ['black-forest-labs/flux-3-image-klein'])
+        self.assertEqual([m['model_id'] for m in norm['enhancer_models']], ['Qwen/Qwen-Image-2.1-PE-T2I'])
+        self.assertEqual(
+            sorted(m['model_id'] for m in norm['other_models']),
+            ['TencentARC/Pixal3D', 'lightx2v/MiniMax-H3-Turbo'],
+        )
+        self.assertIn('Anti-loop', norm['chat_models'][0]['auto_optimization'] or '')
 
 
 if __name__ == '__main__':

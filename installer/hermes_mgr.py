@@ -35,7 +35,7 @@ def find_hermes_binary() -> str | None:
 def _run(argv: list[str], *, timeout_s: float = 300.0) -> tuple[int, str, str]:
     env = dict(os.environ)
     home = str(Path.home())
-    env['PATH'] = f'{home}/.local/bin:{home}/.tiiny/bin:/usr/local/bin:' + env.get('PATH', '')
+    env['PATH'] = f'{home}/.local/tiiny/bin:{home}/.local/bin:{home}/.tiiny/bin:/usr/local/bin:' + env.get('PATH', '')
     env['HERMES_HOME'] = str(hermes_home())
     p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, env=env)
     return p.returncode, p.stdout or '', p.stderr or ''

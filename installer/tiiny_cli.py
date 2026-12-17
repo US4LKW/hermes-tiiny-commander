@@ -32,15 +32,11 @@ def find_tiiny_binary() -> str | None:
         return found
     home = Path.home()
     candidates = [
+        home / '.local/tiiny/bin/tiiny',
         home / '.local/bin/tiiny',
         home / '.tiiny/bin/tiiny',
         Path('/usr/local/bin/tiiny'),
     ]
-    # Also detect managed launcher if present on existing hosts
-    opt = Path('/opt')
-    if opt.is_dir():
-        for d in sorted(opt.glob('tiiny-cli-launcher-*')):
-            candidates.append(d / 'tiiny')
     for c in candidates:
         if c.is_file() and os.access(c, os.X_OK):
             return str(c)
@@ -56,7 +52,7 @@ def _run_cmd(
 ) -> tuple[int, str, str]:
     env = dict(os.environ)
     home = str(Path.home())
-    extra_bins = f'{home}/.local/bin:{home}/.tiiny/bin:/usr/local/bin'
+    extra_bins = f'{home}/.local/tiiny/bin:{home}/.local/bin:{home}/.tiiny/bin:/usr/local/bin'
     env['PATH'] = extra_bins + ':' + env.get('PATH', '')
     if env_extra:
         env.update(env_extra)
@@ -72,13 +68,16 @@ def _run_cmd(
 
 
 def get_tiiny_version(binary: str) -> str | None:
+    """Read official Tiiny CLI version using `tiiny cli version` (never hardware `upgrade`)."""
     try:
-        rc, out, err = _run_cmd([binary, 'version'], timeout_s=15.0)
+        rc, out, err = _run_cmd([binary, 'cli', 'version'], timeout_s=15.0)
         text = (out + ' ' + err).strip()
         m = re.search(r'v?(\d+\.\d+\.\d+[A-Za-z0-9._-]*)', text)
-        return m.group(1) if (rc == 0 and m) else None
+        if rc == 0 and m:
+            return m.group(1)
     except Exception:
-        return None
+        pass
+    return None
 
 
 def install_official_tiiny_cli(log: LogFn) -> str:
@@ -92,39 +91,42 @@ def install_official_tiiny_cli(log: LogFn) -> str:
         raise RuntimeError(f'Official Tiiny CLI installer exited with code {rc}.')
     binary = find_tiiny_binary()
     if not binary:
-        raise RuntimeError('Tiiny CLI installation finished, but the `tiiny` binary was not found in PATH or ~/.local/bin.')
+        raise RuntimeError('Tiiny CLI installation finished, but `tiiny` binary was not found in ~/.local/tiiny/bin or PATH.')
     ver = get_tiiny_version(binary) or 'unknown'
     log(f'Official Tiiny CLI installed: {binary} (version {ver})')
     return binary
 
 
 def upgrade_tiiny_cli_if_available(binary: str, log: LogFn) -> dict[str, Any]:
-    """Check official Tiiny CLI version and upgrade if a newer release is available."""
+    """Check official Tiiny CLI version and upgrade CLI ONLY via `tiiny cli check` / `tiiny cli upgrade`.
+
+    CRITICAL SAFETY INVARIANT: Never calls `tiiny upgrade` (which is device firmware upgrade!).
+    """
     before = get_tiiny_version(binary)
     log(f'Checking official Tiiny CLI updates (current version: {before or "unknown"})...')
     try:
-        rc, out, err = _run_cmd([binary, 'check'], timeout_s=45.0)
+        rc, out, err = _run_cmd([binary, 'cli', 'check'], timeout_s=45.0)
         combined = (out + '\n' + err).strip()
         if combined:
             for line in combined.splitlines()[:6]:
-                log(f'  [tiiny check] {line}')
+                log(f'  [tiiny cli check] {line}')
         if rc == 0 and 'up to date' in combined.lower():
             return {'before': before, 'after': before, 'upgraded': False, 'status': 'up_to_date'}
-        if rc == 0 and ('available' in combined.lower() or 'update' in combined.lower()):
-            log('Newer official Tiiny CLI version detected; running `tiiny upgrade`...')
-            urc, uout, uerr = _run_cmd([binary, 'upgrade'], timeout_s=180.0)
+        if rc == 0 and ('available' in combined.lower() or 'new version' in combined.lower()):
+            log('Newer official Tiiny CLI version detected; running `tiiny cli upgrade`...')
+            urc, uout, uerr = _run_cmd([binary, 'cli', 'upgrade'], timeout_s=180.0)
             for line in (uout + '\n' + uerr).splitlines()[:10]:
                 if line.strip():
-                    log(f'  [tiiny upgrade] {line}')
+                    log(f'  [tiiny cli upgrade] {line}')
             after = get_tiiny_version(binary)
             return {'before': before, 'after': after, 'upgraded': urc == 0 and after != before, 'status': 'upgraded' if urc == 0 else 'upgrade_failed'}
     except Exception as exc:
-        log(f'  [tiiny check] skipped ({exc})')
+        log(f'  [tiiny cli check] skipped ({exc})')
     return {'before': before, 'after': before, 'upgraded': False, 'status': 'checked'}
 
 
 def get_tiiny_status(binary: str) -> dict[str, Any]:
-    """Inspect `tiiny status` (read-only) to determine READY/connected/authenticated/device IP/username."""
+    """Inspect `tiiny status` and `tiiny auth info` (read-only) to determine connected/authenticated/READY."""
     try:
         rc, out, err = _run_cmd([binary, 'status'], timeout_s=20.0)
     except Exception as exc:
@@ -134,16 +136,44 @@ def get_tiiny_status(binary: str) -> dict[str, Any]:
     low = combined.lower()
     ip_match = re.search(r'\b(\d{1,3}(?:\.\d{1,3}){3})\b', combined)
     device_ip = ip_match.group(1) if ip_match and is_valid_ipv4(ip_match.group(1)) else None
-    user_match = re.search(r'(?:user(?:name)?|account|logged in as)\s*[:=]\s*([A-Za-z0-9._@+-]+)', combined, re.I)
-    username = user_match.group(1) if user_match else None
 
-    ready = rc == 0 and ('ready' in low or ('authenticated' in low and 'not authenticated' not in low and 'unauthenticated' not in low))
-    connected = ready or (device_ip is not None and 'not connected' not in low and 'no device' not in low)
-    authenticated = ready or ('logged in' in low and 'not logged in' not in low)
+    connected = bool(
+        re.search(r'connected\s*:\s*true', combined, re.I)
+        or (rc == 0 and device_ip is not None and 'not connected' not in low and 'no device' not in low)
+    )
+    activated = bool(re.search(r'activated\s*:\s*true', combined, re.I))
+
+    # Query `tiiny auth info` to detect signed-in username cleanly
+    username: str | None = None
+    authenticated = False
+    try:
+        arc, aout, aerr = _run_cmd([binary, 'auth', 'info'], timeout_s=15.0)
+        atxt = (aout + '\n' + aerr).strip()
+        um = re.search(r'(?:username|user|account)\s*[:=]\s*([^\s]+)', atxt, re.I)
+        if arc == 0 and um:
+            username = um.group(1).strip()
+            authenticated = True
+    except Exception:
+        pass
+
+    if not username:
+        um2 = re.search(r'(?:user(?:name)?|account|logged in as)\s*[:=]\s*([A-Za-z0-9._@+-]+)', combined, re.I)
+        if um2:
+            username = um2.group(1).strip()
+
+    ready = bool(
+        rc == 0
+        and (
+            (connected and (activated or authenticated))
+            or 'ready' in low
+            or (authenticated and connected)
+        )
+    )
+    authenticated = authenticated or ready
 
     return {
         'ready': ready,
-        'connected': connected,
+        'connected': connected or ready,
         'authenticated': authenticated,
         'device_ip': device_ip,
         'username': username,
@@ -231,8 +261,12 @@ def fetch_tiiny_api_key(binary: str | None) -> str | None:
             rc, out, _ = _run_cmd([binary, 'auth', 'key'], timeout_s=15.0)
             if rc == 0:
                 for line in out.splitlines():
+                    m = re.search(r'(?:api\s+credentials|api\s+key|key)\s*[:=]\s*([A-Za-z0-9._-]{16,})', line, re.I)
+                    if m:
+                        return m.group(1).strip()
+                for line in out.splitlines():
                     tok = line.strip()
-                    if tok and len(tok) >= 16 and ' ' not in tok:
+                    if tok and len(tok) >= 16 and ' ' not in tok and not tok.startswith('http'):
                         return tok
         except Exception:
             pass
@@ -336,15 +370,27 @@ def _normalize_preview_models(data: Any, *, source: str) -> dict[str, Any]:
             if st not in ('downloaded', 'running', 'loaded', 'ready'):
                 continue
             mtype = str(r.get('type') or r.get('model_type') or '').lower()
+            caps = {str(c).lower() for c in (r.get('capabilities') or []) if isinstance(c, str)}
+            out_mod = str(r.get('output') or '').lower()
             low = mid.lower()
             routes = list(r.get('routes') or [])
             if not routes:
                 if 'pe-t2i' in low or 'pe-i2i' in low or 'enhancer' in mtype:
                     routes = ['prompt_enhance']
-                elif mtype in ('image', 'image_generation', 't2i', 'i2i') or 'hidream' in low or 'qwen-image' in low or 'z-image' in low or 'flux' in low:
-                    routes = ['image_generate']
-                elif any(tok in low for tok in ('embedding', 'asr', 'trellis', 'hunyuan3d', 'pixal3d', 'acestep', 'songgeneration', 'foundation-1')):
+                elif (
+                    any(c in caps for c in ('3d', 'video', 'music', 'audio', 'embedding'))
+                    or any(t in mtype for t in ('video', '3d', 'music', 'asr', 'embedding'))
+                    or any(tok in low for tok in ('embedding', 'asr', 'trellis', 'hunyuan3d', 'pixal3d', 'acestep', 'songgeneration', 'foundation-1'))
+                ):
                     routes = []
+                elif (
+                    'image' in caps
+                    or 'text-to-image' in mtype
+                    or mtype in ('image', 'image_generation', 't2i', 'i2i')
+                    or out_mod == 'image'
+                    or any(tok in low for tok in ('hidream', 'qwen-image', 'z-image', 'flux'))
+                ):
+                    routes = ['image_generate']
                 else:
                     routes = ['text', 'tool_use']
             rows.append({
