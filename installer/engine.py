@@ -308,7 +308,7 @@ def build_reference_card(*, linger_enabled: bool | None = True, docker_info: dic
         '   -> Do NOT click "Try again"!',
         '   -> Wait 1-2 minutes and hard-refresh your browser (Ctrl+F5).',
         '',
-        '4. USEFUL CLI COMMANDS:',
+        '5. USEFUL CLI COMMANDS:',
         '   - Live status & NPU headroom : hermes tiiny status',
         '   - List installed Tiiny models: hermes tiiny models',
         '   - Sync deleted/added models  : hermes tiiny sync --apply',
@@ -318,7 +318,7 @@ def build_reference_card(*, linger_enabled: bool | None = True, docker_info: dic
     if linger_enabled is False:
         lines.extend([
             '',
-            '5. KEEP SERVICES RUNNING AFTER SSH LOGOUT (RECOMMENDED):',
+            '6. KEEP SERVICES RUNNING AFTER SSH LOGOUT (RECOMMENDED):',
             f'   sudo loginctl enable-linger {user}',
         ])
     d_status = (docker_info or {}).get('status')
