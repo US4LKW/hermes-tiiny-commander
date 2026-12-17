@@ -671,6 +671,27 @@ class UniversalInstallerTests(unittest.TestCase):
             self.assertIsNone(b_out)
             self.assertIsNone(ip_out)
 
+    def test_14_streaming_output_ansi_strip_and_scrollable_progress_ui(self) -> None:
+        # 1. _run_streaming streams lines live and strips ANSI escape codes
+        lines: list[str] = []
+        rc, out = hermes_mgr._run_streaming(
+            [sys.executable, '-c', 'print("\\x1b[32mline one\\x1b[0m", flush=True); print("line two", flush=True)'],
+            lines.append,
+            prefix='demo',
+            timeout_s=15.0,
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn('line one', out)
+        self.assertTrue(any('[demo] line one' in ln for ln in lines))
+        self.assertTrue(any('[demo] line two' in ln for ln in lines))
+        self.assertFalse(any('\x1b' in ln for ln in lines))
+
+        # 2. Web UI has scrollable models viewport + animated progress bar + elapsed timer
+        self.assertIn('class="models-scroll"', web_ui._INDEX_HTML)
+        self.assertIn('id="progress-bar"', web_ui._INDEX_HTML)
+        self.assertIn('id="progress-elapsed"', web_ui._INDEX_HTML)
+        self.assertIn('id="progress-banner"', web_ui._INDEX_HTML)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

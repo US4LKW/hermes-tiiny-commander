@@ -66,6 +66,27 @@ _INDEX_HTML = r"""<!DOCTYPE html>
   }
   @keyframes spin { to { transform: rotate(360deg); } }
   .loading-box { display: flex; align-items: center; gap: 10px; padding: 14px; border-radius: 8px; background: #0e1524; border: 1px solid var(--border); color: #93c5fd; font-size: 0.92rem; }
+  .spinner-sm {
+    display: inline-block; width: 11px; height: 11px; border: 2px solid rgba(147,197,253,.35);
+    border-top-color: #93c5fd; border-radius: 50%; animation: spin 0.8s linear infinite; vertical-align: middle; margin-right: 5px;
+  }
+  .models-scroll {
+    max-height: 36vh; min-height: 120px; overflow-y: auto; padding: 8px 14px; margin: 10px 0 4px;
+    border: 1px solid var(--border); border-radius: 8px; background: #0a101d;
+  }
+  .pbar-track {
+    width: 100%; height: 10px; border-radius: 999px; background: #0a101d;
+    border: 1px solid var(--border); overflow: hidden; margin: 10px 0 12px;
+  }
+  .pbar-fill {
+    height: 100%; width: 10%; border-radius: 999px; transition: width 0.5s ease;
+    background: linear-gradient(90deg, #2563eb 0%, #38bdf8 50%, #2563eb 100%);
+    background-size: 200% 100%;
+  }
+  .pbar-fill.active { animation: shimmer 1.6s linear infinite; }
+  .pbar-fill.done { background: #22c55e; animation: none; }
+  .pbar-fill.err { background: #ef4444; animation: none; }
+  @keyframes shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
   label { display: block; font-size: 0.85rem; color: var(--muted); margin-top: 10px; }
   .alert { padding: 12px 14px; border-radius: 8px; margin: 12px 0; font-size: 0.9rem; line-height: 1.45; }
   .a-warn { background: rgba(245,158,11,.12); border: 1px solid rgba(245,158,11,.4); color: #fde68a; }
@@ -273,23 +294,30 @@ tiiny status   # confirm Connected: True and Activated: True</pre>
   <!-- SCREEN 2.5: Live Installed Tiiny Models Preview -->
   <div id="scr-models" class="card hidden">
     <h2>2.5. Downloaded Models on Your Tiiny Pocket Lab</h2>
-    <div class="alert a-warn">
-      <strong>Recommendation:</strong> Before continuing, we recommend downloading all models you plan to use in TiinyOS
-      so optimal defaults and anti-loop optimizations (such as Qwen4) are applied automatically during setup.
-      You can also inspect and customize any model later in <strong>Tiiny Lab</strong>:
-      <span id="preview-tiiny-lab-links"></span>
+    <div class="alert a-warn" style="margin:8px 0;padding:10px 12px;font-size:0.86rem">
+      <strong>Recommendation:</strong> Download all models you plan to use in TiinyOS beforehand so optimal defaults &amp; anti-loop profiles apply automatically.
+      Tune anytime later in <strong>Tiiny Lab</strong>: <span id="preview-tiiny-lab-links"></span>
     </div>
-    <div id="models-list-box"></div>
+    <div id="models-summary" class="muted" style="font-size:0.86rem;margin-bottom:4px"></div>
+    <div id="models-list-box" class="models-scroll"></div>
     <div class="btn-row">
       <button class="primary" onclick="startPipeline()">Continue Installation with These Models</button>
-      <button onclick="finishAndStop('Paused so you can download more models in TiinyOS first. Re-run ./install.sh anytime to continue.')">Exit Now to Download More Models First</button>
+      <button onclick="finishAndStop('Paused so you can download more models in TiinyOS first. Re-run the installer anytime to continue.')">Exit Now to Download More Models First</button>
       <button onclick="backToOverview()">Back</button>
     </div>
   </div>
 
   <!-- SCREEN 3: Live Progress & Streaming Logs -->
   <div id="scr-progress" class="card hidden">
-    <h2 id="progress-title">Installing...</h2>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+      <h2 id="progress-title" style="margin:0">Installing...</h2>
+      <span id="progress-elapsed" class="badge b-info">Elapsed: 00:00</span>
+    </div>
+    <div class="pbar-track"><div id="progress-bar" class="pbar-fill active"></div></div>
+    <div id="progress-banner" class="loading-box" style="margin-bottom:12px">
+      <span class="spinner"></span>
+      <span id="progress-banner-text">Starting operation... Live output streams below.</span>
+    </div>
     <div id="steps-list"></div>
     <h2 style="margin-top:16px">Live Output</h2>
     <pre id="live-log" class="logbox"></pre>
@@ -688,17 +716,23 @@ async function loadModelsPreview() {
   showScreen("scr-models");
   const tl = STATE.snap.tiiny_lab_urls;
   document.getElementById("preview-tiiny-lab-links").innerHTML = `<code>${tl.hostname_url}</code> / <code>${tl.ip_url}</code>`;
+  const sumEl = document.getElementById("models-summary");
+  if (sumEl) sumEl.textContent = "Querying live installed models from your Tiiny device...";
   const box = document.getElementById("models-list-box");
-  box.innerHTML = "<p>Loading live installed models from your Tiiny device...</p>";
+  box.innerHTML = `<div class="loading-box"><span class="spinner"></span><span>Loading live installed models from your Tiiny device...</span></div>`;
   try {
     const inv = await api("/api/tiiny/models", { device_ip: STATE.device_ip });
     if (!inv.ok || inv.total_count === 0) {
+      if (sumEl) sumEl.textContent = "0 downloaded models detected.";
       box.innerHTML = `<div class="alert a-warn">No downloaded models detected yet (${inv.error || "0 models"}). You can continue now and sync models later after downloading them in TiinyOS.</div>`;
       return;
     }
+    if (sumEl) {
+      sumEl.textContent = `Found ${inv.total_count} downloaded model(s): ${inv.chat_models.length} Chat · ${inv.image_models.length} Image · ${inv.enhancer_models.length} Enhancers · ${inv.other_models.length} Other (scroll list below)`;
+    }
     const renderGroup = (title, arr) => {
       if (!arr || !arr.length) return "";
-      return `<h3 style="font-size:0.95rem;margin:12px 0 6px">${title} (${arr.length})</h3>` + arr.map(m => {
+      return `<h3 style="font-size:0.9rem;margin:10px 0 4px;color:#93c5fd">${title} (${arr.length})</h3>` + arr.map(m => {
         const npu = m.npu_usage != null ? `${Math.round(m.npu_usage)}% NPU` : "";
         const opt = m.auto_optimization ? `<span class="badge b-info">${m.auto_optimization}</span>` : "";
         const run = m.resident ? `<span class="badge b-ok">RUNNING</span>` : "";
@@ -711,6 +745,7 @@ async function loadModelsPreview() {
       renderGroup("Prompt Enhancers", inv.enhancer_models) +
       renderGroup("Other Installed Models", inv.other_models);
   } catch (e) {
+    if (sumEl) sumEl.textContent = "Model preview unavailable.";
     box.innerHTML = `<div class="alert a-warn">Could not fetch models preview: ${e.message}. You may still continue safely.</div>`;
   }
 }
@@ -737,10 +772,34 @@ function runUninstall(scope) {
   startPipeline(rmProf, "integration_only", cleanupSandbox, rmDocker);
 }
 
+let JOB_STARTED_MS = 0;
+let ELAPSED_TIMER = null;
+
+function _fmtElapsed(ms) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  const m = String(Math.floor(sec / 60)).padStart(2, "0");
+  const s = String(sec % 60).padStart(2, "0");
+  return `${m}:${s}`;
+}
+
 async function startPipeline(removeProfiles = false, uninstallScope = "integration_only", cleanupSandbox = false, uninstallDocker = false) {
   clearMsg();
   showScreen("scr-progress");
   document.getElementById("progress-title").textContent = `Running: ${STATE.mode.toUpperCase()}`;
+  const bar = document.getElementById("progress-bar");
+  const banner = document.getElementById("progress-banner");
+  const bText = document.getElementById("progress-banner-text");
+  const elEl = document.getElementById("progress-elapsed");
+  if (bar) { bar.className = "pbar-fill active"; bar.style.width = "10%"; }
+  if (banner) banner.classList.remove("hidden");
+  if (bText) bText.textContent = `Starting ${STATE.mode.toUpperCase()}... Live progress and logs stream below.`;
+  JOB_STARTED_MS = Date.now();
+  if (ELAPSED_TIMER) clearInterval(ELAPSED_TIMER);
+  if (elEl) elEl.textContent = "Elapsed: 00:00";
+  ELAPSED_TIMER = setInterval(() => {
+    if (elEl) elEl.textContent = `Elapsed: ${_fmtElapsed(Date.now() - JOB_STARTED_MS)}`;
+  }, 1000);
+
   if (uninstallDocker) {
     showOk("Terminal notice: system-wide Docker removal will ask for your sudo password inside the launching terminal.");
   }
@@ -753,34 +812,63 @@ async function startPipeline(removeProfiles = false, uninstallScope = "integrati
       cleanup_sandbox: cleanupSandbox,
       uninstall_docker_engine: uninstallDocker,
     });
+    if (POLL_TIMER) clearInterval(POLL_TIMER);
     POLL_TIMER = setInterval(pollJob, 1000);
     await pollJob();
-  } catch (e) { showErr(e.message); }
+  } catch (e) {
+    if (ELAPSED_TIMER) clearInterval(ELAPSED_TIMER);
+    if (banner) banner.classList.add("hidden");
+    if (bar) { bar.className = "pbar-fill err"; bar.style.width = "100%"; }
+    showErr(e.message);
+  }
 }
 
 async function pollJob() {
   try {
     const j = await api("/api/job");
+    const steps = j.steps || [];
     const stepsEl = document.getElementById("steps-list");
-    stepsEl.innerHTML = (j.steps || []).map(s => {
+    stepsEl.innerHTML = steps.map(s => {
       const cls = s.status === "done" ? "b-ok" : (s.status === "failed" ? "b-err" : (s.status === "running" ? "b-info" : "b-warn"));
-      return `<div class="step"><span><strong>${s.id}</strong> — ${s.detail}</span><span class="badge ${cls}">${s.status.toUpperCase()}</span></div>`;
+      const spin = s.status === "running" ? `<span class="spinner-sm"></span>` : "";
+      return `<div class="step"><span><strong>${s.id}</strong> — ${s.detail}</span><span class="badge ${cls}">${spin}${s.status.toUpperCase()}</span></div>`;
     }).join("");
+
+    const total = Math.max(steps.length, 1);
+    const doneCount = steps.filter(s => s.status === "done").length;
+    const runningStep = steps.find(s => s.status === "running");
+    const bar = document.getElementById("progress-bar");
+    const banner = document.getElementById("progress-banner");
+    const bText = document.getElementById("progress-banner-text");
+    if (bar && !j.finished) {
+      const pct = Math.min(95, Math.max(12, Math.round(((doneCount + (runningStep ? 0.45 : 0)) / total) * 100)));
+      bar.style.width = `${pct}%`;
+    }
+    if (bText && runningStep && !j.finished) {
+      bText.textContent = `Working on [${doneCount + 1}/${total}] ${runningStep.detail} — please keep this tab open while live output streams below.`;
+    }
+
     const logEl = document.getElementById("live-log");
-    logEl.textContent = (j.logs || []).join("\n");
+    const allLogs = j.logs || [];
+    const tail = allLogs.length > 400 ? allLogs.slice(-400) : allLogs;
+    logEl.textContent = tail.join("\n");
     logEl.scrollTop = logEl.scrollHeight;
 
     if (j.finished) {
       clearInterval(POLL_TIMER);
+      if (ELAPSED_TIMER) clearInterval(ELAPSED_TIMER);
+      if (banner) banner.classList.add("hidden");
       if (j.error) {
+        if (bar) { bar.className = "pbar-fill err"; bar.style.width = "100%"; }
         showErr("Operation failed: " + j.error + " — You can retry with Repair or return to Overview.");
         document.getElementById("steps-list").innerHTML += `
           <div class="btn-row">
             <button class="primary" onclick="STATE.mode='repair'; startPipeline()">Retry / Repair Now</button>
             <button onclick="backToOverview()">Back to Overview</button>
-            <button onclick="finishAndStop('Stopped after error. Re-run ./install.sh --mode repair to resume.')">Stop Installer</button>
+            <button onclick="finishAndStop('Stopped after error. Re-run the installer to resume.')">Stop Installer</button>
           </div>`;
       } else if (j.mode === "uninstall") {
+        if (bar) { bar.className = "pbar-fill done"; bar.style.width = "100%"; }
         const msg = (j.result && j.result.uninstall_scope === "full_with_hermes")
           ? "Full removal complete: hermes-tiiny-commander and Hermes Agent were removed. Official Tiiny CLI was preserved."
           : "Uninstalled hermes-tiiny-commander integration cleanly. Hermes Agent, chats, and official Tiiny CLI were preserved.";
@@ -791,6 +879,7 @@ async function pollJob() {
             <button class="success" onclick="finishAndStop('${msg}')">Finish &amp; Stop Installer</button>
           </div>`;
       } else {
+        if (bar) { bar.className = "pbar-fill done"; bar.style.width = "100%"; }
         showFinal(j.result);
       }
     }

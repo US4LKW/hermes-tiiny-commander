@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import shutil
 import subprocess
 import time
@@ -58,20 +59,118 @@ def get_hermes_version_info(binary: str) -> dict[str, Any]:
         return {'installed': False, 'version': None, 'update_available': False, 'raw': str(exc)}
 
 
+_ANSI_RE = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\r')
+
+
+def _strip_ansi(line: str) -> str:
+    return _ANSI_RE.sub('', line).strip()
+
+
+def _run_streaming(
+    argv: list[str],
+    log: LogFn,
+    *,
+    prefix: str = '',
+    timeout_s: float = 900.0,
+    heartbeat_s: float = 15.0,
+) -> tuple[int, str]:
+    """Run a long command and stream stdout/stderr line-by-line in real time to `log`."""
+    env = dict(os.environ)
+    home = str(Path.home())
+    env['PATH'] = f'{home}/.local/tiiny/bin:{home}/.local/bin:{home}/.tiiny/bin:/usr/local/bin:' + env.get('PATH', '')
+    env['HERMES_HOME'] = str(hermes_home())
+    env.setdefault('PYTHONUNBUFFERED', '1')
+
+    proc = subprocess.Popen(
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        env=env,
+    )
+    assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    os.set_blocking(fd, False)
+
+    start = time.monotonic()
+    last_output = start
+    buf = ''
+    collected: list[str] = []
+    pfx = f'  [{prefix}] ' if prefix else '  '
+
+    try:
+        while True:
+            now = time.monotonic()
+            if (now - start) > timeout_s:
+                proc.kill()
+                raise subprocess.TimeoutExpired(argv, timeout_s)
+
+            ready, _, _ = select.select([fd], [], [], 1.0)
+            if ready:
+                try:
+                    chunk = os.read(fd, 8192).decode('utf-8', errors='replace')
+                except BlockingIOError:
+                    chunk = ''
+                if chunk:
+                    buf += chunk
+                    while '\n' in buf or '\r' in buf:
+                        # Split on first newline or carriage return
+                        idx_n = buf.find('\n')
+                        idx_r = buf.find('\r')
+                        if idx_n == -1:
+                            idx = idx_r
+                        elif idx_r == -1:
+                            idx = idx_n
+                        else:
+                            idx = min(idx_n, idx_r)
+                        raw_line = buf[:idx]
+                        buf = buf[idx + 1:]
+                        clean = _strip_ansi(raw_line)
+                        if clean:
+                            collected.append(clean)
+                            log(f'{pfx}{clean}')
+                            last_output = time.monotonic()
+                elif proc.poll() is not None:
+                    break
+            else:
+                if proc.poll() is not None:
+                    # Drain any remaining bytes
+                    try:
+                        rem = os.read(fd, 65536).decode('utf-8', errors='replace')
+                        buf += rem
+                    except OSError:
+                        pass
+                    break
+                if (now - last_output) >= heartbeat_s:
+                    elapsed = int(now - start)
+                    log(f'{pfx}... still working ({elapsed}s elapsed — downloading/building components)...')
+                    last_output = now
+        if buf.strip():
+            clean = _strip_ansi(buf)
+            if clean:
+                collected.append(clean)
+                log(f'{pfx}{clean}')
+        rc = proc.wait(timeout=10.0)
+        return rc, '\n'.join(collected)
+    finally:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+
+
 def ensure_hermes_installed_and_updated(log: LogFn, *, force_update: bool = True) -> dict[str, Any]:
     """Install official Hermes Agent if missing, or update via CLI (`hermes update`) if present."""
     binary = find_hermes_binary()
     if not binary:
-        log(f'Hermes Agent not found. Installing via official installer: {OFFICIAL_HERMES_INSTALL_CMD}')
+        log('Installing latest official Hermes Agent release (first-time setup clones & builds WebApp/TUI, typically 3-6 minutes)...')
         log('Note: If libatomic.so.1 is missing on this host, the official Hermes installer may briefly ask for your sudo password in the launching terminal.')
         docker_mgr.TTY_SUDO_ACTIVE.set()
         try:
-            rc, out, err = _run(['/bin/bash', '-c', OFFICIAL_HERMES_INSTALL_CMD], timeout_s=900.0)
+            rc, _ = _run_streaming(['/bin/bash', '-c', OFFICIAL_HERMES_INSTALL_CMD], log, prefix='hermes-install', timeout_s=900.0)
         finally:
             docker_mgr.TTY_SUDO_ACTIVE.clear()
-        for line in (out + '\n' + err).splitlines()[-20:]:
-            if line.strip():
-                log(f'  [hermes-install] {line.strip()}')
         if rc != 0:
             raise RuntimeError(f'Official Hermes installer exited with code {rc}.')
         binary = find_hermes_binary()
@@ -84,11 +183,8 @@ def ensure_hermes_installed_and_updated(log: LogFn, *, force_update: bool = True
     info = get_hermes_version_info(binary)
     log(f'Hermes Agent detected: v{info.get("version") or "unknown"} ({binary})')
     if force_update or info.get('update_available'):
-        log('Checking/updating Hermes Agent to latest stable release via terminal `hermes update`...')
-        rc, out, err = _run([binary, 'update'], timeout_s=900.0)
-        for line in (out + '\n' + err).splitlines()[-15:]:
-            if line.strip():
-                log(f'  [hermes update] {line.strip()}')
+        log('Updating Hermes Agent to latest stable release via terminal `hermes update` (streaming live output)...')
+        rc, _ = _run_streaming([binary, 'update'], log, prefix='hermes update', timeout_s=900.0)
         if rc != 0:
             log(f'  Warning: `hermes update` returned code {rc}; continuing with current Hermes installation.')
         info = get_hermes_version_info(binary)

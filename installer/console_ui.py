@@ -37,7 +37,7 @@ def _err(msg: str) -> None:
 
 
 def _info(msg: str) -> None:
-    print(f'{C_DIM}       {msg}{C_RESET}')
+    print(f'{C_DIM}       {msg}{C_RESET}', flush=True)
 
 
 def _ask(prompt: str, default: str = '') -> str:
@@ -492,13 +492,21 @@ def run_console_wizard(
 
         _hdr(f'Executing Operation: {mode.upper()}')
 
+        step_order: list[str] = []
+
         def on_step(step_id: str, status: str, detail: str) -> None:
+            if step_id not in step_order:
+                step_order.append(step_id)
+            idx = step_order.index(step_id) + 1
+            tot = len(step_order)
+            if status == 'pending':
+                return
             if status == 'running':
-                print(f'\n{C_CYAN}[RUN]{C_RESET}  [{step_id}] {detail}')
+                print(f'\n{C_CYAN}[RUN {idx}/{tot}]{C_RESET} [{step_id}] {detail}', flush=True)
             elif status == 'done':
-                _ok(f'[{step_id}] {detail}')
+                _ok(f'[{idx}/{tot} {step_id}] {detail}')
             elif status == 'failed':
-                _err(f'[{step_id}] {detail}')
+                _err(f'[{idx}/{tot} {step_id}] {detail}')
 
         result = engine.execute_install_pipeline(
             release_root=release_root,

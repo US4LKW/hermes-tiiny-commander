@@ -422,6 +422,9 @@ def execute_install_pipeline(
         ('config', 'Safe Configuration & Dynamic Model Sync'),
         ('verify', 'Final Live Health & Zero-Core-Patch Verification'),
     ]
+    # Pre-register all steps as pending so Web & Console UIs display the full roadmap immediately
+    for sid, sdesc in steps_plan:
+        on_step(sid, 'pending', sdesc)
 
     summary: dict[str, Any] = {'mode': mode, 'device_ip': device_ip}
     try:
