@@ -445,6 +445,62 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertIn(url, tty_link)
         self.assertTrue(tty_link.endswith('\033]8;;\033\\'))
 
+    def test_09_state_aware_available_actions_all_states(self) -> None:
+        # 1. Clean machine -> ONLY Install enabled; Update, Repair, Uninstall disabled
+        fresh = engine.compute_available_actions(
+            hermes_installed=False,
+            plugin_tiiny_integration=False,
+            plugin_image_gen_tiiny=False,
+            gateway_installed=False,
+            previous_status='IDLE',
+        )
+        self.assertTrue(fresh['install']['enabled'])
+        self.assertFalse(fresh['update']['enabled'])
+        self.assertFalse(fresh['repair']['enabled'])
+        self.assertFalse(fresh['uninstall']['enabled'])
+
+        # 2. Fully installed -> Install disabled; Update, Repair, Uninstall enabled
+        installed = engine.compute_available_actions(
+            hermes_installed=True,
+            plugin_tiiny_integration=True,
+            plugin_image_gen_tiiny=True,
+            gateway_installed=True,
+            previous_status='COMMITTED_COMPLETE',
+        )
+        self.assertFalse(installed['install']['enabled'])
+        self.assertTrue(installed['update']['enabled'])
+        self.assertTrue(installed['repair']['enabled'])
+        self.assertTrue(installed['uninstall']['enabled'])
+        self.assertTrue(installed['uninstall']['integration_only_enabled'])
+
+        # 3. Interrupted mid-run -> Repair & Uninstall enabled; Install & Update disabled
+        interrupted = engine.compute_available_actions(
+            hermes_installed=True,
+            plugin_tiiny_integration=False,
+            plugin_image_gen_tiiny=False,
+            gateway_installed=False,
+            previous_status='INTERRUPTED',
+        )
+        self.assertFalse(interrupted['install']['enabled'])
+        self.assertFalse(interrupted['update']['enabled'])
+        self.assertTrue(interrupted['repair']['enabled'])
+        self.assertTrue(interrupted['uninstall']['enabled'])
+
+        # 4. Hermes only (no Tiiny add-on yet) -> Install Tiiny Add-on + Repair + Full Uninstall enabled; Update & Integration-only Uninstall disabled
+        hermes_only = engine.compute_available_actions(
+            hermes_installed=True,
+            plugin_tiiny_integration=False,
+            plugin_image_gen_tiiny=False,
+            gateway_installed=False,
+            previous_status='IDLE',
+        )
+        self.assertTrue(hermes_only['install']['enabled'])
+        self.assertIn('Hermes Detected', hermes_only['install']['label'])
+        self.assertFalse(hermes_only['update']['enabled'])
+        self.assertTrue(hermes_only['uninstall']['enabled'])
+        self.assertFalse(hermes_only['uninstall']['integration_only_enabled'])
+        self.assertTrue(hermes_only['uninstall']['full_with_hermes_enabled'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

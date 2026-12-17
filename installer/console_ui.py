@@ -337,18 +337,34 @@ def run_console_wizard(
             if non_interactive:
                 mode = rec
             else:
+                avail = snap.get('available_actions') or {}
+                all_opts = [
+                    ('install', (avail.get('install') or {}).get('label') or 'Fresh Install'),
+                    ('update', 'Update All Components'),
+                    ('repair', 'Repair / Reinstall / Resume'),
+                    ('uninstall', 'Uninstall (Integration Only OR Full + Hermes)'),
+                ]
+                active_opts = [(m, lbl) for m, lbl in all_opts if (avail.get(m) or {}).get('enabled', True)]
+                if not active_opts:
+                    active_opts = [('install', 'Fresh Install')]
+
                 print('\nSelect Operation:')
-                opts = [('1', 'install', 'Fresh Install'), ('2', 'update', 'Update All Components'), ('3', 'repair', 'Repair / Reinstall / Resume'), ('4', 'uninstall', 'Uninstall (Integration Only OR Full + Hermes)')]
-                default_num = next((k for k, m, _ in opts if m == rec), '1')
-                for k, m, label in opts:
+                numbered: list[tuple[str, str, str]] = []
+                for idx, (m, lbl) in enumerate(active_opts, start=1):
+                    k = str(idx)
+                    numbered.append((k, m, lbl))
                     badge = f' {C_GREEN}(Recommended){C_RESET}' if m == rec else ''
-                    print(f'  {C_BOLD}[{k}]{C_RESET} {label}{badge}')
-                print(f'  {C_BOLD}[5]{C_RESET} Exit')
-                picked = _ask('Choose operation (1-5)', default=default_num)
-                if picked == '5':
+                    print(f'  {C_BOLD}[{k}]{C_RESET} {lbl}{badge}')
+                exit_num = str(len(numbered) + 1)
+                print(f'  {C_BOLD}[{exit_num}]{C_RESET} Exit')
+                if len(active_opts) == 1 and active_opts[0][0] == 'install':
+                    _info('Update, Repair, and Uninstall will appear automatically once installed.')
+                default_num = next((k for k, m, _ in numbered if m == rec), '1')
+                picked = _ask(f'Choose operation (1-{exit_num})', default=default_num)
+                if picked == exit_num:
                     print('Exited without changes.')
                     return 0
-                mode = next((m for k, m, _ in opts if k == picked), rec)
+                mode = next((m for k, m, _ in numbered if k == picked), rec)
 
         remove_profiles = False
         uninstall_scope = 'integration_only'

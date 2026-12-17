@@ -105,6 +105,61 @@ def check_linger_enabled() -> bool | None:
         return None
 
 
+def compute_available_actions(
+    *,
+    hermes_installed: bool,
+    plugin_tiiny_integration: bool,
+    plugin_image_gen_tiiny: bool,
+    gateway_installed: bool,
+    previous_status: str,
+) -> dict[str, dict[str, Any]]:
+    """Compute logically valid installer actions and disabled reasons from detected host state."""
+    interrupted = previous_status in ('INTERRUPTED', 'FAILED')
+    integration_installed = plugin_tiiny_integration or plugin_image_gen_tiiny or gateway_installed
+    anything_installed = hermes_installed or integration_installed
+    fully_installed = hermes_installed and plugin_tiiny_integration and plugin_image_gen_tiiny and gateway_installed
+
+    install_enabled = (not fully_installed) and (not interrupted)
+    install_label = (
+        'Install Tiiny Add-on (Hermes Detected)'
+        if (hermes_installed and not integration_installed)
+        else 'Install (Fresh Setup)'
+    )
+    if interrupted:
+        install_reason = 'Previous run was interrupted — use Repair / Resume or Uninstall.'
+    elif fully_installed:
+        install_reason = 'Already installed — use Update or Repair / Reinstall instead.'
+    else:
+        install_reason = ''
+
+    update_enabled = integration_installed and (not interrupted)
+    if interrupted:
+        update_reason = 'Finish Repair / Resume before updating.'
+    elif not integration_installed:
+        update_reason = 'Nothing installed yet — run Install first.'
+    else:
+        update_reason = ''
+
+    repair_enabled = anything_installed or interrupted
+    repair_reason = '' if repair_enabled else 'Nothing installed or interrupted yet — run Install first.'
+
+    uninstall_enabled = anything_installed or interrupted
+    uninstall_reason = '' if uninstall_enabled else 'Nothing installed to remove.'
+
+    return {
+        'install': {'enabled': install_enabled, 'label': install_label, 'reason': install_reason},
+        'update': {'enabled': update_enabled, 'label': 'Update All Components', 'reason': update_reason},
+        'repair': {'enabled': repair_enabled, 'label': 'Repair / Reinstall / Resume', 'reason': repair_reason},
+        'uninstall': {
+            'enabled': uninstall_enabled,
+            'label': 'Uninstall...',
+            'reason': uninstall_reason,
+            'integration_only_enabled': integration_installed or interrupted,
+            'full_with_hermes_enabled': anything_installed or interrupted,
+        },
+    }
+
+
 def inspect_host(journal: StateJournal) -> dict[str, Any]:
     """Read-only full host inspection used at startup by both Console & Web UI."""
     prev = journal.load()
@@ -122,10 +177,25 @@ def inspect_host(journal: StateJournal) -> dict[str, Any]:
     hhome = hermes_mgr.hermes_home()
     plugin_int = (hhome / 'plugins/tiiny-integration/plugin.yaml').is_file()
     plugin_img = (hhome / 'plugins/image_gen/tiiny/plugin.yaml').is_file()
+    gw_active = hermes_mgr.service_is_active('tiiny-gateway.service')
+    gw_installed = (
+        gw_active
+        or (Path.home() / '.local/share/hermes-tiiny-gateway/portable_gateway.py').is_file()
+        or (Path.home() / '.config/systemd/user/tiiny-gateway.service').is_file()
+    )
     gw_health = hermes_mgr.gateway_health_ok()
     linger = check_linger_enabled()
 
-    if prev.status == 'INTERRUPTED':
+    hermes_present = bool(hermes_info.get('installed')) or hhome.is_dir()
+    available_actions = compute_available_actions(
+        hermes_installed=hermes_present,
+        plugin_tiiny_integration=plugin_int,
+        plugin_image_gen_tiiny=plugin_img,
+        gateway_installed=gw_installed,
+        previous_status=prev.status,
+    )
+
+    if prev.status in ('INTERRUPTED', 'FAILED'):
         recommended = 'repair'
     elif plugin_int and hermes_info.get('installed') and tiiny_bin:
         recommended = 'update'
@@ -135,6 +205,7 @@ def inspect_host(journal: StateJournal) -> dict[str, Any]:
     return {
         'previous_state': prev.to_dict(),
         'recommended_mode': recommended,
+        'available_actions': available_actions,
         'os_tools': {
             'python3': True,
             'curl': bool(shutil.which('curl')),
@@ -156,7 +227,8 @@ def inspect_host(journal: StateJournal) -> dict[str, Any]:
             'dashboard_active': hermes_mgr.service_is_active('hermes-dashboard.service'),
         },
         'integration': {
-            'tiiny_gateway_active': hermes_mgr.service_is_active('tiiny-gateway.service'),
+            'tiiny_gateway_installed': gw_installed,
+            'tiiny_gateway_active': gw_active,
             'tiiny_gateway_health': gw_health,
             'plugin_tiiny_integration': plugin_int,
             'plugin_image_gen_tiiny': plugin_img,

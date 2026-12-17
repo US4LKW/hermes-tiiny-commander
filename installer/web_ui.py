@@ -88,11 +88,12 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     <div id="interrupted-banner" class="alert a-warn hidden"></div>
     <div id="state-grid" class="grid"></div>
     <div class="btn-row" id="mode-buttons">
-      <button class="primary" onclick="selectMode('install')">Install (Fresh Setup)</button>
-      <button onclick="selectMode('update')">Update All Components</button>
-      <button onclick="selectMode('repair')">Repair / Reinstall / Resume</button>
-      <button class="danger" onclick="selectMode('uninstall')">Uninstall...</button>
+      <button id="btn-mode-install" class="primary" onclick="selectMode('install')">Install (Fresh Setup)</button>
+      <button id="btn-mode-update" onclick="selectMode('update')">Update All Components</button>
+      <button id="btn-mode-repair" onclick="selectMode('repair')">Repair / Reinstall / Resume</button>
+      <button id="btn-mode-uninstall" class="danger" onclick="selectMode('uninstall')">Uninstall...</button>
     </div>
+    <p id="mode-hint" class="muted" style="margin-top:10px;font-size:0.86rem"></p>
   </div>
 
   <!-- SCREEN 1.5: Uninstall Scope Choice -->
@@ -112,7 +113,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
           <input type="checkbox" id="chk-rm-profiles" /> Also delete saved model profiles (<code>tiiny-model-profiles.json</code>)
         </label>
         <div class="btn-row">
-          <button class="primary" onclick="runUninstall('integration_only')">Remove Integration Only</button>
+          <button id="btn-uninstall-int" class="primary" onclick="runUninstall('integration_only')">Remove Integration Only</button>
         </div>
       </div>
       <div class="stat" style="border-color:rgba(239,68,68,.5)">
@@ -308,11 +309,55 @@ async function init() {
       ["Recommended Action", snap.recommended_mode.toUpperCase()],
     ];
     grid.innerHTML = items.map(([k, v]) => `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
+
+    // State-aware action buttons (disable unavailable actions to prevent logical confusion)
+    const actions = snap.available_actions || {};
+    const rec = snap.recommended_mode || "install";
+    const specs = [
+      ["install", "btn-mode-install", false],
+      ["update", "btn-mode-update", false],
+      ["repair", "btn-mode-repair", false],
+      ["uninstall", "btn-mode-uninstall", true],
+    ];
+    for (const [key, id, isDanger] of specs) {
+      const btn = document.getElementById(id);
+      const info = actions[key] || { enabled: true };
+      if (!btn) continue;
+      btn.disabled = !info.enabled;
+      if (info.label) btn.textContent = info.label;
+      btn.title = info.enabled ? "" : (info.reason || "Not available in current state");
+      btn.classList.remove("primary", "danger");
+      if (isDanger) {
+        btn.classList.add("danger");
+      } else if (info.enabled && key === rec) {
+        btn.classList.add("primary");
+      }
+    }
+    const hint = document.getElementById("mode-hint");
+    if (hint) {
+      if (!((actions.update && actions.update.enabled) || (actions.uninstall && actions.uninstall.enabled))) {
+        hint.textContent = "Update, Repair, and Uninstall will become available automatically once Hermes + Tiiny Commander is installed.";
+      } else if (snap.previous_state.status === "INTERRUPTED") {
+        hint.textContent = "Resume with Repair / Reinstall / Resume, or clean up with Uninstall.";
+      } else {
+        hint.textContent = "Existing installation detected — Update, Repair / Reinstall, and Uninstall are unlocked.";
+      }
+    }
+    const uIntBtn = document.getElementById("btn-uninstall-int");
+    if (uIntBtn && actions.uninstall) {
+      uIntBtn.disabled = !actions.uninstall.integration_only_enabled;
+      if (uIntBtn.disabled) uIntBtn.title = "Tiiny Commander integration is not installed.";
+    }
   } catch (e) { showErr(e.message); }
 }
 
 async function selectMode(mode) {
   clearMsg();
+  const actions = (STATE.snap && STATE.snap.available_actions) || {};
+  if (actions[mode] && !actions[mode].enabled) {
+    showErr(actions[mode].reason || "This action is not available in the current system state.");
+    return;
+  }
   STATE.mode = mode;
   if (mode === "uninstall") {
     showScreen("scr-uninstall");
