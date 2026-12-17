@@ -359,6 +359,7 @@ def execute_install_pipeline(
     uninstall_docker_engine: bool = False,
 ) -> dict[str, Any]:
     """Execute stages 3..7 (or uninstall) atomically, updating durable state.json at each boundary."""
+    hermes_mgr.reset_cancel()
     state = journal.load()
     state.mode = mode
     state.status = 'RUNNING'

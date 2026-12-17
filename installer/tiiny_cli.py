@@ -60,6 +60,7 @@ def _run_cmd(
     p = subprocess.run(
         argv,
         input=input_text,
+        stdin=subprocess.DEVNULL if input_text is None else None,
         capture_output=True,
         text=True,
         timeout=timeout_s,

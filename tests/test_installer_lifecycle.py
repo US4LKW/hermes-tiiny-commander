@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 import urllib.error
@@ -686,11 +687,24 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertTrue(any('[demo] line two' in ln for ln in lines))
         self.assertFalse(any('\x1b' in ln for ln in lines))
 
-        # 2. Web UI has scrollable models viewport + animated progress bar + elapsed timer
+        # 2. Web UI has scrollable models viewport + animated progress bar + elapsed timer + real Cancel button
         self.assertIn('class="models-scroll"', web_ui._INDEX_HTML)
         self.assertIn('id="progress-bar"', web_ui._INDEX_HTML)
         self.assertIn('id="progress-elapsed"', web_ui._INDEX_HTML)
         self.assertIn('id="progress-banner"', web_ui._INDEX_HTML)
+        self.assertIn('id="btn-cancel-job"', web_ui._INDEX_HTML)
+        self.assertIn('/api/cancel', web_ui._INDEX_HTML)
+
+        # 3. Real cancellation interrupts a running streaming subprocess promptly
+        hermes_mgr.reset_cancel()
+        def trigger_cancel():
+            time.sleep(0.3)
+            hermes_mgr.request_cancel()
+        t = threading.Thread(target=trigger_cancel, daemon=True)
+        t.start()
+        with self.assertRaises(KeyboardInterrupt):
+            hermes_mgr._run_streaming([sys.executable, '-c', 'import time; time.sleep(30)'], lambda _m: None, timeout_s=10.0)
+        hermes_mgr.reset_cancel()
 
 
 if __name__ == '__main__':

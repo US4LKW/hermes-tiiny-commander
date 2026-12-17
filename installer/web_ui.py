@@ -20,7 +20,7 @@ import time
 from typing import Any
 import urllib.parse
 
-from . import docker_mgr, engine, tiiny_cli
+from . import docker_mgr, engine, hermes_mgr, tiiny_cli
 from .net_utils import build_service_urls, is_valid_ipv4, pick_free_port
 
 _INDEX_HTML = r"""<!DOCTYPE html>
@@ -93,7 +93,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
   .a-err { background: rgba(239,68,68,.12); border: 1px solid rgba(239,68,68,.4); color: #fecaca; }
   .a-ok { background: rgba(34,197,94,.12); border: 1px solid rgba(34,197,94,.4); color: #bbf7d0; }
   pre { background: #070b14; border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow-x: auto; font-size: 0.83rem; line-height: 1.45; white-space: pre-wrap; }
-  .logbox { max-height: 300px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .logbox { max-height: 26vh; min-height: 120px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   .step { display: flex; justify-content: space-between; align-items: center; padding: 8px 10px; border-bottom: 1px solid #1c2740; font-size: 0.9rem; }
   .step:last-child { border-bottom: none; }
   .model-row { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; border-bottom: 1px solid #1c2740; font-family: ui-monospace, monospace; font-size: 0.84rem; }
@@ -319,7 +319,10 @@ tiiny status   # confirm Connected: True and Activated: True</pre>
       <span id="progress-banner-text">Starting operation... Live output streams below.</span>
     </div>
     <div id="steps-list"></div>
-    <h2 style="margin-top:16px">Live Output</h2>
+    <div id="progress-actions" class="btn-row">
+      <button id="btn-cancel-job" class="danger" onclick="cancelActiveJob()">Cancel Operation</button>
+    </div>
+    <h2 style="margin-top:14px">Live Output</h2>
     <pre id="live-log" class="logbox"></pre>
   </div>
 
@@ -782,6 +785,15 @@ function _fmtElapsed(ms) {
   return `${m}:${s}`;
 }
 
+async function cancelActiveJob() {
+  const cBtn = document.getElementById("btn-cancel-job");
+  if (cBtn) { cBtn.disabled = true; cBtn.textContent = "Cancelling..."; }
+  try {
+    await api("/api/cancel", {});
+    showOk("Cancellation requested — stopping active step cleanly...");
+  } catch (e) { showErr(e.message); }
+}
+
 async function startPipeline(removeProfiles = false, uninstallScope = "integration_only", cleanupSandbox = false, uninstallDocker = false) {
   clearMsg();
   showScreen("scr-progress");
@@ -790,9 +802,13 @@ async function startPipeline(removeProfiles = false, uninstallScope = "integrati
   const banner = document.getElementById("progress-banner");
   const bText = document.getElementById("progress-banner-text");
   const elEl = document.getElementById("progress-elapsed");
+  const actRow = document.getElementById("progress-actions");
   if (bar) { bar.className = "pbar-fill active"; bar.style.width = "10%"; }
   if (banner) banner.classList.remove("hidden");
   if (bText) bText.textContent = `Starting ${STATE.mode.toUpperCase()}... Live progress and logs stream below.`;
+  if (actRow) {
+    actRow.innerHTML = `<button id="btn-cancel-job" class="danger" onclick="cancelActiveJob()">Cancel Operation</button>`;
+  }
   JOB_STARTED_MS = Date.now();
   if (ELAPSED_TIMER) clearInterval(ELAPSED_TIMER);
   if (elEl) elEl.textContent = "Elapsed: 00:00";
@@ -858,28 +874,30 @@ async function pollJob() {
       clearInterval(POLL_TIMER);
       if (ELAPSED_TIMER) clearInterval(ELAPSED_TIMER);
       if (banner) banner.classList.add("hidden");
+      const actRow = document.getElementById("progress-actions");
       if (j.error) {
         if (bar) { bar.className = "pbar-fill err"; bar.style.width = "100%"; }
-        showErr("Operation failed: " + j.error + " — You can retry with Repair or return to Overview.");
-        document.getElementById("steps-list").innerHTML += `
-          <div class="btn-row">
+        showErr("Operation stopped: " + j.error + " — You can retry with Repair, go Back to Overview (to Uninstall or Inspect), or Stop.");
+        if (actRow) {
+          actRow.innerHTML = `
             <button class="primary" onclick="STATE.mode='repair'; startPipeline()">Retry / Repair Now</button>
             <button onclick="backToOverview()">Back to Overview</button>
-            <button onclick="finishAndStop('Stopped after error. Re-run the installer to resume.')">Stop Installer</button>
-          </div>`;
+            <button onclick="finishAndStop('Stopped after interruption/error. Re-run the installer anytime to resume or uninstall.')">Stop Installer</button>`;
+        }
       } else if (j.mode === "uninstall") {
         if (bar) { bar.className = "pbar-fill done"; bar.style.width = "100%"; }
         const msg = (j.result && j.result.uninstall_scope === "full_with_hermes")
           ? "Full removal complete: hermes-tiiny-commander and Hermes Agent were removed. Official Tiiny CLI was preserved."
           : "Uninstalled hermes-tiiny-commander integration cleanly. Hermes Agent, chats, and official Tiiny CLI were preserved.";
         showOk(msg);
-        document.getElementById("steps-list").innerHTML += `
-          <div class="btn-row">
+        if (actRow) {
+          actRow.innerHTML = `
             <button onclick="backToOverview()">Back to Overview</button>
-            <button class="success" onclick="finishAndStop('${msg}')">Finish &amp; Stop Installer</button>
-          </div>`;
+            <button class="success" onclick="finishAndStop('${msg}')">Finish &amp; Stop Installer</button>`;
+        }
       } else {
         if (bar) { bar.className = "pbar-fill done"; bar.style.width = "100%"; }
+        if (actRow) actRow.innerHTML = "";
         showFinal(j.result);
       }
     }
@@ -1134,6 +1152,10 @@ def make_web_handler(session: WebInstallerSession) -> type[BaseHTTPRequestHandle
                     self._json(200, inv)
                 elif path == '/api/docker/install':
                     session.start_docker_install_job()
+                    self._json(200, {'ok': True})
+                elif path == '/api/cancel':
+                    hermes_mgr.request_cancel()
+                    session.append_log('Cancellation requested by user via Web UI.')
                     self._json(200, {'ok': True})
                 elif path == '/api/run':
                     session.start_job(

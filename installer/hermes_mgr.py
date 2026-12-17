@@ -9,7 +9,9 @@ import re
 import secrets
 import select
 import shutil
+import signal
 import subprocess
+import threading
 import time
 from typing import Any, Callable
 import urllib.request
@@ -19,6 +21,34 @@ from . import docker_mgr
 OFFICIAL_HERMES_INSTALL_CMD = 'curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --skip-setup'
 
 LogFn = Callable[[str], None]
+
+CANCEL_EVENT = threading.Event()
+_PROC_LOCK = threading.Lock()
+_ACTIVE_PROCS: set[subprocess.Popen[Any]] = set()
+
+
+def reset_cancel() -> None:
+    CANCEL_EVENT.clear()
+
+
+def request_cancel() -> None:
+    """Signal active install/update/uninstall subprocesses to terminate cleanly."""
+    CANCEL_EVENT.set()
+    with _PROC_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    for proc in procs:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+
+def _check_cancelled() -> None:
+    if CANCEL_EVENT.is_set():
+        raise KeyboardInterrupt('Cancelled by user')
 
 
 def hermes_home() -> Path:
@@ -35,12 +65,22 @@ def find_hermes_binary() -> str | None:
     return None
 
 
-def _run(argv: list[str], *, timeout_s: float = 300.0) -> tuple[int, str, str]:
+def _run(argv: list[str], *, timeout_s: float = 300.0, env_extra: dict[str, str] | None = None) -> tuple[int, str, str]:
+    _check_cancelled()
     env = dict(os.environ)
     home = str(Path.home())
     env['PATH'] = f'{home}/.local/tiiny/bin:{home}/.local/bin:{home}/.tiiny/bin:/usr/local/bin:' + env.get('PATH', '')
     env['HERMES_HOME'] = str(hermes_home())
-    p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, env=env)
+    if env_extra:
+        env.update(env_extra)
+    p = subprocess.run(
+        argv,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        env=env,
+    )
     return p.returncode, p.stdout or '', p.stderr or ''
 
 
@@ -73,22 +113,30 @@ def _run_streaming(
     prefix: str = '',
     timeout_s: float = 900.0,
     heartbeat_s: float = 15.0,
+    env_extra: dict[str, str] | None = None,
 ) -> tuple[int, str]:
-    """Run a long command and stream stdout/stderr line-by-line in real time to `log`."""
+    """Run a long command non-interactively (stdin=DEVNULL) and stream output line-by-line to `log`."""
+    _check_cancelled()
     env = dict(os.environ)
     home = str(Path.home())
     env['PATH'] = f'{home}/.local/tiiny/bin:{home}/.local/bin:{home}/.tiiny/bin:/usr/local/bin:' + env.get('PATH', '')
     env['HERMES_HOME'] = str(hermes_home())
     env.setdefault('PYTHONUNBUFFERED', '1')
+    if env_extra:
+        env.update(env_extra)
 
     proc = subprocess.Popen(
         argv,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
         env=env,
+        start_new_session=True,
     )
+    with _PROC_LOCK:
+        _ACTIVE_PROCS.add(proc)
     assert proc.stdout is not None
     fd = proc.stdout.fileno()
     os.set_blocking(fd, False)
@@ -101,12 +149,29 @@ def _run_streaming(
 
     try:
         while True:
+            if CANCEL_EVENT.is_set():
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except Exception:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except Exception:
+                        proc.kill()
+                raise KeyboardInterrupt('Cancelled by user')
+
             now = time.monotonic()
             if (now - start) > timeout_s:
-                proc.kill()
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    proc.kill()
                 raise subprocess.TimeoutExpired(argv, timeout_s)
 
-            ready, _, _ = select.select([fd], [], [], 1.0)
+            ready, _, _ = select.select([fd], [], [], 0.5)
             if ready:
                 try:
                     chunk = os.read(fd, 8192).decode('utf-8', errors='replace')
@@ -115,7 +180,6 @@ def _run_streaming(
                 if chunk:
                     buf += chunk
                     while '\n' in buf or '\r' in buf:
-                        # Split on first newline or carriage return
                         idx_n = buf.find('\n')
                         idx_r = buf.find('\r')
                         if idx_n == -1:
@@ -135,7 +199,6 @@ def _run_streaming(
                     break
             else:
                 if proc.poll() is not None:
-                    # Drain any remaining bytes
                     try:
                         rem = os.read(fd, 65536).decode('utf-8', errors='replace')
                         buf += rem
@@ -152,8 +215,11 @@ def _run_streaming(
                 collected.append(clean)
                 log(f'{pfx}{clean}')
         rc = proc.wait(timeout=10.0)
+        _check_cancelled()
         return rc, '\n'.join(collected)
     finally:
+        with _PROC_LOCK:
+            _ACTIVE_PROCS.discard(proc)
         try:
             proc.stdout.close()
         except Exception:
@@ -201,13 +267,25 @@ def service_is_active(unit: str) -> bool:
     return rc == 0 and out.strip() == 'active'
 
 
+def _ensure_dashboard_session_token(hhome: Path) -> None:
+    """Provision a 0600 HERMES_DASHBOARD_SESSION_TOKEN in ~/.hermes/.env if missing (required by Hermes v1.0.6+ for 0.0.0.0 bind)."""
+    env_path = hhome / '.env'
+    if env_path.is_file():
+        for line in env_path.read_text(encoding='utf-8', errors='ignore').splitlines():
+            if line.startswith('HERMES_DASHBOARD_SESSION_TOKEN=') and line.split('=', 1)[1].strip():
+                return
+    _upsert_env_file(env_path, {'HERMES_DASHBOARD_SESSION_TOKEN': secrets.token_hex(24)})
+
+
 def _ensure_fallback_dashboard_unit(binary: str, log: LogFn) -> None:
-    """Create a clean user systemd unit for Hermes Dashboard (:9119) if Hermes CLI did not install one."""
+    """Create a clean user systemd unit for Hermes Dashboard (:9119) if not already installed."""
     unit_dir = Path.home() / '.config/systemd/user'
     unit_dir.mkdir(parents=True, exist_ok=True)
     unit_path = unit_dir / 'hermes-dashboard.service'
     if unit_path.is_file():
         return
+    hhome = hermes_home()
+    _ensure_dashboard_session_token(hhome)
     # Inspect `hermes dashboard --help` to pass only supported flags
     _, hout, herr = _run([binary, 'dashboard', '--help'], timeout_s=15.0)
     htext = (hout + '\n' + herr).lower()
@@ -220,9 +298,10 @@ def _ensure_fallback_dashboard_unit(binary: str, log: LogFn) -> None:
         args.append('--no-open')
     elif '--no-browser' in htext:
         args.append('--no-browser')
+    if '--skip-build' in htext:
+        args.append('--skip-build')
 
     exec_cmd = ' '.join(args)
-    hhome = hermes_home()
     unit_body = f"""[Unit]
 Description=Hermes Agent Web Dashboard (Tiiny Lab UI)
 After=network-online.target
@@ -231,6 +310,7 @@ After=network-online.target
 Type=simple
 ExecStart={exec_cmd}
 Environment=HERMES_HOME={hhome}
+EnvironmentFile=-{hhome}/.env
 Restart=on-failure
 RestartSec=3
 
@@ -241,28 +321,43 @@ WantedBy=default.target
     tmp.write_text(unit_body, encoding='utf-8')
     os.chmod(tmp, 0o644)
     os.replace(tmp, unit_path)
-    log(f'Created fallback user unit `hermes-dashboard.service` ({exec_cmd}) so Tiiny Lab (:9119/tiiny) is ready.')
+    log(f'Created user systemd unit `hermes-dashboard.service` ({exec_cmd}) so Tiiny Lab (:9119/tiiny) is ready.')
 
 
 def ensure_hermes_webapp_and_dashboard(binary: str, log: LogFn) -> dict[str, Any]:
-    """Ensure Hermes Gateway (WebApp :9120), Web Dashboard (:9119), and TUI are ready."""
+    """Ensure Hermes Gateway (WebApp :9120), Web Dashboard (:9119), and TUI are ready (strictly non-interactive)."""
     results: dict[str, Any] = {}
-    for svc, install_cmd in (
-        ('hermes-gateway.service', [binary, 'gateway', 'install']),
-        ('hermes-dashboard.service', [binary, 'dashboard', 'install']),
-    ):
-        if not service_is_active(svc):
-            log(f'Enabling/starting `{svc}`...')
-            rc, _, _ = _systemctl_user(['enable', '--now', svc])
-            if rc != 0:
-                log(f'  Installing systemd user service for `{svc}` via Hermes CLI...')
-                _run(install_cmd, timeout_s=120.0)
-                if svc == 'hermes-dashboard.service':
-                    _ensure_fallback_dashboard_unit(binary, log)
-                _systemctl_user(['daemon-reload'])
-                _systemctl_user(['enable', '--now', svc])
-        results[svc] = 'active' if service_is_active(svc) else 'inactive'
-        log(f'  {svc}: {results[svc]}')
+
+    # 1. Hermes Gateway (WebApp :9120) — pass --start-now --start-on-login so it NEVER prompts interactively!
+    if not service_is_active('hermes-gateway.service'):
+        log('Enabling/starting `hermes-gateway.service`...')
+        rc, _, _ = _systemctl_user(['enable', '--now', 'hermes-gateway.service'])
+        if rc != 0:
+            log('  Installing `hermes-gateway.service` via `hermes gateway install --start-now --start-on-login`...')
+            _run_streaming(
+                [binary, 'gateway', 'install', '--start-now', '--start-on-login'],
+                log,
+                prefix='hermes-gateway',
+                timeout_s=120.0,
+                env_extra={
+                    'HERMES_GATEWAY_INSTALL_START_NOW': '1',
+                    'HERMES_GATEWAY_INSTALL_START_ON_LOGIN': '1',
+                },
+            )
+            _systemctl_user(['daemon-reload'])
+            _systemctl_user(['enable', '--now', 'hermes-gateway.service'])
+    results['hermes-gateway.service'] = 'active' if service_is_active('hermes-gateway.service') else 'inactive'
+    log(f'  hermes-gateway.service: {results["hermes-gateway.service"]}')
+
+    # 2. Hermes Web Dashboard (:9119, hosts Tiiny Lab UI)
+    if not service_is_active('hermes-dashboard.service'):
+        log('Enabling/starting `hermes-dashboard.service` (Tiiny Lab control panel on :9119)...')
+        _ensure_fallback_dashboard_unit(binary, log)
+        _systemctl_user(['daemon-reload'])
+        _systemctl_user(['enable', '--now', 'hermes-dashboard.service'])
+        time.sleep(2.0)
+    results['hermes-dashboard.service'] = 'active' if service_is_active('hermes-dashboard.service') else 'inactive'
+    log(f'  hermes-dashboard.service: {results["hermes-dashboard.service"]}')
     return results
 
 
