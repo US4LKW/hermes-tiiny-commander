@@ -354,7 +354,7 @@ tiiny status   # confirm Connected: True and Activated: True</pre>
 
 <script>
 const TOKEN = new URLSearchParams(window.location.search).get("token") || "";
-let STATE = { mode: "install", device_ip: null, snap: null, lastLogs: [] };
+let STATE = { mode: "install", device_ip: null, snap: null, lastLogs: [], lastCard: null };
 let POLL_TIMER = null;
 
 function api(path, body) {
@@ -959,6 +959,7 @@ async function pollJob() {
 function showFinal(result) {
   showScreen("scr-done");
   const card = result.reference_card;
+  STATE.lastCard = card;
   document.getElementById("ref-card").textContent = card.text;
   document.getElementById("final-links").innerHTML = `
     <div class="stat">
@@ -977,6 +978,46 @@ async function finishAndStop(msg) {
   try {
     await api("/api/finish", { message: msg });
   } catch (_) {}
+  const card = STATE.lastCard;
+  if (card) {
+    document.body.innerHTML = `
+      <div class="wrap">
+        <div id="global-err" class="alert a-err hidden"></div>
+        <div id="global-ok" class="alert a-ok hidden"></div>
+        <div class="card">
+          <h2>Installer Stopped Cleanly — Your Services Are Running</h2>
+          <p style="color:#bbf7d0;margin-top:4px">${msg}</p>
+          <div class="grid" style="margin:12px 0">
+            <div class="stat">
+              <div class="k">Hermes WebApp (Chat &amp; Agents)</div>
+              <div class="v"><a href="${card.webapp.hostname_url}" target="_blank">${card.webapp.hostname_url}</a><br/>
+              <a href="${card.webapp.ip_url}" target="_blank">${card.webapp.ip_url}</a></div>
+            </div>
+            <div class="stat">
+              <div class="k">Tiiny Lab (Model Parameters &amp; NPU Mode)</div>
+              <div class="v"><a href="${card.tiiny_lab.hostname_url}" target="_blank">${card.tiiny_lab.hostname_url}</a><br/>
+              <a href="${card.tiiny_lab.ip_url}" target="_blank">${card.tiiny_lab.ip_url}</a></div>
+            </div>
+            <div class="stat">
+              <div class="k">Hermes TUI &amp; LAN Sign-In</div>
+              <div class="v" style="font-size:0.86rem;font-weight:400">
+                TUI: <code>hermes</code><br/>
+                LAN login: <code>hermes dashboard password</code>
+              </div>
+            </div>
+          </div>
+          <pre id="ref-card" class="refbox"></pre>
+          <div class="btn-row">
+            <button onclick="copyEl('ref-card', 'Reference Card')">Copy Reference Card</button>
+            <button onclick="copyInstallLog()">Copy Install Log</button>
+            <button class="primary" onclick="copyReferenceAndLog()">Copy Reference + Log</button>
+          </div>
+          <p style="color:var(--muted);font-size:0.86rem;margin-top:10px">The temporary installer server has stopped. Keep these links or close this tab anytime.</p>
+        </div>
+      </div>`;
+    document.getElementById("ref-card").textContent = card.text;
+    return;
+  }
   document.body.innerHTML = `<div class="wrap"><div class="card"><h2>Installer Stopped Cleanly</h2><p>${msg}</p><p style="color:var(--muted)">You can safely close this browser tab.</p></div></div>`;
 }
 
@@ -1384,7 +1425,13 @@ def run_web_wizard(release_root: Path, journal: engine.StateJournal, *, preferre
 
     st = journal.load()
     if st.status == 'COMMITTED_COMPLETE':
-        print('[OK] Installation is already complete and active — web installer stopped cleanly.')
+        wa = build_service_urls(9120)
+        tl = build_service_urls(9119, path='/tiiny')
+        print('\n[OK] Installation is complete and active — web installer stopped cleanly.')
+        print(f'  Hermes WebApp : {_osc8_link(wa["hostname_url"])}  |  {_osc8_link(wa["ip_url"])}')
+        print(f'  Tiiny Lab UI  : {_osc8_link(tl["hostname_url"])}  |  {_osc8_link(tl["ip_url"])}')
+        print('  Hermes TUI    : hermes')
+        print('  LAN sign-in   : hermes dashboard password  (if browser prompts for login)\n')
         return 0
     if st.status == 'UNINSTALLED':
         print('[OK] Uninstallation complete — web installer stopped cleanly.')

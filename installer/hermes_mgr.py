@@ -327,6 +327,16 @@ WantedBy=default.target
 def ensure_hermes_webapp_and_dashboard(binary: str, log: LogFn) -> dict[str, Any]:
     """Ensure Hermes Gateway (WebApp :9120), Web Dashboard (:9119), and TUI are ready (strictly non-interactive)."""
     results: dict[str, Any] = {}
+    hhome = hermes_home()
+    _ensure_dashboard_session_token(hhome)
+
+    # 0. Build Hermes WebApp bundle (:9120) if missing so `hermes-gateway.service` can serve WebApp immediately
+    webapp_dist = hhome / 'hermes-agent/apps/desktop/dist-webapp'
+    if (hhome / 'hermes-agent').is_dir() and not webapp_dist.is_dir():
+        log('Building Hermes WebApp renderer bundle (`hermes webapp --build-only`, first time only)...')
+        wrc, _ = _run_streaming([binary, 'webapp', '--build-only'], log, prefix='hermes-webapp', timeout_s=600.0)
+        if wrc != 0:
+            log(f'  Note: `hermes webapp --build-only` exited with code {wrc}; you can run `hermes webapp` later if needed.')
 
     # 1. Hermes Gateway (WebApp :9120) — pass --start-now --start-on-login so it NEVER prompts interactively!
     if not service_is_active('hermes-gateway.service'):
@@ -659,6 +669,12 @@ try:
     ig['provider'] = 'tiiny'
     ig.setdefault('model', 'auto')
     data['image_gen'] = ig
+
+    webapp = data.get('webapp') if isinstance(data.get('webapp'), dict) else {}
+    webapp.setdefault('enabled', True)
+    webapp.setdefault('host', '0.0.0.0')
+    webapp.setdefault('port', 9120)
+    data['webapp'] = webapp
 
     plugins = data.get('plugins') if isinstance(data.get('plugins'), dict) else {}
     enabled = list(plugins.get('enabled') or [])
