@@ -538,11 +538,18 @@ def run_console_wizard(
             return 0
 
         # Stage 8: Final Reference Card & Explicit Finish Confirmation
+        from . import web_ui
         card = result['reference_card']
+        wa = card['webapp']
+        tl = card['tiiny_lab']
         print('\n' + card['text'] + '\n')
+        print(f'  {C_BOLD}Quick Clickable Links (Ctrl+Click):{C_RESET}')
+        print(f'    Hermes WebApp : {web_ui._osc8_link(wa["hostname_url"])}  |  {web_ui._osc8_link(wa["ip_url"])}')
+        print(f'    Tiiny Lab UI  : {web_ui._osc8_link(tl["hostname_url"])}  |  {web_ui._osc8_link(tl["ip_url"])}')
+        print(f'    Hermes TUI    : {C_CYAN}hermes{C_RESET}')
+        print(f'    LAN sign-in   : {C_CYAN}hermes dashboard password{C_RESET}  (if browser prompts for login)\n')
         _ok('Installation is COMPLETE and COMMITTED. All services are verified and active.')
         if not non_interactive:
-            from . import web_ui
             while True:
                 try:
                     done_in = input(
