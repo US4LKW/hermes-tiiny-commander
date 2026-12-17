@@ -706,6 +706,11 @@ class UniversalInstallerTests(unittest.TestCase):
             hermes_mgr._run_streaming([sys.executable, '-c', 'import time; time.sleep(30)'], lambda _m: None, timeout_s=10.0)
         hermes_mgr.reset_cancel()
 
+        # 4. install.sh must NOT use `exec` so bash EXIT trap always deletes /tmp/hermes-tiiny-release.*
+        sh_src = (RELEASE_ROOT / 'install.sh').read_text(encoding='utf-8')
+        self.assertIn("trap 'rm -rf \"$CLEANUP_DIR\"' EXIT", sh_src)
+        self.assertNotIn('exec env PYTHONPATH=', sh_src)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

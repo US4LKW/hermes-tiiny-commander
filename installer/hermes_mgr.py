@@ -634,6 +634,13 @@ try:
         bak = cfg_path.with_name(f'config.yaml.bak-installer-{time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())}')
         shutil.copy2(cfg_path, bak)
         os.chmod(bak, 0o600)
+        # Keep only the 3 most recent installer backups so repeated updates/repairs never accumulate clutter
+        baks = sorted(cfg_path.parent.glob('config.yaml.bak-installer-*'))
+        for stale in baks[:-3]:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
         loaded = yaml.safe_load(cfg_path.read_text(encoding='utf-8'))
         if isinstance(loaded, dict):
             data = loaded

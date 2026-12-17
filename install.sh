@@ -85,9 +85,16 @@ if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "/run/user/${CURRENT_UID}/bus"
 fi
 
 # Reattach stdin to /dev/tty when launched via `curl ... | bash` so interactive menus and
-# masked password prompts work smoothly without EOFError.
+# masked prompts work smoothly without EOFError.
+# IMPORTANT: Do NOT use `exec` here — keeping bash as parent ensures the `EXIT` trap
+# ALWAYS removes `$CLEANUP_DIR` (/tmp/hermes-tiiny-release.*) on exit, error, or Ctrl+C!
+set +e
 if [ ! -t 0 ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
-  exec env PYTHONPATH="$WORK_ROOT" python3 -B -m installer "$@" </dev/tty
+  env PYTHONPATH="$WORK_ROOT" python3 -B -m installer "$@" </dev/tty
+  RC=$?
 else
-  exec env PYTHONPATH="$WORK_ROOT" python3 -B -m installer "$@"
+  env PYTHONPATH="$WORK_ROOT" python3 -B -m installer "$@"
+  RC=$?
 fi
+set -e
+exit "$RC"
