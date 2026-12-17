@@ -180,17 +180,38 @@ _INDEX_HTML = r"""<!DOCTYPE html>
         <strong>Official Tiiny CLI is not installed.</strong> It is a mandatory component for device discovery,
         TiinyOS authentication, and automatic connection recovery.
       </div>
-      <p><strong>Recommended:</strong> Install &amp; sign into Tiiny CLI manually in your terminal first, then re-run <code>./install.sh</code>:</p>
+      <p><strong>Option 1 (Recommended):</strong> Install official Tiiny CLI, activate your device (in <strong>TiinyOS</strong> or via <code>tiiny init</code> if not activated yet), and sign in manually in your terminal first, then re-run the installer:</p>
       <pre id="manual-tiiny-cmds">curl -fsSL "https://tiiny-cli.tiiny.cloud/install-linux.sh" | bash
 source ~/.profile
 tiiny scan    # or: tiiny connect &lt;DEVICE_IP&gt;  (TiinyOS -&gt; Settings -&gt; Network)
+# If your Tiiny device is NOT activated yet, activate it in TiinyOS OR run:
+tiiny init
 tiiny login
-tiiny status</pre>
+tiiny status  # confirm Connected: True and Activated: True</pre>
+      <div class="alert a-ok" style="margin-top:10px">
+        <strong>Option 2 (Continue here):</strong> Official Tiiny CLI will be installed automatically. For first-time connection, <code>tiiny login</code> will ask for your exact <strong>TiinyOS username &amp; password safely inside the launching terminal</strong> (passwords are NEVER sent through your browser).<br/>
+        <strong>Activation check:</strong> If your Tiiny device has NOT been activated yet (<code>Activated: False</code>), installation will stop cleanly and ask you to activate it via <strong>TiinyOS</strong> or <code>tiiny init</code> first, then re-run this installer.
+      </div>
       <div class="btn-row">
         <button onclick="copyEl('manual-tiiny-cmds')">Copy Manual Commands</button>
-        <button onclick="finishAndStop('Stopped so you can install Tiiny CLI manually first.')">Stop Installer Now (Recommended)</button>
-        <button class="primary" onclick="installTiinyCliHere()">Continue Here — Install Tiiny CLI &amp; Enroll Now</button>
+        <button onclick="finishAndStop('Stopped so you can install, activate, and sign into Tiiny CLI manually first.')">Stop Installer Now (Recommended)</button>
+        <button class="primary" onclick="installTiinyCliHere()">Continue Here — Install Tiiny CLI</button>
         <button onclick="backToOverview()">Back</button>
+      </div>
+    </div>
+
+    <div id="tiiny-unactivated-box" class="hidden">
+      <div class="alert a-err">
+        <strong>Installation Stopped — Tiiny Device Is Not Activated Yet (<code>Activated: False</code>).</strong><br/>
+        Your Tiiny Pocket Lab must be activated before Hermes + Tiiny Commander can be installed.
+      </div>
+      <p>Activate your device using <strong>TiinyOS</strong> (on-device initial setup) OR manually via <strong>Tiiny CLI</strong> in your terminal, then re-run this installer:</p>
+      <pre id="activate-tiiny-cmds">tiiny init
+tiiny login
+tiiny status   # confirm Connected: True and Activated: True</pre>
+      <div class="btn-row">
+        <button onclick="copyEl('activate-tiiny-cmds')">Copy Activation Commands</button>
+        <button class="primary" onclick="finishAndStop('Stopped: Tiiny device is not activated yet. Activate via TiinyOS or `tiiny init`, then re-run the installer.')">Stop Installer</button>
       </div>
     </div>
 
@@ -214,30 +235,24 @@ tiiny status</pre>
         <pre id="net-trouble-cmds"></pre>
         <div class="btn-row">
           <button onclick="copyEl('net-trouble-cmds')">Copy Commands</button>
-          <button onclick="finishAndStop('Stopped for network troubleshooting. Re-run ./install.sh once tiiny status shows READY.')">Stop Installer</button>
+          <button onclick="finishAndStop('Stopped for network troubleshooting. Re-run the installer once tiiny status shows Connected: True and Activated: True.')">Stop Installer</button>
         </div>
       </div>
     </div>
 
     <div id="tiiny-login-box" class="hidden">
       <div class="alert a-warn">
-        <strong>TiinyOS Authentication Required:</strong> Enter the <strong>exact username and password</strong> you use to sign into TiinyOS
-        (confirmed twice to prevent typos). Credentials are passed in memory directly to <code>tiiny login</code> and are never saved or logged.
+        <strong>TiinyOS Sign-In Required (in Launching Terminal):</strong> For security and full CLI compatibility,
+        passwords are <strong>NEVER</strong> entered in the browser or transmitted over HTTP.<br/>
+        Click below to run official <code>tiiny login</code> directly inside the terminal where you launched this installer,
+        and enter your exact <strong>TiinyOS username and password</strong> there.<br/>
+        <em>Note: If your device is not activated yet (<code>Activated: False</code>), installation will stop and guide you to activate it first.</em>
       </div>
-      <div class="grid">
-        <div>
-          <label>TiinyOS Username / Login <input type="text" id="inp-u1" autocomplete="username" /></label>
-          <label>Confirm TiinyOS Username <input type="text" id="inp-u2" autocomplete="username" /></label>
-        </div>
-        <div>
-          <label>TiinyOS Password <input type="password" id="inp-p1" autocomplete="current-password" /></label>
-          <label>Confirm TiinyOS Password <input type="password" id="inp-p2" autocomplete="current-password" /></label>
-        </div>
-      </div>
+      <div id="tiiny-login-status" class="muted" style="margin:8px 0;font-size:0.88rem"></div>
       <div class="btn-row">
-        <button class="primary" onclick="submitLogin()">Authenticate &amp; Verify READY</button>
+        <button id="btn-tiiny-tty-login" class="primary" onclick="startTerminalTiinyLogin()">Sign in to TiinyOS (in launching terminal)</button>
         <button onclick="showManualIpAgain()">Change Device IP</button>
-        <button onclick="showNetTrouble()">Stop &amp; Authenticate Manually in Terminal</button>
+        <button onclick="showNetTrouble()">Stop &amp; Authenticate Manually</button>
       </div>
     </div>
   </div>
@@ -481,7 +496,7 @@ async function selectMode(mode) {
     showScreen("scr-uninstall");
     return;
   }
-  ["tiiny-missing-box", "tiiny-connect-box", "tiiny-login-box", "manual-ip-box", "net-trouble-box"].forEach(id => {
+  ["tiiny-missing-box", "tiiny-unactivated-box", "tiiny-connect-box", "tiiny-login-box", "manual-ip-box", "net-trouble-box"].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.classList.add("hidden");
   });
@@ -495,14 +510,25 @@ async function selectMode(mode) {
   try {
     const r = await api("/api/tiiny/check", {});
     STATE.device_ip = r.status.device_ip;
-    if (r.status.ready) {
+    if (r.status.activated === false) {
+      showUnactivatedStop();
+    } else if (r.status.ready) {
       await loadModelsPreview();
     } else if (r.status.connected) {
-      showLoginForm(r.status.username || "");
+      showLoginForm();
     } else {
       await runScan();
     }
   } catch (e) { showErr(e.message); }
+}
+
+function showUnactivatedStop() {
+  clearMsg();
+  ["tiiny-missing-box", "tiiny-connect-box", "tiiny-login-box", "manual-ip-box", "net-trouble-box"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.classList.add("hidden");
+  });
+  document.getElementById("tiiny-unactivated-box").classList.remove("hidden");
 }
 
 async function installTiinyCliHere() {
@@ -552,10 +578,12 @@ async function connectByIp() {
   try {
     const r = await api("/api/tiiny/connect", { ip });
     STATE.device_ip = ip;
-    if (r.status.ready) {
+    if (r.status.activated === false) {
+      showUnactivatedStop();
+    } else if (r.status.ready) {
       await loadModelsPreview();
     } else {
-      showLoginForm(r.status.username || "");
+      showLoginForm();
     }
   } catch (e) {
     showErr(e.message);
@@ -566,33 +594,54 @@ async function connectByIp() {
 function showNetTrouble() {
   const ip = document.getElementById("inp-ip").value.trim() || STATE.device_ip || "<DEVICE_IP>";
   document.getElementById("net-trouble-cmds").textContent =
-    `# 1. Verify Tiiny is powered on and on the same LAN\n# 2. Check IP in TiinyOS -> Settings -> Network\nping -c 3 ${ip}\ntiiny connect ${ip}\ntiiny login\ntiiny status\n# 3. Once READY, re-run:\n./install.sh`;
+    `# 1. Verify Tiiny is powered on and on the same LAN\n# 2. Check IP in TiinyOS -> Settings -> Network\nping -c 3 ${ip}\ntiiny connect ${ip}\n# If device is not activated yet:\ntiiny init\ntiiny login\ntiiny status\n# 3. Once Connected: True and Activated: True, re-run the installer.`;
   document.getElementById("net-trouble-box").classList.remove("hidden");
 }
 
-function showLoginForm(knownUser) {
+function showLoginForm() {
   document.getElementById("tiiny-connect-box").classList.add("hidden");
+  document.getElementById("tiiny-unactivated-box").classList.add("hidden");
   document.getElementById("tiiny-login-box").classList.remove("hidden");
-  if (knownUser) {
-    document.getElementById("inp-u1").value = knownUser;
-    document.getElementById("inp-u2").value = knownUser;
-  }
 }
 
-async function submitLogin() {
+let TIINY_LOGIN_POLL = null;
+async function startTerminalTiinyLogin() {
   clearMsg();
-  const u1 = document.getElementById("inp-u1").value.trim();
-  const u2 = document.getElementById("inp-u2").value.trim();
-  const p1 = document.getElementById("inp-p1").value;
-  const p2 = document.getElementById("inp-p2").value;
-  if (!u1 || u1 !== u2) return showErr("TiinyOS usernames must be non-empty and match.");
-  if (!p1 || p1 !== p2) return showErr("TiinyOS passwords must be non-empty and match.");
+  const btn = document.getElementById("btn-tiiny-tty-login");
+  const stEl = document.getElementById("tiiny-login-status");
+  if (btn) btn.disabled = true;
+  if (stEl) stEl.textContent = "Waiting for you to enter your TiinyOS username & password in the launching terminal (`tiiny login`)...";
+  showOk("Action required in your terminal: please complete `tiiny login` there (passwords are never entered in the browser).");
   try {
-    await api("/api/tiiny/login", { username: u1, password: p1 });
-    document.getElementById("inp-p1").value = "";
-    document.getElementById("inp-p2").value = "";
-    await loadModelsPreview();
-  } catch (e) { showErr(e.message); }
+    await api("/api/tiiny/login", {});
+    TIINY_LOGIN_POLL = setInterval(async () => {
+      try {
+        const lj = await api("/api/tiiny/login/job");
+        if (lj.finished) {
+          clearInterval(TIINY_LOGIN_POLL);
+          if (btn) btn.disabled = false;
+          if (lj.error === "DEVICE_NOT_ACTIVATED" || (lj.status && lj.status.activated === false)) {
+            showUnactivatedStop();
+            return;
+          }
+          if (lj.ok) {
+            if (stEl) stEl.textContent = "Authenticated and READY!";
+            await loadModelsPreview();
+          } else {
+            if (stEl) stEl.textContent = "";
+            showErr(lj.error || "TiinyOS login did not complete. Please try again.");
+          }
+        }
+      } catch (e) {
+        clearInterval(TIINY_LOGIN_POLL);
+        if (btn) btn.disabled = false;
+        showErr(e.message);
+      }
+    }, 1000);
+  } catch (e) {
+    if (btn) btn.disabled = false;
+    showErr(e.message);
+  }
 }
 
 async function loadModelsPreview() {
@@ -751,12 +800,41 @@ class WebInstallerSession:
         self.tiiny_binary: str | None = tiiny_cli.find_tiiny_binary()
         self.job: dict[str, Any] = {'running': False, 'finished': False, 'mode': None, 'steps': [], 'logs': [], 'result': None, 'error': None}
         self.docker_job: dict[str, Any] = {'running': False, 'finished': False, 'logs': [], 'result': None, 'error': None}
+        self.tiiny_login_job: dict[str, Any] = {'running': False, 'finished': False, 'ok': False, 'status': None, 'error': None}
         self.stop_event = threading.Event()
         self.finish_message = 'Installer stopped.'
 
     def append_log(self, msg: str) -> None:
         with self.lock:
             self.job['logs'].append(msg)
+
+    def start_tiiny_login_job(self) -> None:
+        b = self.tiiny_binary or tiiny_cli.find_tiiny_binary()
+        self.tiiny_binary = b
+        if not b:
+            raise RuntimeError('Official Tiiny CLI is not installed.')
+        with self.lock:
+            if self.tiiny_login_job['running'] or self.docker_job['running'] or self.job['running']:
+                raise RuntimeError('Another terminal or install operation is already running.')
+            self.tiiny_login_job = {'running': True, 'finished': False, 'ok': False, 'status': None, 'error': None}
+
+        def _lworker() -> None:
+            try:
+                ok_a, msg, st = tiiny_cli.login_tiiny_in_tty(b, self.append_log)
+                with self.lock:
+                    self.tiiny_login_job['ok'] = ok_a
+                    self.tiiny_login_job['status'] = st
+                    self.tiiny_login_job['error'] = None if ok_a else msg
+            except BaseException as exc:
+                with self.lock:
+                    self.tiiny_login_job['ok'] = False
+                    self.tiiny_login_job['error'] = str(exc)
+            finally:
+                with self.lock:
+                    self.tiiny_login_job['running'] = False
+                    self.tiiny_login_job['finished'] = True
+
+        threading.Thread(target=_lworker, daemon=True).start()
 
     def start_docker_install_job(self) -> None:
         with self.lock:
@@ -879,6 +957,9 @@ def make_web_handler(session: WebInstallerSession) -> type[BaseHTTPRequestHandle
             elif path == '/api/docker/job':
                 with session.lock:
                     self._json(200, dict(session.docker_job))
+            elif path == '/api/tiiny/login/job':
+                with session.lock:
+                    self._json(200, dict(session.tiiny_login_job))
             else:
                 self._json(404, {'error': f'Not found: {path}'})
 
@@ -916,18 +997,8 @@ def make_web_handler(session: WebInstallerSession) -> type[BaseHTTPRequestHandle
                         return
                     self._json(200, {'ok': True, 'status': tiiny_cli.get_tiiny_status(b)})
                 elif path == '/api/tiiny/login':
-                    b = session.tiiny_binary or tiiny_cli.find_tiiny_binary()
-                    u = str(body.get('username') or '').strip()
-                    p = str(body.get('password') or '')
-                    if not b or not u or not p:
-                        self._json(400, {'error': 'Username and password are required.'})
-                        return
-                    ok_a, msg = tiiny_cli.login_tiiny_device(b, u, p, session.append_log)
-                    p = ''
-                    if not ok_a:
-                        self._json(401, {'error': msg})
-                        return
-                    self._json(200, {'ok': True, 'status': tiiny_cli.get_tiiny_status(b)})
+                    session.start_tiiny_login_job()
+                    self._json(200, {'ok': True})
                 elif path == '/api/tiiny/models':
                     b = session.tiiny_binary or tiiny_cli.find_tiiny_binary()
                     key = tiiny_cli.fetch_tiiny_api_key(b)

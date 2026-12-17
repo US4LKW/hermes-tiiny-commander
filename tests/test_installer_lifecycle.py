@@ -626,6 +626,48 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertIn('REMOVE DOCKER', web_ui._INDEX_HTML)
         self.assertIn('/api/docker/install', web_ui._INDEX_HTML)
 
+    def test_13_unactivated_device_gate_and_zero_browser_passwords(self) -> None:
+        from installer import console_ui
+
+        # 1. Zero password inputs anywhere in Web Installer HTML (all credentials entered strictly in /dev/tty)
+        self.assertNotIn('type="password"', web_ui._INDEX_HTML)
+        self.assertIn('tiiny-unactivated-box', web_ui._INDEX_HTML)
+        self.assertIn('tiiny init', web_ui._INDEX_HTML)
+        self.assertIn('/api/tiiny/login/job', web_ui._INDEX_HTML)
+
+        # 2. `Activated: False` forces ready=False and aborts login_tiiny_in_tty + Console Stage 2 cleanly
+        unactivated_out = (
+            'Device: 192.168.1.50\n'
+            'Connected: True\n'
+            'Activated: False\n'
+        )
+        def fake_run(argv, **_kw):
+            if argv[1:] == ['status']:
+                return 0, unactivated_out, ''
+            if argv[1:] == ['auth', 'info']:
+                return 1, '', 'not logged in'
+            if argv[1:] == ['cli', 'check']:
+                return 0, 'up to date', ''
+            if argv[1:] == ['cli', 'version']:
+                return 0, 'v0.0.11', ''
+            raise AssertionError(f'Unexpected command: {argv}')
+
+        with mock.patch.object(tiiny_cli, '_run_cmd', side_effect=fake_run):
+            st = tiiny_cli.get_tiiny_status('/fake/tiiny')
+            self.assertTrue(st['connected'])
+            self.assertIs(st['activated'], False)
+            self.assertFalse(st['ready'])
+
+            ok_l, msg_l, st_l = tiiny_cli.login_tiiny_in_tty('/fake/tiiny', lambda _m: None)
+            self.assertFalse(ok_l)
+            self.assertEqual(msg_l, 'DEVICE_NOT_ACTIVATED')
+            self.assertIs(st_l['activated'], False)
+
+            fake_snap = {'tiiny_cli': {'binary': '/fake/tiiny', 'version': '0.0.11'}}
+            b_out, ip_out = console_ui._stage2_tiiny_cli_gate(fake_snap, non_interactive=False)
+            self.assertIsNone(b_out)
+            self.assertIsNone(ip_out)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

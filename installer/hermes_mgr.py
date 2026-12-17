@@ -13,6 +13,8 @@ import time
 from typing import Any, Callable
 import urllib.request
 
+from . import docker_mgr
+
 OFFICIAL_HERMES_INSTALL_CMD = 'curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --skip-setup'
 
 LogFn = Callable[[str], None]
@@ -61,7 +63,12 @@ def ensure_hermes_installed_and_updated(log: LogFn, *, force_update: bool = True
     binary = find_hermes_binary()
     if not binary:
         log(f'Hermes Agent not found. Installing via official installer: {OFFICIAL_HERMES_INSTALL_CMD}')
-        rc, out, err = _run(['/bin/bash', '-c', OFFICIAL_HERMES_INSTALL_CMD], timeout_s=900.0)
+        log('Note: If libatomic.so.1 is missing on this host, the official Hermes installer may briefly ask for your sudo password in the launching terminal.')
+        docker_mgr.TTY_SUDO_ACTIVE.set()
+        try:
+            rc, out, err = _run(['/bin/bash', '-c', OFFICIAL_HERMES_INSTALL_CMD], timeout_s=900.0)
+        finally:
+            docker_mgr.TTY_SUDO_ACTIVE.clear()
         for line in (out + '\n' + err).splitlines()[-20:]:
             if line.strip():
                 log(f'  [hermes-install] {line.strip()}')

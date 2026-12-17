@@ -18,6 +18,7 @@ from typing import Any, Callable
 import urllib.error
 import urllib.request
 
+from . import docker_mgr
 from .net_utils import is_valid_ipv4
 
 OFFICIAL_TIINY_CLI_INSTALL_CMD = 'curl -fsSL "https://tiiny-cli.tiiny.cloud/install-linux.sh" | bash'
@@ -80,10 +81,39 @@ def get_tiiny_version(binary: str) -> str | None:
     return None
 
 
+def _has_unwritable_legacy_usr_local_tiiny() -> bool:
+    """Detect legacy `/usr/local/bin/*tiiny*` files that cause official install-linux.sh to invoke `sudo rm`."""
+    ulb = Path('/usr/local/bin')
+    if not ulb.is_dir() or os.access(ulb, os.W_OK):
+        return False
+    try:
+        return any('tiiny' in p.name.lower() for p in ulb.iterdir())
+    except OSError:
+        return False
+
+
 def install_official_tiiny_cli(log: LogFn) -> str:
     """Install official Tiiny CLI using the vendor's official Linux install script."""
     log(f'Installing official Tiiny CLI via: {OFFICIAL_TIINY_CLI_INSTALL_CMD}')
-    rc, out, err = _run_cmd(['/bin/bash', '-c', OFFICIAL_TIINY_CLI_INSTALL_CMD], timeout_s=300.0)
+    docker_mgr.TTY_SUDO_ACTIVE.set()
+    try:
+        if _has_unwritable_legacy_usr_local_tiiny() and os.path.exists('/dev/tty'):
+            log('Legacy /usr/local/bin/*tiiny* detected — attaching official installer to launching terminal in case `sudo` is requested.')
+            with open('/dev/tty', 'rb', buffering=0) as tty_in, open('/dev/tty', 'wb', buffering=0) as tty_out:
+                tty_out.write(b'\n=== Official Tiiny CLI Installer (may ask for sudo to clean legacy /usr/local/bin/tiiny) ===\n')
+                tty_out.flush()
+                proc = subprocess.run(
+                    ['/bin/bash', '-c', OFFICIAL_TIINY_CLI_INSTALL_CMD],
+                    stdin=tty_in,
+                    stdout=tty_out,
+                    stderr=tty_out,
+                    timeout=300.0,
+                )
+            rc, out, err = proc.returncode, '', ''
+        else:
+            rc, out, err = _run_cmd(['/bin/bash', '-c', OFFICIAL_TIINY_CLI_INSTALL_CMD], timeout_s=300.0)
+    finally:
+        docker_mgr.TTY_SUDO_ACTIVE.clear()
     for line in (out + '\n' + err).splitlines():
         if line.strip():
             log(f'  [tiiny-install] {line.strip()}')
@@ -126,11 +156,19 @@ def upgrade_tiiny_cli_if_available(binary: str, log: LogFn) -> dict[str, Any]:
 
 
 def get_tiiny_status(binary: str) -> dict[str, Any]:
-    """Inspect `tiiny status` and `tiiny auth info` (read-only) to determine connected/authenticated/READY."""
+    """Inspect `tiiny status` and `tiiny auth info` (read-only) to determine connected/activated/authenticated/READY."""
     try:
         rc, out, err = _run_cmd([binary, 'status'], timeout_s=20.0)
     except Exception as exc:
-        return {'ready': False, 'connected': False, 'authenticated': False, 'device_ip': None, 'username': None, 'raw': str(exc)}
+        return {
+            'ready': False,
+            'connected': False,
+            'activated': None,
+            'authenticated': False,
+            'device_ip': None,
+            'username': None,
+            'raw': str(exc),
+        }
 
     combined = (out + '\n' + err).strip()
     low = combined.lower()
@@ -141,7 +179,12 @@ def get_tiiny_status(binary: str) -> dict[str, Any]:
         re.search(r'connected\s*:\s*true', combined, re.I)
         or (rc == 0 and device_ip is not None and 'not connected' not in low and 'no device' not in low)
     )
-    activated = bool(re.search(r'activated\s*:\s*true', combined, re.I))
+    if re.search(r'activated\s*:\s*true', combined, re.I):
+        activated: bool | None = True
+    elif re.search(r'activated\s*:\s*false|not\s+activated|unactivated', combined, re.I):
+        activated = False
+    else:
+        activated = None
 
     # Query `tiiny auth info` to detect signed-in username cleanly
     username: str | None = None
@@ -161,19 +204,23 @@ def get_tiiny_status(binary: str) -> dict[str, Any]:
         if um2:
             username = um2.group(1).strip()
 
-    ready = bool(
-        rc == 0
-        and (
-            (connected and (activated or authenticated))
-            or 'ready' in low
-            or (authenticated and connected)
+    if activated is False:
+        ready = False
+    else:
+        ready = bool(
+            rc == 0
+            and (
+                (connected and (activated is True or authenticated))
+                or 'ready' in low
+                or (authenticated and connected)
+            )
         )
-    )
     authenticated = authenticated or ready
 
     return {
         'ready': ready,
         'connected': connected or ready,
+        'activated': activated,
         'authenticated': authenticated,
         'device_ip': device_ip,
         'username': username,
@@ -220,31 +267,51 @@ def connect_tiiny_device(binary: str, target_ip: str, log: LogFn) -> tuple[bool,
     return False, combined or f'tiiny connect {ip} exited with code {rc}'
 
 
-def login_tiiny_device(binary: str, username: str, password: str, log: LogFn) -> tuple[bool, str]:
-    """Authenticate Tiiny CLI using in-memory credentials via stdin (NEVER argv, disk, or logs)."""
-    log('Authenticating with TiinyOS via `tiiny login` (credentials kept in RAM only)...')
-    # Feed username + password via stdin lines (compatible with standard interactive prompts)
-    stdin_payload = f'{username}\n{password}\n' if username else f'{password}\n'
-    try:
-        rc, out, err = _run_cmd([binary, 'login'], timeout_s=45.0, input_text=stdin_payload)
-    except Exception as exc:
-        return False, f'Authentication invocation error: {type(exc).__name__}'
-    finally:
-        stdin_payload = ''  # clear reference promptly
+def login_tiiny_in_tty(binary: str, log: LogFn) -> tuple[bool, str, dict[str, Any]]:
+    """Run real interactive `tiiny login` directly on `/dev/tty` (NEVER transmits password over HTTP or pipes).
 
-    # Sanitize output so password can never appear even if echoed
-    combined = (out + '\n' + err).strip()
-    if password:
-        combined = combined.replace(password, '***')
+    Checks device activation before and after login; if `Activated: False`, aborts cleanly with `DEVICE_NOT_ACTIVATED`.
+    """
+    pre_st = get_tiiny_status(binary)
+    if pre_st.get('activated') is False:
+        return False, 'DEVICE_NOT_ACTIVATED', pre_st
+
+    if not os.path.exists('/dev/tty'):
+        return False, 'No interactive /dev/tty is attached. Please run `tiiny login` manually in your terminal and re-run the installer.', pre_st
+
+    docker_mgr.TTY_SUDO_ACTIVE.set()
+    try:
+        try:
+            with open('/dev/tty', 'w', encoding='utf-8') as tty_out:
+                tty_out.write('\n====================================================================\n')
+                tty_out.write('  TERMINAL ACTION REQUIRED: Sign in to TiinyOS (`tiiny login`)\n')
+                tty_out.write('  Enter the EXACT username and password you use in TiinyOS below.\n')
+                tty_out.write('  (Credentials stay in your terminal and are NEVER sent to browser.)\n')
+                tty_out.write('====================================================================\n')
+                tty_out.flush()
+        except OSError:
+            print('\n=== TERMINAL ACTION REQUIRED: Sign in to TiinyOS (`tiiny login`) ===\n', flush=True)
+
+        log('Waiting for interactive `tiiny login` in the launching terminal...')
+        env = dict(os.environ)
+        home = str(Path.home())
+        env['PATH'] = f'{home}/.local/tiiny/bin:{home}/.local/bin:{home}/.tiiny/bin:/usr/local/bin:' + env.get('PATH', '')
+        with open('/dev/tty', 'rb', buffering=0) as tty_in, open('/dev/tty', 'wb', buffering=0) as tty_out:
+            proc = subprocess.run([binary, 'login'], stdin=tty_in, stdout=tty_out, stderr=tty_out, env=env)
+        rc = proc.returncode
+    finally:
+        docker_mgr.TTY_SUDO_ACTIVE.clear()
 
     st = get_tiiny_status(binary)
+    if st.get('activated') is False:
+        return False, 'DEVICE_NOT_ACTIVATED', st
     if rc == 0 and st.get('ready'):
         log('  TiinyOS authentication verified: READY.')
-        return True, 'Authenticated and READY'
+        return True, 'Authenticated and READY', st
     if rc == 0 and st.get('authenticated'):
         log('  TiinyOS login accepted.')
-        return True, 'Authenticated'
-    return False, combined or f'tiiny login failed (exit code {rc}). Check your TiinyOS username and password.'
+        return True, 'Authenticated', st
+    return False, f'`tiiny login` did not complete authentication (exit code {rc}). Check your TiinyOS username/password and device activation.', st
 
 
 def fetch_tiiny_api_key(binary: str | None) -> str | None:

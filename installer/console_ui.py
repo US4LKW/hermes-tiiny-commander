@@ -92,7 +92,7 @@ def _ask_confirmed_password(label: str = 'TiinyOS Password') -> str:
 
 
 def _print_manual_tiiny_instructions() -> None:
-    print(f'\n{C_BOLD}How to install & authenticate official Tiiny CLI manually:{C_RESET}')
+    print(f'\n{C_BOLD}How to install, activate & sign into official Tiiny CLI manually:{C_RESET}')
     print('  1. Install official Tiiny CLI:')
     print(f'       {tiiny_cli.OFFICIAL_TIINY_CLI_INSTALL_CMD}')
     print('       source ~/.profile')
@@ -100,11 +100,24 @@ def _print_manual_tiiny_instructions() -> None:
     print('       tiiny scan')
     print('       # Or connect directly by IP (find it in TiinyOS -> Settings -> Network):')
     print('       tiiny connect <DEVICE_IP>')
-    print('  3. Sign in with your TiinyOS account and verify READY status:')
+    print('  3. If your Tiiny device has NOT been activated yet:')
+    print('       - Complete initial activation on the TiinyOS screen, OR run manually:')
+    print('       tiiny init')
+    print('  4. Sign in with your TiinyOS account and verify READY status:')
     print('       tiiny login')
-    print('       tiiny status')
-    print('  4. Once `tiiny status` shows READY, re-run this installer:')
-    print('       ./install.sh\n')
+    print('       tiiny status    # confirm Connected: True and Activated: True')
+    print('  5. Once activated and signed in, re-run this installer (`./install.sh` or the curl one-liner).\n')
+
+
+def _print_device_not_activated_instructions() -> None:
+    _err('Installation stopped: Your Tiiny Pocket Lab device is NOT activated yet (`Activated: False`).')
+    print('\nPlease activate your device first using ONE of these two methods:')
+    print(f'  {C_BOLD}Option A (TiinyOS):{C_RESET} Complete initial device activation directly in TiinyOS.')
+    print(f'  {C_BOLD}Option B (Tiiny CLI):{C_RESET} Activate manually from this terminal:')
+    print('       tiiny init')
+    print('       tiiny login')
+    print('       tiiny status    # verify Connected: True and Activated: True')
+    print('\nAfter activating your device, re-run this installer (`./install.sh` or the curl one-liner).\n')
 
 
 def _print_network_troubleshooting(ip: str | None = None) -> None:
@@ -138,22 +151,25 @@ def _stage2_tiiny_cli_gate(snapshot: dict[str, Any], *, non_interactive: bool = 
             binary = tiiny_cli.install_official_tiiny_cli(print)
         else:
             print('\nChoose how to proceed:')
-            print(f'  {C_BOLD}[1]{C_RESET} Stop now and install & sign into Tiiny CLI manually first {C_GREEN}(Recommended){C_RESET}')
-            print(f'  {C_BOLD}[2]{C_RESET} Continue here — install official Tiiny CLI and enter TiinyOS login/password now')
+            print(f'  {C_BOLD}[1]{C_RESET} Stop now and install, activate & sign into Tiiny CLI manually first {C_GREEN}(Recommended){C_RESET}')
+            print(f'  {C_BOLD}[2]{C_RESET} Continue here — install official Tiiny CLI now and sign in via terminal (`tiiny login`)')
+            print(f'      {C_DIM}Note: For first-time connection, you will be prompted in this terminal for your exact')
+            print(f'      TiinyOS username and password. If the device is NOT activated yet (`Activated: False`),')
+            print(f'      installation will stop and ask you to activate it via TiinyOS or `tiiny init` first.{C_RESET}')
             choice = _ask_choice('Select option (1 or 2)', ['1', '2'], default='1')
             if choice != '2':
                 _print_manual_tiiny_instructions()
                 return None, None
-            print('\nNote: After Tiiny CLI installs, you will be asked for your exact TiinyOS')
-            print('username and password (entered twice to prevent typos). Credentials are')
-            print('kept in memory only and are never written to disk or logs.')
             binary = tiiny_cli.install_official_tiiny_cli(print)
     else:
         _ok(f'Official Tiiny CLI found: {binary} (v{tinfo.get("version") or "unknown"})')
         tiiny_cli.upgrade_tiiny_cli_if_available(binary, print)
 
-    # Check current status
+    # Check current status & activation gate
     st = tiiny_cli.get_tiiny_status(binary)
+    if st.get('activated') is False:
+        _print_device_not_activated_instructions()
+        return None, None
     if st.get('ready'):
         _ok(f'Tiiny CLI is already authenticated and READY (device IP: {st.get("device_ip") or "enrolled"}).')
         return binary, st.get('device_ip')
@@ -207,36 +223,36 @@ def _stage2_tiiny_cli_gate(snapshot: dict[str, Any], *, non_interactive: bool = 
                 _print_network_troubleshooting(entered)
                 return None, None
 
-    # Re-check status after connect
+    # Re-check status & activation gate after connect
     st = tiiny_cli.get_tiiny_status(binary)
+    if st.get('activated') is False:
+        _print_device_not_activated_instructions()
+        return None, None
     if st.get('ready'):
         _ok(f'Device {device_ip or st.get("device_ip")} is READY and authenticated.')
         return binary, device_ip or st.get('device_ip')
 
-    # Step 2D: TiinyOS Login with double confirmation
+    # Step 2D: Real interactive `tiiny login` in terminal (never piped, never sent over HTTP)
     if non_interactive:
         raise RuntimeError('Tiiny CLI requires interactive `tiiny login` authentication.')
 
-    known_user = st.get('username')
     while True:
-        print(f'\n{C_BOLD}TiinyOS Device Authentication Required{C_RESET}')
+        print(f'\n{C_BOLD}TiinyOS Device Authentication Required (`tiiny login`){C_RESET}')
         print('Please enter the EXACT username and password you use to sign into TiinyOS.')
-        print('To prevent typos, you will be asked to confirm them twice.')
-        username = _ask_confirmed_text('TiinyOS Username/Login', allow_existing=known_user)
-        password = _ask_confirmed_password('TiinyOS Password')
-        ok_auth, auth_msg = tiiny_cli.login_tiiny_device(binary, username, password, print)
-        password = ''
+        ok_auth, auth_msg, st_after = tiiny_cli.login_tiiny_in_tty(binary, print)
+        if auth_msg == 'DEVICE_NOT_ACTIVATED' or st_after.get('activated') is False:
+            _print_device_not_activated_instructions()
+            return None, None
         if ok_auth:
-            _ok(f'TiinyOS authentication verified: READY ({device_ip or "device"}).')
-            return binary, device_ip or tiiny_cli.get_tiiny_status(binary).get('device_ip')
+            _ok(f'TiinyOS authentication verified: READY ({device_ip or st_after.get("device_ip") or "device"}).')
+            return binary, device_ip or st_after.get('device_ip')
 
         _err(f'Authentication failed: {auth_msg}')
-        print('  [1] Re-enter TiinyOS login and password and retry')
+        print('  [1] Retry `tiiny login` in this terminal')
         print('  [2] Change Tiiny device IP address')
-        print('  [3] Stop installation and sign in manually via terminal')
+        print('  [3] Stop installation and sign in / activate manually via terminal')
         act = _ask_choice('Select option (1, 2, or 3)', ['1', '2', '3'], default='1')
         if act == '1':
-            known_user = username
             continue
         if act == '2':
             new_ip = _ask('Enter Tiiny device IP (from TiinyOS -> Settings -> Network)')
@@ -244,6 +260,10 @@ def _stage2_tiiny_cli_gate(snapshot: dict[str, Any], *, non_interactive: bool = 
                 ok_c, cmsg = tiiny_cli.connect_tiiny_device(binary, new_ip, print)
                 if ok_c:
                     device_ip = new_ip
+                    st_new = tiiny_cli.get_tiiny_status(binary)
+                    if st_new.get('activated') is False:
+                        _print_device_not_activated_instructions()
+                        return None, None
                 else:
                     _err(f'Connect failed: {cmsg}')
             else:
