@@ -429,6 +429,22 @@ class UniversalInstallerTests(unittest.TestCase):
         )
         self.assertIn('Anti-loop', norm['chat_models'][0]['auto_optimization'] or '')
 
+    def test_08_web_installer_sigint_double_tap_and_osc8_links(self) -> None:
+        # First Ctrl+C (accidental copy attempt) must NOT stop the installer; second within 3s MUST stop it
+        guard = web_ui.SigintDoubleTapGuard(window_seconds=3.0)
+        self.assertFalse(guard.register_press(now=100.0))
+        self.assertFalse(guard.register_press(now=105.0))  # outside 3s window -> still guarded
+        self.assertTrue(guard.register_press(now=106.5))   # within 3s window -> confirmed stop
+        self.assertFalse(guard.register_press(now=107.0))  # reset after confirmation
+
+        # OSC 8 hyperlink wrapping when TTY vs plain text when non-TTY
+        url = 'http://192.168.1.50:8787/?token=abc123'
+        self.assertEqual(web_ui._osc8_link(url, is_tty=False), url)
+        tty_link = web_ui._osc8_link(url, is_tty=True)
+        self.assertTrue(tty_link.startswith(f'\033]8;;{url}\033\\'))
+        self.assertIn(url, tty_link)
+        self.assertTrue(tty_link.endswith('\033]8;;\033\\'))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

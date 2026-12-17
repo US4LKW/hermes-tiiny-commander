@@ -5,11 +5,16 @@ Prints BOTH `http://<hostname>.local:<port>/?token=...` and `http://<lan-ip>:<po
 """
 from __future__ import annotations
 
+import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import secrets
+import select
+import shutil
 import signal
+import subprocess
+import sys
 import threading
 import time
 from typing import Any
@@ -713,6 +718,87 @@ def make_web_handler(session: WebInstallerSession) -> type[BaseHTTPRequestHandle
     return Handler
 
 
+def _osc8_link(url: str, *, is_tty: bool | None = None) -> str:
+    """Wrap URL in OSC 8 clickable hyperlink sequence when writing to an interactive TTY."""
+    tty = sys.stdout.isatty() if is_tty is None else is_tty
+    if not tty:
+        return url
+    return f'\033]8;;{url}\033\\{url}\033]8;;\033\\'
+
+
+def _copy_to_clipboard(text: str) -> str:
+    """Copy text to user clipboard via OSC 52 (works over SSH!) plus local clipboard fallback."""
+    osc52_sent = False
+    try:
+        if sys.stdout.isatty():
+            encoded = base64.b64encode(text.encode('utf-8')).decode('ascii')
+            # OSC 52 works across SSH in Windows Terminal, iTerm2, VS Code, Kitty, WezTerm, Alacritty
+            sys.stdout.write(f'\033]52;c;{encoded}\a')
+            sys.stdout.flush()
+            osc52_sent = True
+    except Exception:
+        pass
+
+    local_tool = None
+    for cmd in (
+        ['wl-copy'],
+        ['xclip', '-selection', 'clipboard'],
+        ['xsel', '--clipboard', '--input'],
+    ):
+        if shutil.which(cmd[0]):
+            try:
+                proc = subprocess.run(cmd, input=text.encode('utf-8'), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0)
+                if proc.returncode == 0:
+                    local_tool = cmd[0]
+                    break
+            except Exception:
+                continue
+
+    if local_tool and osc52_sent:
+        return f'clipboard ({local_tool} + terminal OSC 52)'
+    if local_tool:
+        return f'clipboard ({local_tool})'
+    if osc52_sent:
+        return 'terminal clipboard (OSC 52)'
+    return 'printed above (terminal clipboard unavailable)'
+
+
+class SigintDoubleTapGuard:
+    """Prevents accidental Ctrl+C (when user tries to copy a URL) from killing the Web Installer."""
+
+    def __init__(self, window_seconds: float = 3.0) -> None:
+        self.window_seconds = window_seconds
+        self._last_ts: float | None = None
+
+    def register_press(self, now: float | None = None) -> bool:
+        """Return True ONLY when Ctrl+C is pressed twice within `window_seconds`."""
+        ts = time.monotonic() if now is None else now
+        if self._last_ts is not None and (ts - self._last_ts) <= self.window_seconds:
+            self._last_ts = None
+            return True
+        self._last_ts = ts
+        return False
+
+
+def _print_web_banner(urls: dict[str, str], port: int) -> None:
+    print('\n====================================================================')
+    print('  HERMES + TIINY POCKET LAB — WEB INSTALLER RUNNING')
+    print('====================================================================')
+    print('  Open ONE of these URLs in your browser (Ctrl+Click or copy):')
+    print(f'    [1] Hostname URL : {_osc8_link(urls["hostname_url"])}')
+    print(f'    [2] LAN IP URL   : {_osc8_link(urls["ip_url"])}')
+    print('')
+    print('  Quick actions in this terminal (type key + Enter):')
+    print('    [1] Copy Hostname URL to clipboard   [2] Copy LAN IP URL to clipboard')
+    print('    [u] Print URLs again                 [q] Stop Web Installer')
+    print('')
+    print('  Copy tip : Use Ctrl+Shift+C or Right-Click -> Copy (NOT Ctrl+C).')
+    print('             Pressing Ctrl+C once will NOT stop the installer.')
+    print(f'  Firewall : If unreachable over LAN, allow {port}/tcp or run `./install.sh --console`.')
+    print('  When done, click "Finish & Stop Installer" in your browser.')
+    print('====================================================================\n', flush=True)
+
+
 def run_web_wizard(release_root: Path, journal: engine.StateJournal, *, preferred_port: int = 8787) -> int:
     """Start the token-protected local Web Installer server (NEVER auto-opens a browser)."""
     session = WebInstallerSession(release_root, journal)
@@ -720,30 +806,65 @@ def run_web_wizard(release_root: Path, journal: engine.StateJournal, *, preferre
     server = ThreadingHTTPServer(('0.0.0.0', port), make_web_handler(session))
     urls = build_service_urls(port, path='/', query=f'token={session.token}')
 
-    print('\n====================================================================')
-    print('  HERMES + TIINY POCKET LAB — WEB INSTALLER RUNNING')
-    print('====================================================================')
-    print('  Open ONE of these URLs in your browser (not opened automatically):')
-    print(f'    Hostname URL : {urls["hostname_url"]}')
-    print(f'    LAN IP URL   : {urls["ip_url"]}')
-    print('')
-    print(f'  Firewall note: If the page does not load over LAN, allow port {port}/tcp')
-    print('                 or press Ctrl+C and run `./install.sh --console`.')
-    print('  When done, click "Finish & Stop Installer" in your browser.')
-    print('====================================================================\n', flush=True)
+    _print_web_banner(urls, port)
 
     srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
     srv_thread.start()
 
-    def _on_signal(_sig: int, _frame: Any) -> None:
+    sigint_guard = SigintDoubleTapGuard(window_seconds=3.0)
+
+    def _on_sigint(_sig: int, _frame: Any) -> None:
+        if sigint_guard.register_press():
+            print('\n[OK] Second Ctrl+C received — stopping Web Installer...', flush=True)
+            session.stop_event.set()
+        else:
+            print(
+                '\n[TIP] Caught Ctrl+C — installer is STILL RUNNING!\n'
+                '      If you were trying to copy a URL:\n'
+                '        - Press [1] or [2] + Enter to copy it to your clipboard automatically\n'
+                '        - Or use Ctrl+Shift+C / Right-Click -> Copy / Ctrl+Click the link\n'
+                '      To actually stop the Web Installer, press Ctrl+C AGAIN within 3s (or type q + Enter).\n',
+                flush=True,
+            )
+
+    def _on_sigterm(_sig: int, _frame: Any) -> None:
         session.stop_event.set()
 
-    signal.signal(signal.SIGINT, _on_signal)
-    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_sigint)
+    signal.signal(signal.SIGTERM, _on_sigterm)
+
+    interactive_stdin = False
+    try:
+        interactive_stdin = sys.stdin is not None and sys.stdin.isatty()
+    except Exception:
+        interactive_stdin = False
 
     try:
         while not session.stop_event.is_set():
-            time.sleep(0.25)
+            if interactive_stdin:
+                try:
+                    ready, _, _ = select.select([sys.stdin], [], [], 0.25)
+                except (InterruptedError, ValueError, OSError):
+                    ready = []
+                if ready:
+                    line = sys.stdin.readline()
+                    if line == '':
+                        interactive_stdin = False
+                        continue
+                    cmd = line.strip().lower()
+                    if cmd in ('1', 'h', 'host'):
+                        dest = _copy_to_clipboard(urls['hostname_url'])
+                        print(f'[OK] Hostname URL sent to {dest}: {urls["hostname_url"]}', flush=True)
+                    elif cmd in ('2', 'i', 'ip', 'c', 'copy'):
+                        dest = _copy_to_clipboard(urls['ip_url'])
+                        print(f'[OK] LAN IP URL sent to {dest}: {urls["ip_url"]}', flush=True)
+                    elif cmd in ('u', 'url', 'urls'):
+                        _print_web_banner(urls, port)
+                    elif cmd in ('q', 'quit', 'exit', 'stop'):
+                        session.finish_message = 'Stopped via terminal command.'
+                        session.stop_event.set()
+            else:
+                time.sleep(0.25)
     finally:
         server.shutdown()
         server.server_close()
