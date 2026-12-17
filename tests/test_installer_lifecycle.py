@@ -523,6 +523,50 @@ class UniversalInstallerTests(unittest.TestCase):
         body = unit.read_text(encoding='utf-8')
         self.assertIn('ExecStart=/fake/hermes dashboard --host 0.0.0.0 --port 9119 --no-open', body)
 
+    def test_11_console_ui_state_guards_and_strict_menu_validation(self) -> None:
+        from installer import console_ui
+
+        # 1. Preset --mode uninstall on a clean machine must be refused cleanly (rc=2), NEVER mutate
+        fresh_snap = {
+            'previous_state': {'status': 'IDLE'},
+            'recommended_mode': 'install',
+            'available_actions': engine.compute_available_actions(
+                hermes_installed=False,
+                plugin_tiiny_integration=False,
+                plugin_image_gen_tiiny=False,
+                gateway_installed=False,
+                previous_status='IDLE',
+            ),
+            'os_tools': {'docker': True, 'docker_info': {'label': 'Ready'}, 'systemd_user_ready': True},
+            'tiiny_cli': {'installed': True, 'binary': '/fake/tiiny', 'version': '0.0.11', 'ready': True, 'device_ip': None},
+            'hermes': {'installed': False, 'version': None},
+            'integration': {'tiiny_gateway_active': False, 'tiiny_gateway_installed': False, 'plugin_tiiny_integration': False, 'plugin_image_gen_tiiny': False},
+        }
+        with mock.patch.object(engine, 'inspect_host', return_value=fresh_snap):
+            rc_u = console_ui.run_console_wizard(RELEASE_ROOT, self.journal, preset_mode='uninstall', non_interactive=True)
+            self.assertEqual(rc_u, 2)
+            rc_up = console_ui.run_console_wizard(RELEASE_ROOT, self.journal, preset_mode='update', non_interactive=True)
+            self.assertEqual(rc_up, 2)
+
+        # 2. _ask_choice rejects typos and treats 'q' as 'quit' (never silently executes option 1)
+        inputs = iter(['9', 'abc', 'q'])
+        with mock.patch('builtins.input', side_effect=lambda _p='': next(inputs)):
+            self.assertEqual(console_ui._ask_choice('Pick', ['1', '2'], default='1'), 'quit')
+
+        # 3. Non-interactive uninstall when only Hermes exists (no Tiiny integration) must refuse cleanly (rc=2)
+        hermes_only_snap = dict(fresh_snap)
+        hermes_only_snap['hermes'] = {'installed': True, 'version': '1.0.6'}
+        hermes_only_snap['available_actions'] = engine.compute_available_actions(
+            hermes_installed=True,
+            plugin_tiiny_integration=False,
+            plugin_image_gen_tiiny=False,
+            gateway_installed=False,
+            previous_status='IDLE',
+        )
+        with mock.patch.object(engine, 'inspect_host', return_value=hermes_only_snap):
+            rc_ni = console_ui.run_console_wizard(RELEASE_ROOT, self.journal, preset_mode='uninstall', non_interactive=True)
+            self.assertEqual(rc_ni, 2)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

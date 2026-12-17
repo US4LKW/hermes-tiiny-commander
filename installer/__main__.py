@@ -44,15 +44,19 @@ def main(argv: list[str] | None = None) -> int:
     print('    [1] Console Mode (interactive terminal wizard)')
     print('    [2] Web Installer Mode (browser wizard over LAN / SSH — prints URLs)')
     print('    [3] Exit')
-    try:
-        choice = input('\nSelect interface (1, 2, or 3) [1]: ').strip() or '1'
-    except (KeyboardInterrupt, EOFError):
-        print('\nExited cleanly.')
-        return 0
+    while True:
+        try:
+            choice = (input('\nSelect interface (1, 2, or 3) [1]: ').strip().lower()) or '1'
+        except (KeyboardInterrupt, EOFError):
+            print('\nExited cleanly.')
+            return 0
+        if choice in ('1', '2', '3', 'q', 'quit', 'exit'):
+            break
+        print('Invalid selection. Please enter 1, 2, or 3.')
 
     if choice == '2':
         return web_ui.run_web_wizard(release_root, journal, preferred_port=args.port)
-    if choice == '3':
+    if choice in ('3', 'q', 'quit', 'exit'):
         print('Exited without changes.')
         return 0
     return console_ui.run_console_wizard(release_root, journal, preset_mode=args.mode, non_interactive=False)

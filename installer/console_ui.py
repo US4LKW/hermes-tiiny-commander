@@ -47,6 +47,18 @@ def _ask(prompt: str, default: str = '') -> str:
     return val if val else default
 
 
+def _ask_choice(prompt: str, valid_keys: list[str], *, default: str, allow_quit: bool = True) -> str:
+    """Strictly validate a menu selection; never silently execute a default on typos or 'q'."""
+    valid_set = {k.lower() for k in valid_keys}
+    while True:
+        raw = _ask(prompt, default=default).lower()
+        if allow_quit and raw in ('q', 'quit', 'exit', 'cancel'):
+            return 'quit'
+        if raw in valid_set:
+            return raw
+        _warn(f'Invalid choice "{raw}". Please enter one of: {", ".join(valid_keys)}.')
+
+
 def _ask_confirmed_text(label: str, *, allow_existing: str | None = None) -> str:
     if allow_existing:
         ans = _ask(f'{label} (press Enter to keep "{allow_existing}", or type new)', default=allow_existing)
@@ -128,7 +140,7 @@ def _stage2_tiiny_cli_gate(snapshot: dict[str, Any], *, non_interactive: bool = 
             print('\nChoose how to proceed:')
             print(f'  {C_BOLD}[1]{C_RESET} Stop now and install & sign into Tiiny CLI manually first {C_GREEN}(Recommended){C_RESET}')
             print(f'  {C_BOLD}[2]{C_RESET} Continue here — install official Tiiny CLI and enter TiinyOS login/password now')
-            choice = _ask('Select option (1 or 2)', default='1')
+            choice = _ask_choice('Select option (1 or 2)', ['1', '2'], default='1')
             if choice != '2':
                 _print_manual_tiiny_instructions()
                 return None, None
@@ -190,8 +202,8 @@ def _stage2_tiiny_cli_gate(snapshot: dict[str, Any], *, non_interactive: bool = 
             _err(f'Could not connect to {entered}: {msg}')
             print('  [1] Enter a different IP address and retry')
             print('  [2] Stop installation and troubleshoot network connectivity')
-            act = _ask('Select option (1 or 2)', default='1')
-            if act == '2':
+            act = _ask_choice('Select option (1 or 2)', ['1', '2'], default='1')
+            if act in ('2', 'quit'):
                 _print_network_troubleshooting(entered)
                 return None, None
 
@@ -222,7 +234,7 @@ def _stage2_tiiny_cli_gate(snapshot: dict[str, Any], *, non_interactive: bool = 
         print('  [1] Re-enter TiinyOS login and password and retry')
         print('  [2] Change Tiiny device IP address')
         print('  [3] Stop installation and sign in manually via terminal')
-        act = _ask('Select option (1, 2, or 3)', default='1')
+        act = _ask_choice('Select option (1, 2, or 3)', ['1', '2', '3'], default='1')
         if act == '1':
             known_user = username
             continue
@@ -289,11 +301,10 @@ def _stage2_5_model_preview_gate(binary: str | None, device_ip: str | None, *, n
     print('\nAre you ready to continue with this model list?')
     print(f'  {C_BOLD}[1]{C_RESET} Continue installation with these models')
     print(f'  {C_BOLD}[2]{C_RESET} Exit now to download more models in TiinyOS first')
-    choice = _ask('Select option (1 or 2)', default='1')
+    choice = _ask_choice('Select option (1 or 2)', ['1', '2'], default='1')
     if choice != '1':
         print('\nInstallation paused cleanly. Download your desired models in TiinyOS,')
-        print('then resume setup anytime by running:')
-        print('  ./install.sh\n')
+        print('then resume setup anytime by re-running the installer (`./install.sh` or the curl one-liner).\n')
         return False
     return True
 
@@ -321,8 +332,8 @@ def run_console_wizard(
         snap = engine.inspect_host(journal)
         prev = snap['previous_state']
 
-        if prev.get('status') == 'INTERRUPTED':
-            _warn(f'A previous installation was interrupted at step "{prev.get("current_step")}". Repair / Resume is recommended.')
+        if prev.get('status') in ('INTERRUPTED', 'FAILED'):
+            _warn(f'A previous run stopped at step "{prev.get("current_step") or "unknown"}" ({prev.get("status")}). Repair / Resume is recommended.')
 
         print('\nDetected System State:')
         print(f'  - Official Tiiny CLI : {"Installed v" + (snap["tiiny_cli"]["version"] or "?") if snap["tiiny_cli"]["installed"] else "Not installed"} (READY={snap["tiiny_cli"]["ready"]})')
@@ -332,16 +343,22 @@ def run_console_wizard(
         print(f'  - Tiiny Plugins      : tiiny-integration={snap["integration"]["plugin_tiiny_integration"]}, image_gen/tiiny={snap["integration"]["plugin_image_gen_tiiny"]}')
         d_lbl = (snap['os_tools'].get('docker_info') or {}).get('label') or ('available' if snap['os_tools']['docker'] else 'not detected (optional)')
         print(f'  - Docker Sandbox     : {d_lbl}')
-        if snap['os_tools'].get('systemd_user_ready') is False:
-            _warn('systemd user session bus (`systemctl --user`) is not reachable. Background services require a systemd user session.')
+        systemd_ready = snap['os_tools'].get('systemd_user_ready')
+        if systemd_ready is False:
+            _warn('systemd user session bus (`systemctl --user`) is not reachable. Background services require an active user systemd session.')
 
+        avail = snap.get('available_actions') or {}
         mode = preset_mode
-        if not mode:
+        if mode:
+            act_info = avail.get(mode) or {'enabled': True}
+            if not act_info.get('enabled', True):
+                _err(f'Cannot run --mode {mode}: {act_info.get("reason") or "Not valid for current host state."}')
+                return 2
+        else:
             rec = snap['recommended_mode']
             if non_interactive:
                 mode = rec
             else:
-                avail = snap.get('available_actions') or {}
                 all_opts = [
                     ('install', (avail.get('install') or {}).get('label') or 'Fresh Install'),
                     ('update', 'Update All Components'),
@@ -364,11 +381,22 @@ def run_console_wizard(
                 if len(active_opts) == 1 and active_opts[0][0] == 'install':
                     _info('Update, Repair, and Uninstall will appear automatically once installed.')
                 default_num = next((k for k, m, _ in numbered if m == rec), '1')
-                picked = _ask(f'Choose operation (1-{exit_num})', default=default_num)
-                if picked == exit_num:
+                valid_nums = [k for k, _, _ in numbered] + [exit_num]
+                picked = _ask_choice(f'Choose operation (1-{exit_num})', valid_nums, default=default_num)
+                if picked in (exit_num, 'quit'):
                     print('Exited without changes.')
                     return 0
-                mode = next((m for k, m, _ in numbered if k == picked), rec)
+                mode = next(m for k, m, _ in numbered if k == picked)
+
+        if systemd_ready is False and mode != 'uninstall' and not non_interactive:
+            print('\nBackground services (tiiny-gateway, hermes-gateway, hermes-dashboard) require `systemctl --user`.')
+            print('Tip: SSH directly as this user (or enable linger with `sudo loginctl enable-linger $USER`).')
+            print(f'  {C_BOLD}[1]{C_RESET} Exit now and fix systemd user session first {C_GREEN}(Recommended){C_RESET}')
+            print(f'  {C_BOLD}[2]{C_RESET} Continue anyway (advanced)')
+            sc = _ask_choice('Select option (1 or 2)', ['1', '2'], default='1')
+            if sc != '2':
+                print('Exited without changes.')
+                return 0
 
         remove_profiles = False
         uninstall_scope = 'integration_only'
@@ -376,11 +404,15 @@ def run_console_wizard(
         device_ip: str | None = snap['tiiny_cli'].get('device_ip')
 
         if mode == 'uninstall':
-            if not non_interactive:
+            u_avail = avail.get('uninstall') or {}
+            int_enabled = bool(u_avail.get('integration_only_enabled', True))
+            if non_interactive:
+                if not int_enabled:
+                    _err('Non-interactive uninstall only removes the Tiiny integration, which is not installed. Run interactively to confirm full Hermes removal.')
+                    return 2
+            else:
                 _hdr('Uninstall Scope Selection')
                 print(f'{C_CYAN}Note:{C_RESET} Official Tiiny CLI and your Tiiny device enrollment are NEVER removed.\n')
-                u_avail = (snap.get('available_actions') or {}).get('uninstall') or {}
-                int_enabled = bool(u_avail.get('integration_only_enabled', True))
                 u_opts: list[tuple[str, str]] = []
                 if int_enabled:
                     u_opts.append(('integration_only', f'Remove {C_BOLD}hermes-tiiny-commander{C_RESET} integration only (gateway & plugins) — {C_GREEN}Keep Hermes Agent & chats (Recommended){C_RESET}'))
@@ -389,11 +421,12 @@ def run_console_wizard(
                     print(f'  {C_BOLD}[{idx}]{C_RESET} {label}')
                 cancel_num = str(len(u_opts) + 1)
                 print(f'  {C_BOLD}[{cancel_num}]{C_RESET} Cancel and exit')
-                u_choice = _ask(f'Select uninstall option (1-{cancel_num})', default='1')
-                if u_choice == cancel_num:
+                valid_u = [str(i) for i in range(1, len(u_opts) + 1)] + [cancel_num]
+                u_choice = _ask_choice(f'Select uninstall option (1-{cancel_num})', valid_u, default=cancel_num if len(u_opts) == 1 else '1')
+                if u_choice in (cancel_num, 'quit'):
                     print('Uninstall cancelled.')
                     return 0
-                chosen_scope = u_opts[int(u_choice) - 1][0] if u_choice.isdigit() and 1 <= int(u_choice) <= len(u_opts) else u_opts[0][0]
+                chosen_scope = u_opts[int(u_choice) - 1][0]
                 if chosen_scope == 'full_with_hermes':
                     _warn('FULL REMOVAL selected: this will delete Hermes Agent (~/.hermes, chats, config) and this integration.')
                     print('Official Tiiny CLI will remain installed and untouched.')
@@ -447,10 +480,20 @@ def run_console_wizard(
         print('\n' + card['text'] + '\n')
         _ok('Installation is COMPLETE and COMMITTED. All services are verified and active.')
         if not non_interactive:
-            try:
-                input(f'{C_BOLD}Copy the reference card above, then press [Enter] to finish and exit: {C_RESET}')
-            except (KeyboardInterrupt, EOFError):
-                print(f'\n{C_GREEN}[OK]{C_RESET} Installation is already complete and active — safe exit.')
+            from . import web_ui
+            while True:
+                try:
+                    done_in = input(
+                        f'{C_BOLD}Type [c] + Enter to copy the Reference Card to clipboard, or press [Enter] to finish and exit: {C_RESET}'
+                    ).strip().lower()
+                except (KeyboardInterrupt, EOFError):
+                    print(f'\n{C_GREEN}[OK]{C_RESET} Installation is already complete and active — safe exit.')
+                    break
+                if done_in in ('c', 'copy'):
+                    dest = web_ui._copy_to_clipboard(card['text'])
+                    _ok(f'Reference Card sent to {dest}.')
+                    continue
+                break
         return 0
 
     except KeyboardInterrupt:
@@ -459,9 +502,9 @@ def run_console_wizard(
             print(f'\n{C_GREEN}[OK]{C_RESET} Installation is already complete and active — safe exit.')
             return 0
         _warn('Interrupted safely before completion. No corrupted partial files were committed.')
-        print('Re-run `./install.sh` at any time to automatically detect and repair/resume.\n')
+        print('Re-run the installer (`./install.sh` or the curl one-liner) at any time to automatically detect and repair/resume.\n')
         return 130
     except Exception as exc:
         _err(f'Installation stopped with error: {exc}')
-        print('Re-run `./install.sh --mode repair` after fixing the issue to resume cleanly.\n')
+        print('Re-run the installer (`./install.sh --mode repair` or the curl one-liner) after fixing the issue to resume cleanly.\n')
         return 1
