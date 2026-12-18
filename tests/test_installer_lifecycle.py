@@ -997,6 +997,59 @@ class UniversalInstallerTests(unittest.TestCase):
         for tool_name in ('tiiny_status', 'tiiny_models', 'tiiny_model_info', 'tiiny_image_generate', 'tiiny_sync_models', 'tiiny_profile'):
             self.assertIn(f'- {tool_name}', pyaml)
 
+        # 5. Gateway strict 95% chat / 85% heavy-image NPU ceiling prevents 48%+49%=97% overload!
+        sys.path.insert(0, str(RELEASE_ROOT / 'gateway'))
+        try:
+            import portable_gateway as pgw
+        finally:
+            if str(RELEASE_ROOT / 'gateway') in sys.path:
+                sys.path.remove(str(RELEASE_ROOT / 'gateway'))
+        rt = pgw.GatewayRuntime(device_url='http://127.0.0.1:9999', api_key='k', client_keys={'k'}, state_dir=self.tmp / 'gw-st', npu_limit=95.0)
+        # Case A: 48% running + 49% target = 97% > 95% -> MUST evict Qwen4!
+        v_97 = rt._select_npu_eviction_victims(
+            running_rows=[{'model_id': 'orcarouter/Qwen4-35B-A3B-Uncensored', 'npu_usage': 48.0, 'last_inference_time': 100}],
+            npu_by_id={'orcarouter/Qwen4-35B-A3B-Uncensored': 48.0, 'Qwen/Qwen3.6-35B-A3B-Turbo': 49.0},
+            target_model='Qwen/Qwen3.6-35B-A3B-Turbo',
+            target_npu=49.0,
+            budget_limit=95.0,
+        )
+        self.assertEqual(v_97, ['orcarouter/Qwen4-35B-A3B-Uncensored'])
+        # Case B: 24% running + 49% target = 73% <= 95% -> fits cleanly, zero eviction!
+        v_fit = rt._select_npu_eviction_victims(
+            running_rows=[{'model_id': 'Qwen/Qwen3.5-9B-Turbo', 'npu_usage': 24.0, 'last_inference_time': 100}],
+            npu_by_id={'Qwen/Qwen3.5-9B-Turbo': 24.0, 'Qwen/Qwen3.6-35B-A3B-Turbo': 49.0},
+            target_model='Qwen/Qwen3.6-35B-A3B-Turbo',
+            target_npu=49.0,
+            budget_limit=95.0,
+        )
+        self.assertEqual(v_fit, [])
+        # Case C: Any image generation model (e.g. 22% flux-3 with 49%+21%=70% resident -> 92% > 85%) MUST evict LRU!
+        v_flux = rt._select_npu_eviction_victims(
+            running_rows=[
+                {'model_id': 'Qwen/Qwen3.6-35B-A3B-Turbo', 'npu_usage': 49.0, 'last_inference_time': 200},
+                {'model_id': 'Qwen/Qwen3.5-9B-Turbo', 'npu_usage': 21.0, 'last_inference_time': 100},
+            ],
+            npu_by_id={'Qwen/Qwen3.6-35B-A3B-Turbo': 49.0, 'Qwen/Qwen3.5-9B-Turbo': 21.0},
+            target_model='black-forest-labs/flux-3-image-klein',
+            target_npu=22.0,
+            budget_limit=85.0,
+        )
+        self.assertEqual(v_flux, ['Qwen/Qwen3.5-9B-Turbo'])
+        # Case D: Heavy image 52% + 36% running = 88% > 85% ceiling -> MUST evict!
+        v_img = rt._select_npu_eviction_victims(
+            running_rows=[{'model_id': 'some/36B', 'npu_usage': 36.0, 'last_inference_time': 100}],
+            npu_by_id={'some/36B': 36.0},
+            target_model='abenzerps/Qwen-Image-2.1-Uncensored-Quantized',
+            target_npu=52.0,
+            budget_limit=85.0,
+        )
+        self.assertEqual(v_img, ['some/36B'])
+        # Case E: Ephemeral media classification releases both image models AND PE-T2I/PE-I2I enhancers
+        self.assertTrue(rt.is_ephemeral_media_model('black-forest-labs/flux-3-image-klein', '/v1/images/generations'))
+        self.assertTrue(rt.is_ephemeral_media_model('Qwen/Qwen-Image-2.1-PE-T2I', '/v1/chat/completions'))
+        self.assertTrue(rt.is_ephemeral_media_model('Qwen/Qwen-Image-2.1-PE-I2I', '/v1/chat/completions'))
+        self.assertFalse(rt.is_ephemeral_media_model('Qwen/Qwen3.6-35B-A3B-Turbo', '/v1/chat/completions'))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

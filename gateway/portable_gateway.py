@@ -311,31 +311,97 @@ class GatewayRuntime:
                 body = {'error': {'message': raw.decode('utf-8', errors='replace')}}
             return exc.code, body
 
-    def _running_model_ids(self) -> set[str]:
+    def _running_instances(self) -> list[dict[str, Any]]:
         code, resp = self.upstream_json('/api/v1/models/running', timeout_s=10.0)
         if code != 200 or not isinstance(resp, dict):
-            return set()
+            return []
         rows = ((resp.get('instances') or {}).get('running')) or resp.get('running') or []
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+    def _running_model_ids(self) -> set[str]:
         out: set[str] = set()
-        if isinstance(rows, list):
-            for r in rows:
-                if isinstance(r, dict):
-                    mid = r.get('model_id') or r.get('id')
-                    if isinstance(mid, str) and mid:
-                        out.add(mid)
+        for r in self._running_instances():
+            mid = r.get('model_id') or r.get('id')
+            if isinstance(mid, str) and mid:
+                out.add(mid)
         return out
 
-    def stop_model_quiet(self, model_id: str) -> None:
+    def is_ephemeral_media_model(self, model_id: str, path: str) -> bool:
+        """True for image generation models and prompt enhancers (PE-T2I/PE-I2I) that should be unloaded after use."""
+        if path == '/v1/images/generations':
+            return True
+        low = (model_id or '').lower()
+        return 'pe-t2i' in low or 'pe-i2i' in low
+
+    def stop_model_quiet(self, model_id: str, *, wait_s: float = 10.0) -> bool:
+        """Stop a model on TiinyOS and wait briefly until it clears `/api/v1/models/running`."""
         if not model_id:
-            return
+            return True
         try:
             enc = urllib.parse.quote(model_id, safe='')
             self.upstream_json(f'/api/v1/models/{enc}/stop', payload={'model_id': model_id}, timeout_s=20.0)
         except Exception as exc:
             LOG.debug('Quiet stop for %s skipped: %s', model_id, type(exc).__name__)
+            return False
+        if wait_s <= 0:
+            return True
+        deadline = time.monotonic() + float(wait_s)
+        while time.monotonic() < deadline:
+            try:
+                if model_id not in self._running_model_ids():
+                    LOG.info('Released Tiiny model from NPU: %s', model_id)
+                    return True
+            except Exception:
+                break
+            time.sleep(0.35)
+        return model_id not in self._running_model_ids()
 
-    def ensure_model_loaded(self, model_id: str, *, no_eviction: bool = False) -> tuple[bool, bool, int, str]:
-        """Ensure an installed Tiiny model is loaded on NPU before inference.
+    def _select_npu_eviction_victims(
+        self,
+        *,
+        running_rows: list[dict[str, Any]],
+        npu_by_id: dict[str, float],
+        target_model: str,
+        target_npu: float,
+        budget_limit: float,
+    ) -> list[str]:
+        """Select minimal LRU idle resident models to evict so (remaining_npu + target_npu) <= budget_limit."""
+        entries: list[tuple[float, float, str]] = []
+        total_used = 0.0
+        for row in running_rows:
+            mid = row.get('model_id') or row.get('id')
+            if not isinstance(mid, str) or not mid or mid == target_model:
+                continue
+            row_npu = row.get('npu_usage')
+            if not isinstance(row_npu, (int, float)):
+                row_npu = npu_by_id.get(mid, 0.0)
+            npu_val = float(row_npu or 0.0)
+            total_used += npu_val
+            last_ts = float(row.get('last_inference_time') or 0.0)
+            entries.append((last_ts, -npu_val, mid))
+
+        if (total_used + target_npu) <= budget_limit:
+            return []
+
+        # Evict oldest-used (LRU) first, breaking ties by largest NPU footprint
+        entries.sort()
+        victims: list[str] = []
+        remaining = total_used
+        for _, neg_npu, mid in entries:
+            victims.append(mid)
+            remaining -= (-neg_npu)
+            if (remaining + target_npu) <= budget_limit:
+                break
+        return victims
+
+    def ensure_model_loaded(
+        self,
+        model_id: str,
+        *,
+        is_image: bool = False,
+        no_eviction: bool = False,
+    ) -> tuple[bool, bool, int, str]:
+        """Ensure an installed Tiiny model is loaded on NPU while strictly enforcing 95% (85% heavy image) ceiling.
 
         Returns `(ok, launched_by_us, error_http_status, error_message)`.
         """
@@ -343,43 +409,70 @@ class GatewayRuntime:
             return True, False, 200, ''
 
         # Fast path: already running in NPU (0 extra load overhead)
-        running = self._running_model_ids()
-        if model_id in running:
+        running_rows = self._running_instances()
+        running_ids = {
+            (r.get('model_id') or r.get('id'))
+            for r in running_rows
+            if isinstance(r.get('model_id') or r.get('id'), str)
+        }
+        if model_id in running_ids:
             return True, False, 200, ''
 
-        # Check whether the model is actually installed on this Tiiny device
+        # Check whether the model is actually installed on this Tiiny device and collect NPU footprints
         mcode, mgmt = self.upstream_json('/api/v1/models', timeout_s=15.0)
         if mcode != 200:
             return False, False, 502, f'Could not query Tiiny models (HTTP {mcode}).'
         raw_list = (mgmt.get('models') or mgmt.get('data') or []) if isinstance(mgmt, dict) else (mgmt if isinstance(mgmt, list) else [])
         installed_row = None
+        npu_by_id: dict[str, float] = {}
         for r in raw_list:
-            if isinstance(r, dict) and (r.get('model_id') or r.get('id')) == model_id:
+            if not isinstance(r, dict):
+                continue
+            rmid = r.get('model_id') or r.get('id')
+            if isinstance(rmid, str) and isinstance(r.get('npu_usage'), (int, float)):
+                npu_by_id[rmid] = float(r['npu_usage'])
+            if rmid == model_id:
                 installed_row = r
-                break
         if installed_row is None:
             return False, False, 404, f'Model "{model_id}" is not installed on Tiiny Pocket Lab.'
         st = str(installed_row.get('status') or '').lower()
         if st not in ('downloaded', 'running', 'loaded', 'ready'):
             return False, False, 409, f'Model "{model_id}" is not ready (status={st}).'
 
+        target_npu = float(npu_by_id.get(model_id, 0.0))
+        # Image diffusion models need >= 15% free NPU headroom for VAE/activations regardless of weight size
+        budget_limit = min(self.npu_limit, 85.0) if is_image else self.npu_limit
+
+        # 1. Enforce our strict Gateway NPU ceiling (95% chat / 85% heavy image), even when TiinyOS allows up to 100%!
+        victims = self._select_npu_eviction_victims(
+            running_rows=running_rows,
+            npu_by_id=npu_by_id,
+            target_model=model_id,
+            target_npu=target_npu,
+            budget_limit=budget_limit,
+        )
+
+        # 2. Also union with TiinyOS's own unload_candidate recommendation if any
         enc = urllib.parse.quote(model_id, safe='')
         ucode, uinfo = self.upstream_json(f'/api/v1/models/{enc}/unload_candidate', timeout_s=15.0)
         if ucode == 200 and isinstance(uinfo, dict) and uinfo.get('unload_required'):
-            victims = [str(v) for v in (uinfo.get('model_id') or []) if isinstance(v, str) and v]
-            if victims:
-                if no_eviction:
-                    return False, False, 409, f'Model "{model_id}" requires evicting {victims}, blocked by no-eviction-v1.'
-                LOG.info('Evicting resident model(s) %s to make NPU room for %s...', victims, model_id)
-                for v in victims:
-                    self.stop_model_quiet(v)
-                evict_deadline = time.monotonic() + 20.0
-                while time.monotonic() < evict_deadline:
-                    if not (self._running_model_ids() & set(victims)):
-                        break
-                    time.sleep(0.4)
+            for v in (uinfo.get('model_id') or []):
+                if isinstance(v, str) and v and v not in victims:
+                    victims.append(v)
 
-        LOG.info('Loading installed Tiiny model into NPU: %s ...', model_id)
+        if victims:
+            if no_eviction:
+                return False, False, 409, f'Model "{model_id}" requires evicting {victims} (limit {budget_limit}%), blocked by no-eviction-v1.'
+            LOG.info('Evicting resident model(s) %s to stay within %.1f%% NPU ceiling for %s (%.1f%%)...', victims, budget_limit, model_id, target_npu)
+            for v in victims:
+                self.stop_model_quiet(v, wait_s=0.0)
+            evict_deadline = time.monotonic() + 20.0
+            while time.monotonic() < evict_deadline:
+                if not (self._running_model_ids() & set(victims)):
+                    break
+                time.sleep(0.4)
+
+        LOG.info('Loading installed Tiiny model into NPU: %s (%.1f%%, ceiling %.1f%%)...', model_id, target_npu, budget_limit)
         lcode, lresp = self.upstream_json(f'/api/v1/models/{enc}/launch', payload={'model_id': model_id}, timeout_s=180.0)
         if lcode not in (200, 201, 202):
             msg = (lresp.get('detail') or lresp.get('message') or str(lresp)) if isinstance(lresp, dict) else str(lresp)
@@ -389,6 +482,9 @@ class GatewayRuntime:
         deadline = time.monotonic() + 120.0
         while time.monotonic() < deadline:
             if model_id in self._running_model_ids():
+                if is_image:
+                    # Brief settle for freshly launched diffusion runtime before first inference
+                    time.sleep(1.0)
                 LOG.info('Tiiny model ready in NPU: %s', model_id)
                 return True, True, 200, ''
             time.sleep(0.5)
@@ -724,9 +820,15 @@ def make_handler(rt: GatewayRuntime) -> type[BaseHTTPRequestHandler]:
                         rt.request_id = req_id
 
                     launched_by_us = False
+                    ephemeral_media = rt.is_ephemeral_media_model(model_id, path)
+                    ephemeral_released = False
                     try:
                         no_evict = self.headers.get('X-Tiiny-Placement-Policy', '').strip() == 'no-eviction-v1'
-                        ok_load, launched_by_us, err_code, err_msg = rt.ensure_model_loaded(model_id, no_eviction=no_evict)
+                        ok_load, launched_by_us, err_code, err_msg = rt.ensure_model_loaded(
+                            model_id,
+                            is_image=(path == '/v1/images/generations'),
+                            no_eviction=no_evict,
+                        )
                         if not ok_load:
                             if track_receipt:
                                 rt.journal.settle(op_token, status='settled', http_status=err_code)
@@ -739,12 +841,29 @@ def make_handler(rt: GatewayRuntime) -> type[BaseHTTPRequestHandler]:
                                 rt.journal.settle(op_token, status='settled', http_status=200)
                         else:
                             code, resp_obj = rt.upstream_json(path, payload=body, timeout_s=600.0)
+                            if (
+                                path == '/v1/images/generations'
+                                and launched_by_us
+                                and code in (500, 502, 503)
+                            ):
+                                LOG.warning(
+                                    'Cold-launched image model %s returned HTTP %d; retrying once after 2.5s settle...',
+                                    model_id,
+                                    code,
+                                )
+                                time.sleep(2.5)
+                                code, resp_obj = rt.upstream_json(path, payload=body, timeout_s=600.0)
+                            # Release ephemeral image / prompt-enhancer models BEFORE returning HTTP 200
+                            # so NPU headroom is already freed when the caller immediately continues.
+                            if ephemeral_media and launched_by_us:
+                                rt.stop_model_quiet(model_id, wait_s=12.0)
+                                ephemeral_released = True
                             if track_receipt:
                                 rt.journal.settle(op_token, status='settled', http_status=code)
                             self._send_json(code, resp_obj)
                     finally:
-                        if path == '/v1/images/generations' and launched_by_us:
-                            rt.stop_model_quiet(model_id)
+                        if ephemeral_media and launched_by_us and not ephemeral_released:
+                            rt.stop_model_quiet(model_id, wait_s=10.0)
                         with rt.state_lock:
                             rt.active = False
                             rt.phase = 'idle'
