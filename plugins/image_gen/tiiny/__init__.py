@@ -147,12 +147,29 @@ def _discover_live_inventory() -> dict[str, Any]:
         if npu is None and isinstance(meta.get('npu_usage'), (int, float)):
             npu = float(meta['npu_usage'])
         low = mid.lower()
+        desc = str(cap.get('desc') or meta.get('desc') or '').strip()
+        desc_low = desc.lower()
+        supported = [str(s) for s in (cap.get('supported') or meta.get('supported') or []) if isinstance(s, str)]
+        sup_low = ' '.join(supported).lower()
+        supports_edit = (
+            'image editing' in sup_low
+            or 'image editing' in desc_low
+            or 'edit' in low
+            or 'i2i' in low
+            or 'qwen-image' in low
+            or 'flux-3' in low
+            or 'hidream' in low
+        )
+        supports_multi_ref = ('multi-reference' in desc_low or 'up to ten reference' in desc_low or 'flux-3' in low)
         entry = {
             'id': mid,
             'routes': routes,
             'npu_usage': npu,
             'resident': bool(cap.get('resident') or meta.get('resident') or str(cap.get('status') or '').lower() == 'running'),
-            'supports_edit': ('qwen-image' in low or 'i2i' in low or 'edit' in low),
+            'supports_edit': supports_edit,
+            'supports_multi_ref': supports_multi_ref,
+            'desc': desc,
+            'supported': supported,
         }
         if 'image_generate' in routes:
             image_models.append(entry)
@@ -217,6 +234,28 @@ def _translate_prompt_to_english(prompt: str, model_id: str) -> str:
     return content or prompt
 
 
+def _unwrap_enhancer_output(raw_text: str, fallback: str) -> str:
+    """Clean <think> blocks and unwrap JSON objects returned by Qwen-Image-2.1-PE-T2I / PE-I2I."""
+    cleaned = re.sub(r'<think>.*?</think>', '', raw_text or '', flags=re.DOTALL).strip()
+    if not cleaned:
+        return fallback
+    # Strip optional markdown code fences
+    fence = re.match(r'^```(?:json)?\s*(.*?)\s*```$', cleaned, flags=re.DOTALL)
+    if fence:
+        cleaned = fence.group(1).strip()
+    if cleaned.startswith('{') and cleaned.endswith('}'):
+        try:
+            obj = json.loads(cleaned)
+            if isinstance(obj, dict):
+                for key in ('prompt', 'enhanced_prompt', 'rewritten_prompt', 'description', 'expanded_prompt', 'text', 'instruction'):
+                    val = obj.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+        except Exception:
+            pass
+    return cleaned or fallback
+
+
 def _enhance_prompt(prompt: str, enhancer_id: str, *, edit: bool = False, thinking: bool = False) -> str:
     sys_msg = (
         'Rewrite this image editing prompt clearly and concisely, preserving all requested details.'
@@ -231,15 +270,17 @@ def _enhance_prompt(prompt: str, enhancer_id: str, *, edit: bool = False, thinki
         ],
         'stream': False,
         'temperature': 0.3,
-        'max_tokens': 512,
+        'max_tokens': 768,
         'chat_template_kwargs': {'enable_thinking': bool(thinking)},
     }
     resp = _http_json('/v1/chat/completions', payload=payload, timeout_s=180.0)
     choices = resp.get('choices') or []
-    content = ((choices[0].get('message') or {}).get('content') or '').strip() if choices else ''
-    # Strip any leaked <think>...</think> block cleanly
-    content = re.sub(r'<think>.*?</think>', '', content, flags=re.DOTALL).strip()
-    return content or prompt
+    msg = (choices[0].get('message') or {}) if choices else {}
+    content = str(msg.get('content') or '').strip()
+    if not content and msg.get('reasoning_content'):
+        # Some builds put output in reasoning_content if thinking couldn't be disabled
+        content = str(msg.get('reasoning_content') or '').strip()
+    return _unwrap_enhancer_output(content, prompt)
 
 
 def _detect_image_ext(raw: bytes) -> str:
@@ -254,13 +295,22 @@ def _detect_image_ext(raw: bytes) -> str:
 
 def _default_steps_for(model_id: str) -> int:
     low = model_id.lower()
-    if 'turbo' in low or 'klein' in low:
+    if 'flux-3' in low or 'klein' in low:
+        return 16
+    if 'turbo' in low:
         return 8
     if 'hidream' in low:
-        return 12
+        return 28
     if 'qwen-image' in low:
         return 20
-    return 12
+    return 16
+
+
+def _default_guidance_for(model_id: str) -> float:
+    low = model_id.lower()
+    if 'flux-3' in low or 'klein' in low or 'hidream' in low:
+        return 0.0
+    return 1.0
 
 
 class TiinyImageProvider(ImageGenProvider):
@@ -271,7 +321,7 @@ class TiinyImageProvider(ImageGenProvider):
     def capabilities(self) -> dict[str, Any]:
         return {
             'modalities': ['text', 'image'],
-            'max_reference_images': 1,
+            'max_reference_images': 10,
             'creative_controls': ['creativity', 'thinking', 'resolution'],
         }
 
@@ -350,9 +400,19 @@ class TiinyImageProvider(ImageGenProvider):
                 aspect_ratio=aspect,
             )
 
-        # Resolve target image model strictly
+        # Resolve target image model strictly (smart auto selection uses live capabilities)
+        all_refs: list[str] = []
+        if image_url:
+            all_refs.append(image_url)
+        for r in refs:
+            if r not in all_refs:
+                all_refs.append(r)
+
         if requested_model == 'auto':
-            if is_edit:
+            if len(all_refs) > 1:
+                mr = [m for m in image_models if m.get('supports_multi_ref')]
+                chosen = mr[0] if mr else image_models[0]
+            elif is_edit:
                 edit_candidates = [m for m in image_models if m['supports_edit']]
                 chosen = edit_candidates[0] if edit_candidates else image_models[0]
             else:
@@ -433,7 +493,11 @@ class TiinyImageProvider(ImageGenProvider):
             size = _ASPECT_SIZES_1K[aspect]
 
         steps = int(kwargs.get('steps') or _default_steps_for(model_id))
-        guidance = float(kwargs.get('guidance_scale') if kwargs.get('guidance_scale') is not None else 1.0)
+        guidance = float(
+            kwargs.get('guidance_scale')
+            if kwargs.get('guidance_scale') is not None
+            else _default_guidance_for(model_id)
+        )
 
         gen_payload: dict[str, Any] = {
             'model': model_id,
@@ -446,7 +510,9 @@ class TiinyImageProvider(ImageGenProvider):
         }
         if kwargs.get('seed') is not None:
             gen_payload['seed'] = int(kwargs['seed'])
-        if source_ref:
+        if len(all_refs) > 1:
+            gen_payload['images'] = all_refs[:10]
+        elif source_ref:
             gen_payload['image'] = source_ref
 
         try:

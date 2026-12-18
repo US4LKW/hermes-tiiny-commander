@@ -41,6 +41,12 @@ class ModelRecord:
     npu_usage: float | None = None
     measured_context_limit: int | None = None
     measured_contradiction: bool = False
+    model_type: str = ''
+    params: str = ''
+    description: str = ''
+    supported: tuple[str, ...] = ()
+    input_modality: str = ''
+    output_modality: str = ''
 
 
 class DynamicRegistry:
@@ -99,8 +105,18 @@ class DynamicRegistry:
             )
             raw_npu = cap.get('declared_properties', {}).get('npu_usage')
             if raw_npu is None:
+                raw_npu = cap.get('npu_usage')
+            if raw_npu is None:
                 raw_npu = raw_row.get('npu_usage')
             npu_val = float(raw_npu) if isinstance(raw_npu, (int, float)) and not isinstance(raw_npu, bool) else None
+
+            m_type = str(cap.get('model_type') or cap.get('type') or raw_row.get('type') or '').strip()
+            m_params = str(cap.get('params') or raw_row.get('params') or '').strip()
+            m_desc = str(cap.get('desc') or cap.get('description') or raw_row.get('desc') or '').strip()
+            raw_sup = cap.get('supported') if isinstance(cap.get('supported'), list) else (raw_row.get('supported') if isinstance(raw_row.get('supported'), list) else [])
+            m_supported = tuple(str(s).strip() for s in raw_sup if isinstance(s, str) and s.strip())
+            m_in = str(cap.get('input') or raw_row.get('input') or '').strip()
+            m_out = str(cap.get('output') or raw_row.get('output') or '').strip()
 
             self.records[model_id] = ModelRecord(
                 model_id=model_id,
@@ -119,6 +135,12 @@ class DynamicRegistry:
                 npu_usage=npu_val,
                 measured_context_limit=m_limit,
                 measured_contradiction=contradiction,
+                model_type=m_type,
+                params=m_params,
+                description=m_desc,
+                supported=m_supported,
+                input_modality=m_in,
+                output_modality=m_out,
             )
 
     def is_fresh(self, *, now: float | None = None) -> bool:

@@ -62,7 +62,7 @@ def build_tiiny_prompt_section(
     status_fn: Any = None,
     models_fn: Any = None,
     docker_ready: bool | None = None,
-    max_chars: int = 2400,
+    max_chars: int = 3200,
 ) -> str:
     """Build live dynamic Markdown summary for Hermes's system prompt (never raises)."""
     try:
@@ -96,9 +96,13 @@ def build_tiiny_prompt_section(
     chat_models = [m for m in all_models if 'text' in (m.get('routes') or [])]
     img_models = [m for m in all_models if 'image_generate' in (m.get('routes') or [])]
     pe_models = [m for m in all_models if 'prompt_enhance' in (m.get('routes') or [])]
+    other_models = [
+        m for m in all_models
+        if not any(r in (m.get('routes') or []) for r in ('text', 'image_generate', 'prompt_enhance'))
+    ]
 
     if chat_models:
-        lines.append('- Installed chat models (dynamic; never assume unlisted models exist):')
+        lines.append('- Installed chat models (dynamic; call `tiiny_model_info` to learn any model\'s full capabilities):')
         for m in chat_models:
             mid = m.get('model_id', '')
             npu = m.get('npu_usage')
@@ -111,16 +115,25 @@ def build_tiiny_prompt_section(
             lines.append(f'  * `{mid}` ({npu_s} NPU, {ctx_s}, thinking: {th}; {hint}){prof}')
 
     if img_models:
-        img_str = ', '.join(f'`{m["model_id"]}` ({int(m["npu_usage"])}%)' if isinstance(m.get('npu_usage'), (int, float)) else f'`{m["model_id"]}`' for m in img_models)
-        lines.append(f'- Installed image models (`image_generate`, provider `tiiny`): {img_str}.')
+        img_str = ', '.join(
+            f'`{m["model_id"]}` ({int(m["npu_usage"])}%)' if isinstance(m.get('npu_usage'), (int, float)) else f'`{m["model_id"]}`'
+            for m in img_models
+        )
+        lines.append(f'- Installed image models (use `tiiny_image_generate` to pick model & enhancer): {img_str}.')
     if pe_models:
         pe_str = ', '.join(f'`{m["model_id"]}`' for m in pe_models)
-        lines.append(f'- Installed prompt enhancers: {pe_str}.')
+        lines.append(f'- Installed prompt enhancers (`tiiny_image_generate` `enhance=true/auto`): {pe_str}.')
+    if other_models:
+        oth_str = ', '.join(
+            f'`{m["model_id"]}` ({m.get("model_type") or "specialized"})' for m in other_models[:8]
+        )
+        lines.append(f'- Other specialized models installed (inspect via `tiiny_model_info`): {oth_str}.')
 
     sandbox_ok = is_docker_sandbox_ready() if docker_ready is None else bool(docker_ready)
     sandbox_rule = (
-        '  3. Code Sandbox: Isolated Docker sandbox is AVAILABLE (`docker` daemon accessible). '
-        'For programming, tests, and code execution, use the isolated Docker sandbox (`terminal` tool) '
+        '  3. Code Sandbox: `terminal` runs locally on this host, AND Isolated Docker sandbox is AVAILABLE '
+        '(`docker` daemon accessible). When testing untrusted or generated code safely, run it inside an '
+        'isolated container (`docker run --rm --network none -v <dir>:/work -w /work python:3.12-slim ...`) '
         'and verify tests independently before claiming success.'
         if sandbox_ok
         else '  3. Code Sandbox: Docker sandbox is NOT installed or not accessible on this host. '
@@ -130,10 +143,10 @@ def build_tiiny_prompt_section(
 
     lines.extend([
         '- Orchestration & Safety Rules:',
-        '  1. Respect the user\'s explicit model/Thinking choice; never silently substitute it.',
-        '  2. Single NPU hardware: serialize heavy delegations (`delegate_task` roles: `fast`, `general`, `coding`, `deep_coding`) — avoid launching multiple heavy models simultaneously. If a task stalls on one model, delegate/escalate cleanly to a stronger specialist and return verified results.',
+        '  1. Respect the user\'s explicit model/Thinking choice; never silently substitute it. If a user asks for a task without specifying a model (e.g. image creation, deep coding, quick summary), inspect installed models via `tiiny_models` / `tiiny_model_info` and choose the best fit.',
+        '  2. Single NPU hardware: serialize heavy delegations (`delegate_task` with `option`: `fast`, `general`, `coding`, `deep_coding`, `uncensored`) — avoid launching multiple heavy models simultaneously. If a task stalls, escalate cleanly to a stronger specialist and return verified results.',
         sandbox_rule,
-        '  4. Use `tiiny_status` / `tiiny_models` for live refresh, `tiiny_profile` for per-model sampling/Thinking defaults, and `tiiny_sync_models` if models were added/removed on Tiiny.',
+        '  4. For images, prefer `tiiny_image_generate` when selecting a specific model or deciding whether to run a prompt enhancer (`PE-T2I` / `PE-I2I`). Use `tiiny_model_info` whenever a new/unfamiliar model appears so you understand its exact parameters and purpose.',
     ])
 
     text = '\n'.join(lines)

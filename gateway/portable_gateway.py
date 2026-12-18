@@ -27,8 +27,10 @@ import logging
 import os
 from pathlib import Path
 import secrets
+import shutil
 import signal
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -214,6 +216,46 @@ class GatewayRuntime:
         self.phase = 'idle'
         self.request_id: str | None = None
         self.uncertain = False
+        self._unlock_lock = threading.Lock()
+        self._last_unlock_at = 0.0
+
+    def _find_tiiny_cli(self) -> str | None:
+        found = shutil.which('tiiny')
+        if found:
+            return found
+        home = Path.home()
+        for c in (home / '.local/tiiny/bin/tiiny', home / '.local/bin/tiiny', home / '.tiiny/bin/tiiny'):
+            if c.is_file() and os.access(c, os.X_OK):
+                return str(c)
+        return None
+
+    def maybe_unlock_device_on_502(self) -> bool:
+        """Attempt non-interactive `tiiny login` once per 60s when Tiiny returns HTTP 502 after reboot."""
+        now = time.monotonic()
+        with self._unlock_lock:
+            if (now - self._last_unlock_at) < 60.0:
+                return False
+            self._last_unlock_at = now
+        cli = self._find_tiiny_cli()
+        if not cli:
+            return False
+        try:
+            LOG.info('Upstream returned HTTP 502; attempting automatic `tiiny login` device unlock...')
+            p = subprocess.run(
+                [cli, 'login'],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=20.0,
+            )
+            if p.returncode == 0:
+                LOG.info('Automatic `tiiny login` unlock succeeded.')
+                return True
+            LOG.warning('Automatic `tiiny login` exited with code %d', p.returncode)
+        except Exception as exc:
+            LOG.warning('Automatic `tiiny login` unlock failed: %s', type(exc).__name__)
+        return False
 
     def auth_ok(self, auth_header: str | None) -> bool:
         if not self.client_keys:
@@ -242,7 +284,7 @@ class GatewayRuntime:
                 'media_lifecycle': 'release_request_owned_after_success',
             }
 
-    def upstream_json(self, path: str, *, payload: dict[str, Any] | None = None, timeout_s: float = 30.0) -> tuple[int, Any]:
+    def upstream_json(self, path: str, *, payload: dict[str, Any] | None = None, timeout_s: float = 30.0, _retried_unlock: bool = False) -> tuple[int, Any]:
         url = self.device_url + path
         headers = {'Accept': 'application/json'}
         if self.api_key:
@@ -260,6 +302,8 @@ class GatewayRuntime:
                 raw = resp.read(MAX_REQ_BYTES + 1)
                 return resp.status, (json.loads(raw.decode('utf-8')) if raw else {})
         except urllib.error.HTTPError as exc:
+            if exc.code == 502 and not _retried_unlock and self.maybe_unlock_device_on_502():
+                return self.upstream_json(path, payload=payload, timeout_s=timeout_s, _retried_unlock=True)
             raw = exc.read(65536)
             try:
                 body = json.loads(raw.decode('utf-8', errors='replace'))
@@ -352,14 +396,33 @@ class GatewayRuntime:
 
             oai_row = oai_by_id.get(mid) or {}
             ctx_tokens = (
-                oai_row.get('context_length')
+                oai_row.get('context_window')
+                or oai_row.get('context_length')
                 or oai_row.get('max_model_len')
+                or row.get('context_window')
                 or row.get('context_length')
                 or row.get('max_context_length')
-                or 131072
             )
             if not isinstance(ctx_tokens, int) or ctx_tokens <= 0:
-                ctx_tokens = 131072
+                # Parse declared context window from Model Store description (e.g. "256K tokens") before 128K fallback
+                desc_txt = str(row.get('desc') or '')
+                if '256k' in desc_txt.lower():
+                    ctx_tokens = 262144
+                elif '128k' in desc_txt.lower():
+                    ctx_tokens = 131072
+                elif '64k' in desc_txt.lower():
+                    ctx_tokens = 65536
+                elif '32k' in desc_txt.lower():
+                    ctx_tokens = 32768
+                else:
+                    ctx_tokens = 131072
+
+            raw_desc = str(row.get('desc') or '').strip()
+            raw_type = str(row.get('type') or row.get('model_type') or '').strip()
+            raw_params = str(row.get('params') or '').strip()
+            raw_input = str(row.get('input') or '').strip()
+            raw_output = str(row.get('output') or '').strip()
+            raw_supported = [str(s).strip() for s in (row.get('supported') or []) if isinstance(s, str) and s.strip()]
 
             thinking = self._build_thinking_modes(oai_row.get('thinking') or row.get('thinking'))
             rec_core = {
@@ -371,6 +434,12 @@ class GatewayRuntime:
                 'routes': routes,
                 'npu_usage': float(npu_usage) if isinstance(npu_usage, (int, float)) else None,
                 'thinking': thinking,
+                'model_type': raw_type,
+                'params': raw_params,
+                'input': raw_input,
+                'output': raw_output,
+                'supported': raw_supported,
+                'desc': raw_desc,
                 'execution_authorized': False,
                 'requires_fresh_admission': True,
             }
@@ -383,6 +452,10 @@ class GatewayRuntime:
                 'resident': is_resident,
                 'npu_usage': rec_core['npu_usage'],
                 'routes': routes,
+                'type': raw_type,
+                'params': raw_params,
+                'supported': raw_supported,
+                'desc': raw_desc,
             })
 
             if 'text' in routes:
@@ -391,6 +464,16 @@ class GatewayRuntime:
                 entry['id'] = mid
                 entry['object'] = 'model'
                 entry['resident'] = is_resident
+                entry['context_window'] = ctx_tokens
+                entry['context_length'] = ctx_tokens
+                if raw_type:
+                    entry['type'] = raw_type
+                if raw_params:
+                    entry['params'] = raw_params
+                if raw_supported:
+                    entry['supported'] = raw_supported
+                if raw_desc:
+                    entry['desc'] = raw_desc
                 if rec_core['npu_usage'] is not None:
                     entry['npu_usage'] = rec_core['npu_usage']
                 entry['tiiny_context'] = {
@@ -528,6 +611,16 @@ def make_handler(rt: GatewayRuntime) -> type[BaseHTTPRequestHandler]:
                 return
 
             model_id = str(body.get('model') or '')
+            # Belt-and-suspenders TiinyOS 0.1.62+ compatibility: top-level reasoning_effort="none"/"off"
+            # cannot turn thinking off on Tiiny (causes HTTP 502 on Qwen4); translate to chat_template_kwargs.
+            if path == '/v1/chat/completions':
+                re_val = body.get('reasoning_effort')
+                if isinstance(re_val, str) and re_val.strip().lower() in ('none', 'off'):
+                    body.pop('reasoning_effort', None)
+                    ctk = body.get('chat_template_kwargs') if isinstance(body.get('chat_template_kwargs'), dict) else {}
+                    ctk.setdefault('enable_thinking', False)
+                    body['chat_template_kwargs'] = ctk
+                    raw_body = json.dumps(body, ensure_ascii=False).encode('utf-8')
             op_token = self.headers.get('X-Tiiny-Operation-Id', '').strip()
             op_proof = self.headers.get('X-Tiiny-Operation-Proof', '').strip()
             track_receipt = bool(op_token and op_proof)
@@ -571,7 +664,7 @@ def make_handler(rt: GatewayRuntime) -> type[BaseHTTPRequestHandler]:
                 except Exception:
                     pass
 
-        def _proxy_stream(self, path: str, raw_body: bytes) -> None:
+        def _proxy_stream(self, path: str, raw_body: bytes, *, _retried_unlock: bool = False) -> None:
             u = urllib.parse.urlsplit(rt.device_url)
             conn_cls = http.client.HTTPSConnection if u.scheme == 'https' else http.client.HTTPConnection
             conn = conn_cls(u.hostname, u.port or (443 if u.scheme == 'https' else 80), timeout=600.0)
@@ -581,6 +674,10 @@ def make_handler(rt: GatewayRuntime) -> type[BaseHTTPRequestHandler]:
             try:
                 conn.request('POST', path, body=raw_body, headers=hdrs)
                 up = conn.getresponse()
+                if up.status == 502 and not _retried_unlock and rt.maybe_unlock_device_on_502():
+                    conn.close()
+                    self._proxy_stream(path, raw_body, _retried_unlock=True)
+                    return
                 self.send_response(up.status)
                 self.send_header('Content-Type', up.getheader('Content-Type', 'text/event-stream'))
                 self.send_header('Cache-Control', 'no-cache')
@@ -593,7 +690,10 @@ def make_handler(rt: GatewayRuntime) -> type[BaseHTTPRequestHandler]:
                     self.wfile.write(chunk)
                     self.wfile.flush()
             finally:
-                conn.close()
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     return Handler
 

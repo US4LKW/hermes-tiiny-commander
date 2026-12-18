@@ -14,6 +14,8 @@ requires_hermes: ">=1.0.0"
 provides_tools:
   - tiiny_status
   - tiiny_models
+  - tiiny_model_info
+  - tiiny_image_generate
   - tiiny_sync_models
   - tiiny_profile
 provides_hooks:

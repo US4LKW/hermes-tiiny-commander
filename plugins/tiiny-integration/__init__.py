@@ -19,7 +19,9 @@ from .llm_middleware import apply_tiiny_profile_middleware
 from .prompt_section import render_tiiny_prompt_section
 from .service import (
     format_slash_output,
+    generate_tiiny_image,
     get_tiiny_status,
+    inspect_tiiny_model,
     list_tiiny_models,
     manage_residency_mode,
     manage_tiiny_profile,
@@ -101,6 +103,82 @@ _PROFILE_SCHEMA: dict[str, Any] = {
     },
 }
 
+_MODEL_INFO_SCHEMA: dict[str, Any] = {
+    'name': 'tiiny_model_info',
+    'description': (
+        'Inspect the full official Tiiny Model Store description, capabilities, supported tasks, '
+        'parameter count, NPU usage, context window, Thinking modes, and usage instructions for '
+        'ANY installed model on Tiiny Pocket Lab (including newly downloaded models).'
+    ),
+    'parameters': {
+        'type': 'object',
+        'properties': {
+            'model_id': {
+                'type': 'string',
+                'description': 'Exact or partial model ID from `tiiny_models`.',
+            },
+        },
+        'required': ['model_id'],
+        'additionalProperties': False,
+    },
+}
+
+_IMAGE_GEN_SCHEMA: dict[str, Any] = {
+    'name': 'tiiny_image_generate',
+    'description': (
+        'Generate or edit an image locally on Tiiny Pocket Lab with full dynamic control over '
+        'which installed image model to use (`model`), whether to expand the prompt with an '
+        'installed prompt enhancer (`enhance`: auto/true/false, `enhancer_model`), single or '
+        'multi-reference image editing (`image_url`, `reference_image_urls`), resolution/size, '
+        'steps, guidance_scale, and seed. Call `tiiny_model_info` first if unsure which installed '
+        'image model best fits the task.'
+    ),
+    'parameters': {
+        'type': 'object',
+        'properties': {
+            'prompt': {'type': 'string', 'description': 'Image generation or editing prompt.'},
+            'model': {
+                'type': 'string',
+                'description': 'Exact installed image model ID from `tiiny_models`, or "auto" to select dynamically.',
+                'default': 'auto',
+            },
+            'enhance': {
+                'type': 'string',
+                'enum': ['auto', 'true', 'false'],
+                'description': 'Whether to run an installed prompt enhancer (PE-T2I / PE-I2I) before generation.',
+                'default': 'auto',
+            },
+            'enhancer_model': {
+                'type': 'string',
+                'description': 'Optional explicit prompt enhancer model ID (e.g. Qwen/Qwen-Image-2.1-PE-T2I or PE-I2I).',
+            },
+            'aspect_ratio': {
+                'type': 'string',
+                'enum': ['square', 'landscape', 'portrait'],
+                'default': 'square',
+            },
+            'resolution': {
+                'type': 'string',
+                'enum': ['FAST', '1K', '2K'],
+                'default': '1K',
+            },
+            'size': {'type': 'string', 'description': 'Optional explicit WxH size (e.g. "1024x1024", "1536x864").'},
+            'steps': {'type': 'integer', 'description': 'Optional inference step count (auto-picked per model if omitted).'},
+            'guidance_scale': {'type': 'number', 'description': 'Optional guidance scale (0.0 for flux-3/HiDream, 1.0 for Qwen-Image).'},
+            'negative_prompt': {'type': 'string', 'description': 'Optional negative prompt.'},
+            'seed': {'type': 'integer', 'description': 'Optional fixed integer seed for reproducibility.'},
+            'image_url': {'type': 'string', 'description': 'Optional source image URL, data URI, or local file path for editing.'},
+            'reference_image_urls': {
+                'type': 'array',
+                'items': {'type': 'string'},
+                'description': 'Optional list of reference image paths/URLs (up to 10 for multi-reference models like flux-3).',
+            },
+        },
+        'required': ['prompt'],
+        'additionalProperties': False,
+    },
+}
+
 
 def _tool_status(args: dict[str, Any], **kwargs: Any) -> str:
     return json.dumps(get_tiiny_status(), ensure_ascii=False, sort_keys=True)
@@ -130,6 +208,34 @@ def _tool_profile(args: dict[str, Any], **kwargs: Any) -> str:
     )
 
 
+def _tool_model_info(args: dict[str, Any], **kwargs: Any) -> str:
+    d = args if isinstance(args, dict) else {}
+    return json.dumps(inspect_tiiny_model(str(d.get('model_id') or '')), ensure_ascii=False, sort_keys=True)
+
+
+def _tool_image_generate(args: dict[str, Any], **kwargs: Any) -> str:
+    d = args if isinstance(args, dict) else {}
+    return json.dumps(
+        generate_tiiny_image(
+            prompt=str(d.get('prompt') or ''),
+            model=str(d.get('model') or 'auto'),
+            enhance=d.get('enhance', 'auto'),
+            enhancer_model=d.get('enhancer_model'),
+            aspect_ratio=str(d.get('aspect_ratio') or 'square'),
+            size=d.get('size'),
+            resolution=str(d.get('resolution') or '1K'),
+            steps=d.get('steps'),
+            guidance_scale=d.get('guidance_scale'),
+            negative_prompt=d.get('negative_prompt'),
+            seed=d.get('seed'),
+            image_url=d.get('image_url'),
+            reference_image_urls=d.get('reference_image_urls'),
+        ),
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+
+
 def handle_slash_command(raw_args: str = '') -> str:
     """In-session `/tiiny [status|models|sync|profile]` handler."""
     parts = [p for p in (raw_args or '').strip().split() if p]
@@ -151,10 +257,13 @@ def handle_slash_command(raw_args: str = '') -> str:
         if act in ('show', 'preset', 'reset'):
             return format_slash_output('profile', manage_tiiny_profile(action=act, model_id=model_id))
         return 'Usage: /tiiny profile [show [model_id] | preset <model_id> | reset <model_id>]'
+    if sub == 'info':
+        target_mid = rest[0] if rest else ''
+        return format_slash_output('info', inspect_tiiny_model(target_mid))
     if sub == 'mode':
         new_mode = rest[0].lower() if rest else None
         return format_slash_output('mode', manage_residency_mode(mode=new_mode))
-    return 'Usage: /tiiny [status | models [modality] [--resident] | sync [--apply] | mode [multi_fit|single_model] | profile [show|preset|reset]]'
+    return 'Usage: /tiiny [status | models [modality] [--resident] | info <model_id> | sync [--apply] | mode [multi_fit|single_model] | profile [show|preset|reset]]'
 
 
 def _setup_cli(parser: Any) -> None:
@@ -189,6 +298,10 @@ def _setup_cli(parser: Any) -> None:
     pp.add_argument('--notes', default=None)
     pp.add_argument('--json', action='store_true', dest='as_json', help='Print raw JSON output')
 
+    ip = sub.add_parser('info', help='Inspect full Model Store description and capabilities of any installed Tiiny model')
+    ip.add_argument('model_id', help='Exact or partial model ID')
+    ip.add_argument('--json', action='store_true', dest='as_json', help='Print raw JSON output')
+
     rmp = sub.add_parser('mode', help='Show or switch NPU residency mode (multi_fit vs single_model)')
     rmp.add_argument('residency_mode', choices=['multi_fit', 'single_model'], nargs='?', default=None)
     rmp.add_argument('--json', action='store_true', dest='as_json', help='Print raw JSON output')
@@ -219,6 +332,8 @@ def _handle_cli(args: Any) -> int:
             model_id=getattr(args, 'model_id', None),
             settings=settings or None,
         )
+    elif action == 'info':
+        payload = inspect_tiiny_model(getattr(args, 'model_id', '') or '')
     elif action == 'mode':
         payload = manage_residency_mode(mode=getattr(args, 'residency_mode', None))
     else:
@@ -261,6 +376,20 @@ def register(ctx: Any) -> None:
         handler=_tool_profile,
         description='Inspect, validate, save, or reset per-model default parameters in tiiny-model-profiles.json.',
     )
+    ctx.register_tool(
+        name='tiiny_model_info',
+        toolset='tiiny',
+        schema=_MODEL_INFO_SCHEMA,
+        handler=_tool_model_info,
+        description='Inspect full Tiiny Model Store description, supported tasks, and usage of any installed model.',
+    )
+    ctx.register_tool(
+        name='tiiny_image_generate',
+        toolset='tiiny',
+        schema=_IMAGE_GEN_SCHEMA,
+        handler=_tool_image_generate,
+        description='Generate or edit images locally on Tiiny with explicit model and prompt-enhancer selection.',
+    )
     ctx.register_hook('transform_api_error_classification', transform_api_error_classification)
     ctx.register_middleware('llm_request', apply_tiiny_profile_middleware)
     if hasattr(ctx, 'register_system_prompt_section'):
@@ -268,7 +397,7 @@ def register(ctx: Any) -> None:
             'tiiny_pocket_lab',
             render_tiiny_prompt_section,
             position='after_memory',
-            max_chars=2400,
+            max_chars=3200,
         )
     ctx.register_command(
         'tiiny',

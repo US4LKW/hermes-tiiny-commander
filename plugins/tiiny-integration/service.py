@@ -7,10 +7,16 @@ and are validated against live `/catalog` declarations.
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 from pathlib import Path
+import re
+import secrets
+import time
 from typing import Any
+import urllib.error
+import urllib.request
 
 from .core import _CORE_DIR  # noqa: F401 - ensures core modules resolve cleanly
 from .core.config_sync import sync_config_if_needed
@@ -164,12 +170,20 @@ def list_tiiny_models(
                 continue
             if only_resident and not rec.resident:
                 continue
+            first_sent = ''
+            if rec.description:
+                first_para = rec.description.splitlines()[0].strip()
+                first_sent = first_para[:200] + ('...' if len(first_para) > 200 else '')
             rows.append({
                 'model_id': rec.model_id,
                 'status': rec.status,
                 'resident': rec.resident,
                 'installed_ready': rec.installed_ready,
                 'routes': list(rec.routes),
+                'model_type': rec.model_type,
+                'params': rec.params,
+                'supported': list(rec.supported),
+                'summary': first_sent,
                 'npu_usage': rec.npu_usage,
                 'declared_context_window': rec.declared_context_window,
                 'declared_input_limit': rec.declared_input_limit,
@@ -186,6 +200,345 @@ def list_tiiny_models(
             'models': rows,
         }
     except (GatewayError, OSError, ValueError) as exc:
+        return {
+            'ok': False,
+            'error_code': getattr(exc, 'code', type(exc).__name__),
+            'error': str(exc),
+        }
+
+
+def inspect_tiiny_model(
+    model_id: str,
+    *,
+    client: GatewayClient | None = None,
+    profile_path: Path | None = None,
+) -> dict[str, Any]:
+    """Return full live passport (description, capabilities, NPU %, context, Thinking, how_to_use) for ANY installed Tiiny model."""
+    try:
+        mid = str(model_id or '').strip()
+        if not mid:
+            return {'ok': False, 'error_code': 'MODEL_ID_REQUIRED', 'error': 'model_id is required.'}
+        gw = client or resolve_client()
+        reg = DynamicRegistry(gw.catalog(), gw.models())
+        rec = reg.records.get(mid)
+        if rec is None:
+            low = mid.lower()
+            matches = [m for m in sorted(reg.records.keys()) if low in m.lower()]
+            if len(matches) == 1:
+                rec = reg.records[matches[0]]
+                mid = rec.model_id
+            else:
+                return {
+                    'ok': False,
+                    'error_code': 'MODEL_NOT_FOUND',
+                    'error': f'Model {mid!r} is not installed on Tiiny Pocket Lab.',
+                    'suggestions': matches[:8],
+                    'installed_count': len(reg.records),
+                }
+        saved_profiles = resolve_profile_store(profile_path).load()
+        routes = list(rec.routes)
+        if 'image_generate' in routes:
+            how_to_use = (
+                f'Call `tiiny_image_generate(prompt=..., model="{mid}", enhance="auto"|true|false)` '
+                'to generate or edit images using this model.'
+            )
+        elif 'prompt_enhance' in routes:
+            how_to_use = (
+                f'Pass `enhancer_model="{mid}", enhance=true` to `tiiny_image_generate` '
+                'to expand short image or edit prompts before generation.'
+            )
+        elif 'text' in routes:
+            how_to_use = (
+                'Chat/reasoning model accessible via active Hermes chat, `delegate_task` (if mapped in `delegation`), '
+                'and tunable via `tiiny_profile`.'
+            )
+        else:
+            mtype = rec.model_type or 'specialized'
+            how_to_use = (
+                f'Installed specialized Tiiny model ({mtype}). Inspect `description` for supported TiinyOS API routes and parameters.'
+            )
+        return {
+            'ok': True,
+            'model_id': rec.model_id,
+            'status': rec.status,
+            'resident': rec.resident,
+            'installed_ready': rec.installed_ready,
+            'model_type': rec.model_type,
+            'params': rec.params,
+            'routes': routes,
+            'supported': list(rec.supported),
+            'input_modality': rec.input_modality,
+            'output_modality': rec.output_modality,
+            'npu_usage': rec.npu_usage,
+            'declared_context_window': rec.declared_context_window,
+            'declared_input_limit': rec.declared_input_limit,
+            'thinking_modes': list(rec.thinking_modes),
+            'description': rec.description[:3500],
+            'profile': saved_profiles.get(rec.model_id),
+            'recommended_preset': recommended_preset_for_model(rec.model_id, reg),
+            'how_to_use': how_to_use,
+        }
+    except (GatewayError, OSError, ValueError) as exc:
+        return {
+            'ok': False,
+            'error_code': getattr(exc, 'code', type(exc).__name__),
+            'error': str(exc),
+        }
+
+
+_IMG_SIZES = {
+    'FAST': {'square': '512x512', 'landscape': '768x512', 'portrait': '512x768'},
+    '1K': {'square': '1024x1024', 'landscape': '1280x768', 'portrait': '768x1280'},
+    '2K': {'square': '1536x1536', 'landscape': '1536x1024', 'portrait': '1024x1536'},
+}
+
+
+def _to_data_uri_if_local(ref: str) -> str:
+    s = ref.strip()
+    if s.startswith(('http://', 'https://', 'data:')):
+        return s
+    p = Path(s).expanduser()
+    if p.is_file():
+        raw = p.read_bytes()
+        mime = 'image/png'
+        if raw.startswith(b'\xff\xd8\xff'):
+            mime = 'image/jpeg'
+        elif raw.startswith(b'RIFF') and raw[8:12] == b'WEBP':
+            mime = 'image/webp'
+        return f'data:{mime};base64,{base64.b64encode(raw).decode("ascii")}'
+    return s
+
+
+def _unwrap_pe_text(raw_text: str, fallback: str) -> str:
+    cleaned = re.sub(r'<think>.*?</think>', '', raw_text or '', flags=re.DOTALL).strip()
+    if not cleaned:
+        return fallback
+    fence = re.match(r'^```(?:json)?\s*(.*?)\s*```$', cleaned, flags=re.DOTALL)
+    if fence:
+        cleaned = fence.group(1).strip()
+    if cleaned.startswith('{') and cleaned.endswith('}'):
+        try:
+            obj = json.loads(cleaned)
+            if isinstance(obj, dict):
+                for key in ('prompt', 'enhanced_prompt', 'rewritten_prompt', 'description', 'expanded_prompt', 'text', 'instruction'):
+                    val = obj.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+        except Exception:
+            pass
+    return cleaned or fallback
+
+
+def _default_img_params(model_id: str) -> tuple[int, float]:
+    low = model_id.lower()
+    if 'flux-3' in low or 'klein' in low:
+        return 16, 0.0
+    if 'hidream' in low:
+        return 28, 0.0
+    if 'qwen-image' in low:
+        return 20, 1.0
+    if 'turbo' in low:
+        return 8, 1.0
+    return 16, 1.0
+
+
+def generate_tiiny_image(
+    *,
+    prompt: str,
+    model: str = 'auto',
+    enhance: Any = 'auto',
+    enhancer_model: str | None = None,
+    aspect_ratio: str = 'square',
+    size: str | None = None,
+    resolution: str = '1K',
+    steps: int | None = None,
+    guidance_scale: float | None = None,
+    negative_prompt: str | None = None,
+    seed: int | None = None,
+    image_url: str | None = None,
+    reference_image_urls: list[str] | None = None,
+    client: GatewayClient | None = None,
+) -> dict[str, Any]:
+    """Generate or edit an image via local Tiiny Gateway with full dynamic model & enhancer selection."""
+    start = time.monotonic()
+    clean_prompt = str(prompt or '').strip()
+    if not clean_prompt:
+        return {'ok': False, 'error_code': 'PROMPT_REQUIRED', 'error': 'prompt is required.'}
+    try:
+        gw = client or resolve_client()
+        reg = DynamicRegistry(gw.catalog(), gw.models())
+
+        img_recs = [
+            rec for rec in reg.records.values()
+            if rec.installed_ready and 'image_generate' in rec.routes
+        ]
+        pe_recs = [
+            rec for rec in reg.records.values()
+            if rec.installed_ready and 'prompt_enhance' in rec.routes
+        ]
+        if not img_recs:
+            return {'ok': False, 'error_code': 'NO_IMAGE_MODELS', 'error': 'No image generation models are installed on Tiiny.'}
+
+        refs: list[str] = []
+        if isinstance(image_url, str) and image_url.strip():
+            refs.append(_to_data_uri_if_local(image_url))
+        if isinstance(reference_image_urls, list):
+            for r in reference_image_urls:
+                if isinstance(r, str) and r.strip():
+                    u = _to_data_uri_if_local(r)
+                    if u not in refs:
+                        refs.append(u)
+        is_edit = bool(refs)
+
+        req_model = str(model or 'auto').strip()
+        installed_img_ids = [r.model_id for r in img_recs]
+        if req_model == 'auto':
+            def _score_img(r: Any) -> tuple[Any, ...]:
+                dlow = (r.description or '').lower()
+                mlow = r.model_id.lower()
+                multi_ok = ('multi-reference' in dlow or 'up to ten reference' in dlow or 'flux-3' in mlow)
+                edit_ok = ('image editing' in ' '.join(r.supported).lower() or 'edit' in dlow or 'qwen-image' in mlow or 'flux-3' in mlow or 'hidream' in mlow)
+                if len(refs) > 1:
+                    return (not multi_ok, not r.resident, r.npu_usage if r.npu_usage is not None else 999.0, r.model_id)
+                if is_edit:
+                    return (not edit_ok, not r.resident, r.npu_usage if r.npu_usage is not None else 999.0, r.model_id)
+                return (not r.resident, r.npu_usage if r.npu_usage is not None else 999.0, r.model_id)
+
+            img_recs.sort(key=_score_img)
+            chosen_id = img_recs[0].model_id
+        else:
+            if req_model not in installed_img_ids:
+                return {
+                    'ok': False,
+                    'error_code': 'IMAGE_MODEL_NOT_INSTALLED',
+                    'error': f"Requested image model '{req_model}' is not installed. Available: {', '.join(installed_img_ids)}.",
+                    'available_image_models': installed_img_ids,
+                }
+            chosen_id = req_model
+
+        def _post_gw(path: str, payload: dict[str, Any], timeout_s: float = 600.0) -> dict[str, Any]:
+            url = gw.base_url.rstrip('/') + path
+            headers = {'Accept': 'application/json', 'Content-Type': 'application/json'}
+            key = gw._read_key()
+            if key:
+                headers['Authorization'] = f'Bearer {key}'
+            data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            req = urllib.request.Request(url, data=data, headers=headers, method='POST')
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=timeout_s) as resp:
+                return json.loads(resp.read(64 * 1024 * 1024).decode('utf-8'))
+
+        installed_pe_ids = sorted(r.model_id for r in pe_recs)
+        if isinstance(enhance, bool):
+            want_enhance = enhance
+        elif isinstance(enhance, str) and enhance.strip().lower() in ('true', 'yes', '1', 'on'):
+            want_enhance = True
+        elif isinstance(enhance, str) and enhance.strip().lower() in ('false', 'no', '0', 'off'):
+            want_enhance = False
+        else:
+            want_enhance = bool(installed_pe_ids) and len(clean_prompt) < 140 and ('qwen-image' in chosen_id.lower())
+
+        effective_prompt = clean_prompt
+        enhancer_used: str | None = None
+        if want_enhance or enhancer_model:
+            if enhancer_model:
+                if enhancer_model not in installed_pe_ids:
+                    return {
+                        'ok': False,
+                        'error_code': 'ENHANCER_NOT_INSTALLED',
+                        'error': f"Prompt enhancer '{enhancer_model}' is not installed. Available: {', '.join(installed_pe_ids) or 'none'}.",
+                    }
+                pe_id = enhancer_model
+            else:
+                want_tok = 'pe-i2i' if is_edit else 'pe-t2i'
+                pe_id = next((p for p in installed_pe_ids if want_tok in p.lower()), installed_pe_ids[0] if installed_pe_ids else '')
+            if pe_id:
+                sys_p = (
+                    'Rewrite this image editing request into a clear, detailed English editing instruction.'
+                    if is_edit
+                    else 'Expand this short image idea into a vivid, well-composed English image prompt.'
+                )
+                pe_resp = _post_gw(
+                    '/v1/chat/completions',
+                    {
+                        'model': pe_id,
+                        'messages': [
+                            {'role': 'system', 'content': sys_p},
+                            {'role': 'user', 'content': effective_prompt},
+                        ],
+                        'stream': False,
+                        'temperature': 0.3,
+                        'max_tokens': 768,
+                        'chat_template_kwargs': {'enable_thinking': False},
+                    },
+                    timeout_s=180.0,
+                )
+                ch = pe_resp.get('choices') or []
+                msg = (ch[0].get('message') or {}) if ch else {}
+                raw_pe = str(msg.get('content') or msg.get('reasoning_content') or '')
+                effective_prompt = _unwrap_pe_text(raw_pe, effective_prompt)
+                enhancer_used = pe_id
+
+        ar = str(aspect_ratio or 'square').strip().lower()
+        if ar not in ('square', 'landscape', 'portrait'):
+            ar = 'square'
+        res_key = str(resolution or '1K').strip().upper()
+        if res_key not in _IMG_SIZES:
+            res_key = '1K'
+        eff_size = size.strip() if (isinstance(size, str) and re.fullmatch(r'\d+x\d+', size.strip())) else _IMG_SIZES[res_key][ar]
+        def_steps, def_guidance = _default_img_params(chosen_id)
+        eff_steps = int(steps) if steps is not None else def_steps
+        eff_guidance = float(guidance_scale) if guidance_scale is not None else def_guidance
+
+        gen_payload: dict[str, Any] = {
+            'model': chosen_id,
+            'prompt': effective_prompt,
+            'size': eff_size,
+            'steps': eff_steps,
+            'guidance_scale': eff_guidance,
+            'n': 1,
+            'response_format': 'b64_json',
+        }
+        if isinstance(negative_prompt, str) and negative_prompt.strip():
+            gen_payload['negative_prompt'] = negative_prompt.strip()
+        if seed is not None:
+            gen_payload['seed'] = int(seed)
+        if len(refs) > 1:
+            gen_payload['images'] = refs[:10]
+        elif refs:
+            gen_payload['image'] = refs[0]
+
+        gen_resp = _post_gw('/v1/images/generations', gen_payload, timeout_s=600.0)
+        items = gen_resp.get('data') or []
+        b64 = items[0].get('b64_json') if (items and isinstance(items[0], dict)) else None
+        if not isinstance(b64, str) or not b64:
+            return {'ok': False, 'error_code': 'NO_IMAGE_PAYLOAD', 'error': 'Tiiny Gateway returned no b64_json payload.', 'model': chosen_id}
+
+        raw_bytes = base64.b64decode(b64)
+        ext = 'png'
+        if raw_bytes.startswith(b'\xff\xd8\xff'):
+            ext = 'jpg'
+        elif raw_bytes.startswith(b'RIFF') and raw_bytes[8:12] == b'WEBP':
+            ext = 'webp'
+
+        out_dir = resolve_hermes_home() / 'generated_images'
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f'tiiny_{time.strftime("%Y%m%d_%H%M%S")}_{secrets.token_hex(4)}.{ext}'
+        out_path.write_bytes(raw_bytes)
+        return {
+            'ok': True,
+            'image': str(out_path),
+            'model': chosen_id,
+            'enhancer_model': enhancer_used,
+            'effective_prompt': effective_prompt,
+            'size': eff_size,
+            'steps': eff_steps,
+            'guidance_scale': eff_guidance,
+            'bytes': len(raw_bytes),
+            'format': ext,
+            'elapsed_s': round(time.monotonic() - start, 2),
+        }
+    except (GatewayError, urllib.error.HTTPError, OSError, ValueError) as exc:
         return {
             'ok': False,
             'error_code': getattr(exc, 'code', type(exc).__name__),
@@ -401,6 +754,17 @@ def format_slash_output(subcmd: str, payload: dict[str, Any]) -> str:
         if act == 'reset':
             return f"Profile reset for {payload.get('model_id')}: removed={payload.get('removed')}"
         return f"Profile saved ({act}) for {payload.get('model_id')}: {json.dumps(payload.get('profile'), sort_keys=True)}"
+
+    if subcmd == 'info':
+        lines = [
+            f"Tiiny Model: {payload.get('model_id')} [{payload.get('status')}] ({payload.get('model_type') or 'model'}, {payload.get('params') or '?'})",
+            f"  NPU: {payload.get('npu_usage')}% | Routes: {', '.join(payload.get('routes') or []) or 'specialized'} | Supported: {', '.join(payload.get('supported') or []) or '-'}",
+            f"  Context: {payload.get('declared_context_window') or '-'} | Thinking: {', '.join(payload.get('thinking_modes') or []) or '-'}",
+            f"  How to use: {payload.get('how_to_use') or ''}",
+        ]
+        if payload.get('description'):
+            lines.append(f"\n{payload['description'][:1200]}")
+        return '\n'.join(lines)
 
     if subcmd == 'mode':
         mode = payload.get('residency_mode')

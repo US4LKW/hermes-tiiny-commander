@@ -715,11 +715,26 @@ def install_plugins_atomic(release_root: Path, binary: str, log: LogFn) -> dict[
         if vrc != 0:
             log((vout + '\n' + verr).strip())
             raise RuntimeError(f'Plugin `{label}` failed `hermes plugins validate`.')
+
+    # Ensure official `advanced-delegation` plugin is installed so role-based model_map delegation works out of the box
+    adv_dir = plugins_dir / 'advanced-delegation'
+    if (adv_dir / 'plugin.yaml').is_file():
+        log(f'Official plugin `advanced-delegation` already installed at {adv_dir}.')
+        results['advanced-delegation'] = {'path': str(adv_dir), 'installed': True}
+    else:
+        log('Installing official `advanced-delegation` plugin for dynamic role-based subagent routing...')
+        arc, _ = _run_streaming([binary, 'plugins', 'install', 'advanced-delegation'], log, prefix='advanced-delegation', timeout_s=180.0)
+        adv_ok = (adv_dir / 'plugin.yaml').is_file()
+        results['advanced-delegation'] = {'path': str(adv_dir), 'installed': adv_ok, 'rc': arc}
+        if adv_ok:
+            log('Official plugin `advanced-delegation` installed successfully.')
+        else:
+            log(f'  Note: `advanced-delegation` could not be installed right now (rc={arc}); default delegation will be used.')
     return results
 
 
-def _choose_optimal_default_tiiny_model(hhome: Path) -> tuple[str | None, list[str]]:
-    """Query local Tiiny Gateway /catalog and pick the optimal installed chat model for fresh configs."""
+def _fetch_live_chat_rows(hhome: Path) -> list[dict[str, Any]]:
+    """Query local Tiiny Gateway /catalog and return installed ready chat model rows."""
     client_key = None
     for kf in (hhome / 'tiiny-gateway-client.key', hhome / 'tiiny-context-client-v87.key'):
         if kf.is_file():
@@ -738,18 +753,103 @@ def _choose_optimal_default_tiiny_model(hhome: Path) -> tuple[str | None, list[s
         with opener.open(req, timeout=10.0) as resp:
             cat = json.loads(resp.read(4 * 1024 * 1024).decode('utf-8'))
     except Exception:
-        return None, []
+        return []
 
     models_map = (cat.get('tiiny_capabilities') or {}).get('models') or {}
     chat_rows: list[dict[str, Any]] = []
     for mid, cap in models_map.items():
         if isinstance(cap, dict) and cap.get('installed_ready') is True and 'text' in (cap.get('routes') or []):
-            chat_rows.append({'id': mid, 'npu': cap.get('npu_usage'), 'resident': bool(cap.get('resident'))})
+            chat_rows.append({
+                'id': mid,
+                'npu': cap.get('npu_usage'),
+                'resident': bool(cap.get('resident')),
+                'desc': str(cap.get('desc') or ''),
+            })
+    return chat_rows
+
+
+def _build_dynamic_delegation_options(chat_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build zero-hardcode `advanced-delegation` model_map routes from actually installed Tiiny chat models."""
     if not chat_rows:
+        return []
+
+    def _route(name: str, desc: str, model_id: str) -> dict[str, Any]:
+        return {
+            'name': name,
+            'description': desc,
+            'provider': 'custom',
+            'base_url': 'http://127.0.0.1:8767/v1',
+            'model': model_id,
+            'api_mode': 'chat_completions',
+        }
+
+    # 1. fast: lightest NPU / 9B / mini / turbo model
+    fast_sorted = sorted(
+        chat_rows,
+        key=lambda r: (
+            not ('9b' in r['id'].lower() or (isinstance(r['npu'], (int, float)) and r['npu'] <= 30)),
+            r['npu'] if isinstance(r['npu'], (int, float)) else 999.0,
+            not r['resident'],
+            r['id'],
+        ),
+    )
+    fast_id = fast_sorted[0]['id']
+
+    # 2. general: balanced high-capability general model <=75% NPU
+    gen_pool = [r for r in chat_rows if (r['npu'] is None or r['npu'] <= 75) and 'coder' not in r['id'].lower()]
+    if not gen_pool:
+        gen_pool = list(chat_rows)
+    gen_prefs = ('Qwen/Qwen3.6-35B-A3B-Turbo', 'orcarouter/Qwen4-35B-A3B-Uncensored', 'RadixArk/DaisyRose-27B-Turbo')
+    gen_ids = {r['id'] for r in gen_pool}
+    general_id = next((p for p in gen_prefs if p in gen_ids), None)
+    if not general_id:
+        gen_pool.sort(key=lambda r: (-(r['npu'] or 0), not r['resident'], r['id']))
+        general_id = gen_pool[0]['id']
+
+    options: list[dict[str, Any]] = [
+        _route('fast', 'Fast lightweight local Tiiny model for quick lookups, summaries, and simple edits.', fast_id),
+        _route('general', 'Strong balanced local Tiiny model for general reasoning, planning, and everyday coding.', general_id),
+    ]
+
+    # 3. coding: dedicated coder specialist if installed
+    coders = [r for r in chat_rows if 'coder' in r['id'].lower() or 'code' in r['id'].lower()]
+    if coders:
+        coders.sort(key=lambda r: (-(r['npu'] or 0), r['id']))
+        options.append(
+            _route('coding', 'Dedicated coding specialist on Tiiny (run solo — high NPU usage).', coders[0]['id'])
+        )
+
+    # 4. deep_coding: deep reasoning / architecture specialist (flint or strong distinct model)
+    deep_pool = [r for r in chat_rows if 'flint' in r['id'].lower() or 'sage' in r['id'].lower()]
+    if not deep_pool:
+        deep_pool = [r for r in chat_rows if r['id'] not in {fast_id, general_id} and (r['npu'] or 0) >= 45]
+    if deep_pool:
+        deep_pool.sort(key=lambda r: (not ('flint' in r['id'].lower()), -(r['npu'] or 0), r['id']))
+        options.append(
+            _route('deep_coding', 'Deep reasoning, complex debugging, and architecture review specialist.', deep_pool[0]['id'])
+        )
+
+    # 5. uncensored: uncensored / abliterated long-horizon model if installed
+    unc_pool = [
+        r for r in chat_rows
+        if any(tok in r['id'].lower() for tok in ('uncensored', 'abliterated', 'heretic'))
+    ]
+    if unc_pool:
+        unc_pool.sort(key=lambda r: (not ('qwen4' in r['id'].lower()), -(r['npu'] or 0), r['id']))
+        options.append(
+            _route('uncensored', 'Uncensored long-horizon local model (verified anti-loop profile applied).', unc_pool[0]['id'])
+        )
+
+    return options
+
+
+def _choose_optimal_default_tiiny_model(hhome: Path, chat_rows: list[dict[str, Any]] | None = None) -> tuple[str | None, list[str]]:
+    """Query local Tiiny Gateway /catalog and pick the optimal installed chat model for fresh configs."""
+    rows = chat_rows if chat_rows is not None else _fetch_live_chat_rows(hhome)
+    if not rows:
         return None, []
 
-    chat_ids = sorted(r['id'] for r in chat_rows)
-    # Priority: Qwen3.6-35B-A3B-Turbo -> Qwen4-35B -> DaisyRose-27B -> resident general model -> highest-capability <=75% NPU -> first
+    chat_ids = sorted(r['id'] for r in rows)
     preferred_prefixes = (
         'Qwen/Qwen3.6-35B-A3B-Turbo',
         'orcarouter/Qwen4-35B-A3B-Uncensored',
@@ -759,8 +859,7 @@ def _choose_optimal_default_tiiny_model(hhome: Path) -> tuple[str | None, list[s
     for pref in preferred_prefixes:
         if pref in chat_ids:
             return pref, chat_ids
-    # Otherwise prefer a general-purpose model that fits comfortably (<=75% NPU, not specialized coder-only)
-    comfortable = [r for r in chat_rows if (r['npu'] is None or r['npu'] <= 75) and 'coder' not in r['id'].lower()]
+    comfortable = [r for r in rows if (r['npu'] is None or r['npu'] <= 75) and 'coder' not in r['id'].lower()]
     if comfortable:
         comfortable.sort(key=lambda r: (not r['resident'], -(r['npu'] or 0), r['id']))
         return comfortable[0]['id'], chat_ids
@@ -779,9 +878,15 @@ def configure_hermes_for_tiiny(binary: str, log: LogFn, *, web_access_mode: str 
     elif web_access_mode in ('local_no_password', 'local_with_password'):
         explicit_host = '127.0.0.1'
 
-    optimal_default, live_chat_ids = _choose_optimal_default_tiiny_model(hhome)
+    live_chat_rows = _fetch_live_chat_rows(hhome)
+    optimal_default, live_chat_ids = _choose_optimal_default_tiiny_model(hhome, live_chat_rows)
+    delegation_options = _build_dynamic_delegation_options(live_chat_rows)
+    adv_deleg_installed = (hhome / 'plugins/advanced-delegation/plugin.yaml').is_file()
     if optimal_default:
         log(f'Detected {len(live_chat_ids)} installed Tiiny chat model(s); optimal default candidate: `{optimal_default}`.')
+    if adv_deleg_installed and delegation_options:
+        role_summary = ', '.join(f'{o["name"]}={o["model"]}' for o in delegation_options)
+        log(f'Prepared dynamic `advanced-delegation` model_map roles: {role_summary}')
 
     # Run inside Hermes venv python (guaranteed to have PyYAML)
     hermes_py = hhome / 'hermes-agent/venv/bin/python'
@@ -797,6 +902,8 @@ lock_path = Path(sys.argv[2])
 optimal_default = sys.argv[3] or None
 live_chat_ids = set(json.loads(sys.argv[4])) if sys.argv[4] else set()
 explicit_host = sys.argv[5] or ''
+delegation_options = json.loads(sys.argv[6]) if len(sys.argv) > 6 and sys.argv[6] else []
+adv_deleg_installed = (sys.argv[7] == '1') if len(sys.argv) > 7 else False
 cfg_path.parent.mkdir(parents=True, exist_ok=True)
 
 lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
@@ -842,9 +949,43 @@ try:
     webapp.setdefault('port', 9120)
     data['webapp'] = webapp
 
+    # Safe NPU-friendly context compression defaults (fill missing keys only; preserve user overrides)
+    comp = data.get('compression') if isinstance(data.get('compression'), dict) else {}
+    comp.setdefault('enabled', True)
+    comp.setdefault('threshold_tokens', 48000)
+    comp.setdefault('protect_last_n', 16)
+    data['compression'] = comp
+
+    # Safe NPU-friendly auxiliary task defaults (prevent 30s timeouts and wasted thinking on background tasks)
+    aux = data.get('auxiliary') if isinstance(data.get('auxiliary'), dict) else {}
+    for task_name in ('compression', 'title_generation', 'session_search', 'web_extract', 'vision'):
+        tcfg = aux.get(task_name) if isinstance(aux.get(task_name), dict) else {}
+        tcfg.setdefault('provider', 'auto')
+        tcfg.setdefault('timeout', 180)
+        tcfg.setdefault('reasoning_effort', 'none')
+        aux[task_name] = tcfg
+    data['auxiliary'] = aux
+
+    # Dynamic role-based delegation (when official advanced-delegation plugin is installed)
+    if adv_deleg_installed and delegation_options:
+        deleg = data.get('delegation') if isinstance(data.get('delegation'), dict) else {}
+        backends = deleg.get('backends') if isinstance(deleg.get('backends'), dict) else {}
+        mmap = backends.get('model_map') if isinstance(backends.get('model_map'), dict) else {}
+        existing_opts = mmap.get('options') if isinstance(mmap.get('options'), list) else []
+        if not existing_opts:
+            mmap['options'] = delegation_options
+            backends['model_map'] = mmap
+            deleg['backends'] = backends
+            if not deleg.get('backend') or deleg.get('backend') == 'default':
+                deleg['backend'] = 'model_map'
+            data['delegation'] = deleg
+
     plugins = data.get('plugins') if isinstance(data.get('plugins'), dict) else {}
     enabled = list(plugins.get('enabled') or [])
-    for name in ('tiiny-integration', 'tiiny', 'advanced-delegation'):
+    want_plugins = ['tiiny-integration', 'tiiny']
+    if adv_deleg_installed:
+        want_plugins.append('advanced-delegation')
+    for name in want_plugins:
         if name not in enabled:
             enabled.append(name)
     plugins['enabled'] = sorted(set(enabled))
@@ -861,13 +1002,30 @@ try:
     finally:
         os.close(fd)
     os.replace(tmp, cfg_path)
-    print(json.dumps({'ok': True, 'config_path': str(cfg_path), 'default_model': model.get('default'), 'webapp_host': webapp.get('host')}))
+    print(json.dumps({
+        'ok': True,
+        'config_path': str(cfg_path),
+        'default_model': model.get('default'),
+        'webapp_host': webapp.get('host'),
+        'delegation_backend': (data.get('delegation') or {}).get('backend'),
+    }))
 finally:
     fcntl.flock(lfd, fcntl.LOCK_UN)
     os.close(lfd)
 '''
     rc, out, err = _run(
-        [py_exe, '-c', py_script, str(cfg_path), str(lock_path), optimal_default or '', json.dumps(live_chat_ids), explicit_host],
+        [
+            py_exe,
+            '-c',
+            py_script,
+            str(cfg_path),
+            str(lock_path),
+            optimal_default or '',
+            json.dumps(live_chat_ids),
+            explicit_host,
+            json.dumps(delegation_options),
+            '1' if adv_deleg_installed else '0',
+        ],
         timeout_s=30.0,
     )
     if rc != 0:

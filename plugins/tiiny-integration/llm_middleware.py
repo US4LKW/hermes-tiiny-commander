@@ -230,28 +230,42 @@ def rewrite_tiiny_request(
         changed = True
         reasons.append('translate_off_to_enable_thinking_false')
     # 2b. If caller sent an undeclared level (e.g., Hermes default 'medium' to Qwen4 whose levels are low/high/xhigh),
-    #     map cleanly to saved profile's valid default_thinking instead of crashing with 422!
+    #     map cleanly to saved profile's valid default_thinking OR nearest declared level instead of crashing with 502/422!
     elif (
         isinstance(effective_effort, str)
         and effective_effort.strip().lower() not in (_OFF_TOKENS | {'auto', 'default'})
         and declared_levels
         and effective_effort.strip() not in declared_levels
-        and isinstance(profile, dict)
-        and profile.get('default_thinking')
     ):
-        prof_th = str(profile['default_thinking'])
         updated.pop('reasoning_effort', None)
         extra_body.pop('reasoning_effort', None)
+        prof_th = str(profile.get('default_thinking') or '') if isinstance(profile, dict) else ''
         if prof_th == 'off' and toggleable:
             ctk['enable_thinking'] = False
             extra_body['chat_template_kwargs'] = ctk
+            changed = True
+            reasons.append('map_undeclared_level_to_profile:off')
         elif prof_th == 'on' and toggleable:
             ctk['enable_thinking'] = True
             extra_body['chat_template_kwargs'] = ctk
+            changed = True
+            reasons.append('map_undeclared_level_to_profile:on')
         elif prof_th.startswith('level:') and prof_th[6:] in declared_levels:
             extra_body['reasoning_effort'] = prof_th[6:]
-        changed = True
-        reasons.append(f'map_undeclared_level_to_profile:{prof_th}')
+            changed = True
+            reasons.append(f'map_undeclared_level_to_profile:{prof_th}')
+        else:
+            # Universal fallback for ANY new model without a saved profile (prevents Tiiny HTTP 502)
+            req_l = effective_effort.strip().lower()
+            pref_order = (
+                ('low', 'minimal', 'medium', 'high', 'xhigh')
+                if req_l in ('minimal', 'low', 'medium')
+                else ('high', 'xhigh', 'max', 'medium', 'low')
+            )
+            fallback_lvl = next((lv for lv in pref_order if lv in declared_levels), sorted(declared_levels)[0])
+            extra_body['reasoning_effort'] = fallback_lvl
+            changed = True
+            reasons.append(f'clamp_undeclared_level:{req_l}->{fallback_lvl}')
     # 2c. No Thinking requested by caller -> apply saved profile default_thinking if configured
     elif effective_effort is None and not has_explicit_ctk and isinstance(profile, dict) and profile.get('default_thinking'):
         prof_th = str(profile['default_thinking'])

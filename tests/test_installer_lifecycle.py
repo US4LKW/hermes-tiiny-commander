@@ -870,6 +870,133 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertEqual(rc_q, 0)
         m_exec2.assert_not_called()
 
+    def test_17_model_passport_delegation_compression_and_reasoning_guard(self) -> None:
+        # 1. Dynamic delegation route builder (zero hardcoded keys, exact advanced-delegation schema)
+        sample_rows = [
+            {'id': 'Qwen/Qwen3.5-9B-Turbo', 'npu': 24.0, 'resident': True, 'desc': ''},
+            {'id': 'Qwen/Qwen3.6-35B-A3B-Turbo', 'npu': 49.0, 'resident': False, 'desc': ''},
+            {'id': 'Qwen/Qwen3-Coder-Next', 'npu': 94.0, 'resident': False, 'desc': ''},
+            {'id': 'RecursiveSI/flint', 'npu': 52.0, 'resident': False, 'desc': ''},
+            {'id': 'orcarouter/Qwen4-35B-A3B-Uncensored', 'npu': 48.0, 'resident': False, 'desc': ''},
+        ]
+        opts = hermes_mgr._build_dynamic_delegation_options(sample_rows)
+        by_name = {o['name']: o for o in opts}
+        self.assertEqual(by_name['fast']['model'], 'Qwen/Qwen3.5-9B-Turbo')
+        self.assertEqual(by_name['general']['model'], 'Qwen/Qwen3.6-35B-A3B-Turbo')
+        self.assertEqual(by_name['coding']['model'], 'Qwen/Qwen3-Coder-Next')
+        self.assertEqual(by_name['deep_coding']['model'], 'RecursiveSI/flint')
+        self.assertEqual(by_name['uncensored']['model'], 'orcarouter/Qwen4-35B-A3B-Uncensored')
+        for o in opts:
+            self.assertEqual(o['provider'], 'custom')
+            self.assertEqual(o['base_url'], 'http://127.0.0.1:8767/v1')
+            self.assertNotIn('api_key', o)
+
+        # 2. Universal undeclared reasoning_effort clamp for brand-new models WITHOUT a saved profile
+        sys.path.insert(0, str(RELEASE_ROOT / 'plugins'))
+        try:
+            import importlib
+            mw = importlib.import_module('tiiny-integration.llm_middleware')
+            svc = importlib.import_module('tiiny-integration.service')
+            dr = importlib.import_module('tiiny-integration.core.dynamic_registry')
+        finally:
+            if str(RELEASE_ROOT / 'plugins') in sys.path:
+                sys.path.remove(str(RELEASE_ROOT / 'plugins'))
+
+        h64 = 'a' * 64
+        fake_cat = {
+            'schema': 1,
+            'installed': [
+                {
+                    'id': 'brandnew/NewModel-40B',
+                    'model_id': 'brandnew/NewModel-40B',
+                    'status': 'downloaded',
+                    'resident': False,
+                    'npu_usage': 50.0,
+                    'routes': ['text', 'tool_use'],
+                }
+            ],
+            'tiiny_capabilities': {
+                'schema': 1,
+                'source': 'live_management',
+                'execution_authorized': False,
+                'requires_fresh_admission': True,
+                'revision': h64,
+                'models': {
+                    'brandnew/NewModel-40B': {
+                        'model': 'brandnew/NewModel-40B',
+                        'schema': 1,
+                        'installed_ready': True,
+                        'status': 'downloaded',
+                        'resident': False,
+                        'routes': ['text', 'tool_use'],
+                        'npu_usage': 50.0,
+                        'model_type': 'Image-Text-to-Text',
+                        'params': '40B',
+                        'supported': ['Tool Use'],
+                        'desc': 'Brand new 40B agentic reasoning model with 256K context.',
+                        'execution_authorized': False,
+                        'requires_fresh_admission': True,
+                        'thinking': {
+                            'resolved_modes': {
+                                'default': {'wire_fields': {}},
+                                'off': {'wire_fields': {'chat_template_kwargs': {'enable_thinking': False}}},
+                                'on': {'wire_fields': {'chat_template_kwargs': {'enable_thinking': True}}},
+                                'level:low': {'wire_fields': {'reasoning_effort': 'low'}},
+                                'level:high': {'wire_fields': {'reasoning_effort': 'high'}},
+                            }
+                        },
+                        'revision': 'b' * 64,
+                    }
+                },
+            },
+        }
+        fake_list = {
+            'object': 'list',
+            'data': [
+                {
+                    'id': 'brandnew/NewModel-40B',
+                    'tiiny_context': {
+                        'schema': 1,
+                        'model_id': 'brandnew/NewModel-40B',
+                        'state': 'DECLARED',
+                        'execution_authorized': False,
+                        'binding_schema': 1,
+                        'binding_revision': 'c' * 64,
+                        'declared_tokens': 262144,
+                        'management_reported_input_limit_tokens': 262144,
+                    },
+                }
+            ],
+        }
+        reg = dr.DynamicRegistry(fake_cat, fake_list)
+        rec = reg.records['brandnew/NewModel-40B']
+        self.assertEqual(rec.params, '40B')
+        self.assertIn('Brand new 40B', rec.description)
+        self.assertEqual(rec.declared_context_window, 262144)
+
+        class EmptyStore:
+            def get(self, _m): return None
+            def get_residency_mode(self): return 'multi_fit'
+
+        rewritten = mw.rewrite_tiiny_request(
+            {'model': 'brandnew/NewModel-40B', 'reasoning_effort': 'medium', 'messages': []},
+            base_url='http://127.0.0.1:8767/v1',
+            profile_store=EmptyStore(),
+            registry=reg,
+        )
+        self.assertIsNotNone(rewritten)
+        self.assertEqual(rewritten['request']['extra_body']['reasoning_effort'], 'low')
+        self.assertNotIn('reasoning_effort', rewritten['request'])
+
+        # 3. Prompt enhancer JSON unwrapper handles <think> + fenced JSON cleanly
+        raw_pe = '<think>planning</think>\n```json\n{"prompt": "A vibrant cyberpunk cat with glowing neon sign HELLO"}\n```'
+        self.assertEqual(svc._unwrap_pe_text(raw_pe, 'fallback'), 'A vibrant cyberpunk cat with glowing neon sign HELLO')
+
+        # 4. plugin.yaml declares all 6 tools matching __init__.py
+        pyaml = (RELEASE_ROOT / 'plugins/tiiny-integration/plugin.yaml').read_text(encoding='utf-8')
+        for tool_name in ('tiiny_status', 'tiiny_models', 'tiiny_model_info', 'tiiny_image_generate', 'tiiny_sync_models', 'tiiny_profile'):
+            self.assertIn(f'- {tool_name}', pyaml)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
