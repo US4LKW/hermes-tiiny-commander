@@ -839,6 +839,13 @@ class GatewayRuntime:
             raw_input = str(row.get('input') or '').strip()
             raw_output = str(row.get('output') or '').strip()
             raw_supported = [str(s).strip() for s in (row.get('supported') or []) if isinstance(s, str) and s.strip()]
+            raw_image_size = str(row.get('image_size') or '').strip()
+            raw_steps = row.get('steps')
+            def_steps = int(raw_steps) if isinstance(raw_steps, int) and not isinstance(raw_steps, bool) and raw_steps > 0 else None
+            raw_gs = row.get('guidance_scale')
+            def_gs = float(raw_gs) if isinstance(raw_gs, (int, float)) and not isinstance(raw_gs, bool) else None
+            raw_lt = row.get('load_time')
+            load_time = float(raw_lt) if isinstance(raw_lt, (int, float)) and not isinstance(raw_lt, bool) and raw_lt >= 0 else None
 
             thinking = self._build_thinking_modes(oai_row.get('thinking') or row.get('thinking'))
             rec_core = {
@@ -856,6 +863,10 @@ class GatewayRuntime:
                 'output': raw_output,
                 'supported': raw_supported,
                 'desc': raw_desc,
+                'image_size': raw_image_size,
+                'default_steps': def_steps,
+                'default_guidance_scale': def_gs,
+                'load_time': load_time,
                 'execution_authorized': False,
                 'requires_fresh_admission': True,
             }
@@ -872,6 +883,10 @@ class GatewayRuntime:
                 'params': raw_params,
                 'supported': raw_supported,
                 'desc': raw_desc,
+                'image_size': raw_image_size,
+                'default_steps': def_steps,
+                'default_guidance_scale': def_gs,
+                'load_time': load_time,
             })
 
             if 'text' in routes:
@@ -1079,7 +1094,9 @@ def make_handler(rt: GatewayRuntime) -> type[BaseHTTPRequestHandler]:
                             if track_receipt:
                                 rt.journal.settle(op_token, status='settled', http_status=200)
                         else:
-                            req_timeout = 240.0 if path == '/v1/images/generations' else 300.0
+                            # Image renders (especially 2K flux-3 or 40-step Qwen-Image-2.1) can legitimately take
+                            # 3-8 minutes on local NPU. Client-disconnect detection aborts in ~0.4s if the user cancels.
+                            req_timeout = 600.0 if path == '/v1/images/generations' else 300.0
                             code, resp_obj, aborted_upstream = rt.upstream_json_cancellable(
                                 path,
                                 payload=body,

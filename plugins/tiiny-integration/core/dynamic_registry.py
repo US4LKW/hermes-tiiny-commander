@@ -47,6 +47,10 @@ class ModelRecord:
     supported: tuple[str, ...] = ()
     input_modality: str = ''
     output_modality: str = ''
+    image_size: str = ''
+    default_steps: int | None = None
+    default_guidance_scale: float | None = None
+    load_time: float | None = None
 
 
 class DynamicRegistry:
@@ -117,6 +121,17 @@ class DynamicRegistry:
             m_supported = tuple(str(s).strip() for s in raw_sup if isinstance(s, str) and s.strip())
             m_in = str(cap.get('input') or raw_row.get('input') or '').strip()
             m_out = str(cap.get('output') or raw_row.get('output') or '').strip()
+            m_img_size = str(cap.get('image_size') or raw_row.get('image_size') or '').strip()
+            raw_ds = cap.get('default_steps') if cap.get('default_steps') is not None else raw_row.get('default_steps')
+            if raw_ds is None:
+                raw_ds = raw_row.get('steps')
+            m_def_steps = int(raw_ds) if isinstance(raw_ds, int) and not isinstance(raw_ds, bool) and raw_ds > 0 else None
+            raw_dgs = cap.get('default_guidance_scale') if cap.get('default_guidance_scale') is not None else raw_row.get('default_guidance_scale')
+            if raw_dgs is None:
+                raw_dgs = raw_row.get('guidance_scale')
+            m_def_gs = float(raw_dgs) if isinstance(raw_dgs, (int, float)) and not isinstance(raw_dgs, bool) else None
+            raw_lt = cap.get('load_time') if cap.get('load_time') is not None else raw_row.get('load_time')
+            m_load_time = float(raw_lt) if isinstance(raw_lt, (int, float)) and not isinstance(raw_lt, bool) and raw_lt >= 0 else None
 
             self.records[model_id] = ModelRecord(
                 model_id=model_id,
@@ -141,6 +156,10 @@ class DynamicRegistry:
                 supported=m_supported,
                 input_modality=m_in,
                 output_modality=m_out,
+                image_size=m_img_size,
+                default_steps=m_def_steps,
+                default_guidance_scale=m_def_gs,
+                load_time=m_load_time,
             )
 
     def is_fresh(self, *, now: float | None = None) -> bool:

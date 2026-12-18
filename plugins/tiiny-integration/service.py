@@ -241,7 +241,7 @@ def list_tiiny_models(
             if rec.description:
                 first_para = rec.description.splitlines()[0].strip()
                 first_sent = first_para[:200] + ('...' if len(first_para) > 200 else '')
-            rows.append({
+            row_item: dict[str, Any] = {
                 'model_id': rec.model_id,
                 'status': rec.status,
                 'resident': rec.resident,
@@ -257,7 +257,12 @@ def list_tiiny_models(
                 'thinking_modes': list(rec.thinking_modes),
                 'profile': saved_profiles.get(rec.model_id),
                 'recommended_preset': recommended_preset_for_model(rec.model_id, reg),
-            })
+            }
+            if rec.load_time is not None:
+                row_item['load_time_seconds'] = rec.load_time
+            if 'image_generate' in rec.routes:
+                row_item['image_parameters'] = _build_image_parameters(rec)
+            rows.append(row_item)
         rows.sort(key=lambda r: (not r['resident'], not r['installed_ready'], r['model_id']))
         return {
             'ok': True,
@@ -324,7 +329,7 @@ def inspect_tiiny_model(
             how_to_use = (
                 f'Installed specialized Tiiny model ({mtype}). Inspect `description` for supported TiinyOS API routes and parameters.'
             )
-        return {
+        result: dict[str, Any] = {
             'ok': True,
             'model_id': rec.model_id,
             'status': rec.status,
@@ -337,6 +342,7 @@ def inspect_tiiny_model(
             'input_modality': rec.input_modality,
             'output_modality': rec.output_modality,
             'npu_usage': rec.npu_usage,
+            'load_time_seconds': rec.load_time,
             'declared_context_window': rec.declared_context_window,
             'declared_input_limit': rec.declared_input_limit,
             'thinking_modes': list(rec.thinking_modes),
@@ -345,6 +351,9 @@ def inspect_tiiny_model(
             'recommended_preset': recommended_preset_for_model(rec.model_id, reg),
             'how_to_use': how_to_use,
         }
+        if 'image_generate' in routes:
+            result['image_parameters'] = _build_image_parameters(rec)
+        return result
     except (GatewayError, OSError, ValueError) as exc:
         return {
             'ok': False,
@@ -408,6 +417,62 @@ def _default_img_params(model_id: str) -> tuple[int, float | None]:
     if 'turbo' in low:
         return 8, None
     return 16, None
+
+
+def _build_image_parameters(rec: Any) -> dict[str, Any]:
+    """Synthesize structured image-generation parameters from live TiinyOS declarations + model passport."""
+    mid = str(getattr(rec, 'model_id', '') or '')
+    low = mid.lower()
+    dlow = str(getattr(rec, 'description', '') or '').lower()
+    sup_low = ' '.join(getattr(rec, 'supported', ()) or ()).lower()
+    in_low = str(getattr(rec, 'input_modality', '') or '').lower()
+
+    is_flux3 = ('flux-3' in low or 'klein' in low)
+    tool_steps, _ = _default_img_params(mid)
+    tiiny_steps = getattr(rec, 'default_steps', None)
+    tiiny_gs = getattr(rec, 'default_guidance_scale', None)
+    declared_size = str(getattr(rec, 'image_size', '') or '').strip()
+
+    supports_edit = (
+        'image editing' in sup_low
+        or 'image' in in_low
+        or 'image editing' in dlow
+        or 'edit' in dlow
+    )
+    multi_ref = (
+        'up to ten reference' in dlow
+        or 'up to 10 reference' in dlow
+        or 'multi-reference' in dlow
+        or is_flux3
+        or 'qwen-image-2.1' in low
+        or 'hidream' in low
+    )
+    max_refs = 10 if multi_ref else (1 if supports_edit else 0)
+
+    if is_flux3:
+        gs_policy = 'omit (TiinyOS native default; flux-3 rejects guidance_scale != 1)'
+    elif tiiny_gs is not None:
+        gs_policy = f'omit to use TiinyOS native default ({tiiny_gs})'
+    else:
+        gs_policy = 'omit to use TiinyOS native default'
+
+    return {
+        'declared_image_size': declared_size or '512x512 up to 2048x2048 (multiples of 32)',
+        'tool_default_steps': tool_steps,
+        'tiinyos_declared_steps': tiiny_steps,
+        'tiinyos_declared_guidance_scale': tiiny_gs,
+        'guidance_scale_policy': gs_policy,
+        'supports_negative_prompt': not is_flux3,
+        'supports_image_editing': supports_edit,
+        'max_reference_images': max_refs,
+        'load_time_seconds': getattr(rec, 'load_time', None),
+        'resolution_presets': {
+            'FAST': '512x512 (fastest, ~25-45s)',
+            '1K': '1024x1024 (recommended default, ~60-120s)',
+            '2K': '1536x1536 (high-res, slower on NPU: ~90-400s depending on model; use when explicitly requested)',
+        },
+        'recommended_default_resolution': '1K',
+    }
 
 
 def generate_tiiny_image(
@@ -561,6 +626,10 @@ def generate_tiiny_image(
         def_steps, def_guidance = _default_img_params(chosen_id)
         eff_steps = int(steps) if steps is not None else def_steps
         eff_guidance = float(guidance_scale) if guidance_scale is not None else def_guidance
+        # Guard FLUX 3 against invalid guidance_scale overrides (TiinyOS rejects guidance_scale != 1 on flux-3)
+        is_flux3 = ('flux-3' in chosen_id.lower() or 'klein' in chosen_id.lower())
+        if is_flux3 and eff_guidance is not None and abs(eff_guidance - 1.0) > 1e-6:
+            eff_guidance = None
 
         gen_payload: dict[str, Any] = {
             'model': chosen_id,
@@ -572,7 +641,7 @@ def generate_tiiny_image(
         }
         if eff_guidance is not None:
             gen_payload['guidance_scale'] = eff_guidance
-        if isinstance(negative_prompt, str) and negative_prompt.strip() and 'flux-3' not in chosen_id.lower():
+        if isinstance(negative_prompt, str) and negative_prompt.strip() and not is_flux3:
             gen_payload['negative_prompt'] = negative_prompt.strip()
         if seed is not None:
             gen_payload['seed'] = int(seed)

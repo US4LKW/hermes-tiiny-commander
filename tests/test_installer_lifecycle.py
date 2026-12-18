@@ -1267,6 +1267,134 @@ class UniversalInstallerTests(unittest.TestCase):
         sig_b = rt._compute_chat_caps_sig(models_plus, cap_list['data'])
         self.assertNotEqual(sig_a, sig_b)
 
+        # Case I: Image model metadata forwarding (image_size, default_steps, default_guidance_scale, load_time),
+        # structured image_parameters in tiiny_model_info / tiiny_models, flux-3 guidance_scale guard, and 600s image timeout.
+        img_cat_models = {
+            'HiDream-ai/HiDream-O1-Image-Dev': {
+                'model': 'HiDream-ai/HiDream-O1-Image-Dev',
+                'schema': 1,
+                'installed_ready': True,
+                'status': 'downloaded',
+                'resident': False,
+                'routes': ['image_generate'],
+                'npu_usage': 23.0,
+                'thinking': {'resolved_modes': {'default': {'wire_fields': {}}, 'off': {'wire_fields': {}}}},
+                'model_type': 'Text-to-Image',
+                'params': '9B',
+                'input': 'Text,Image',
+                'output': 'Image',
+                'supported': [],
+                'desc': 'HiDream distilled image model.',
+                'image_size': '2048x2048 (recommended)',
+                'default_steps': 28,
+                'default_guidance_scale': 1.0,
+                'load_time': 4.0,
+                'execution_authorized': False,
+                'requires_fresh_admission': True,
+                'revision': 'a' * 64,
+            },
+            'black-forest-labs/flux-3-image-klein': {
+                'model': 'black-forest-labs/flux-3-image-klein',
+                'schema': 1,
+                'installed_ready': True,
+                'status': 'downloaded',
+                'resident': False,
+                'routes': ['image_generate'],
+                'npu_usage': 22.0,
+                'thinking': {'resolved_modes': {'default': {'wire_fields': {}}, 'off': {'wire_fields': {}}}},
+                'model_type': 'Text-to-Image',
+                'params': '5.6B',
+                'input': 'Text,Image',
+                'output': 'Image',
+                'supported': ['Image Editing'],
+                'desc': 'It works in 16 sampling steps without guidance and can combine up to ten reference images.',
+                'image_size': '',
+                'default_steps': None,
+                'default_guidance_scale': None,
+                'load_time': 5.0,
+                'execution_authorized': False,
+                'requires_fresh_admission': True,
+                'revision': 'b' * 64,
+            },
+        }
+        img_cat = {
+            'schema': 1,
+            'installed': [
+                {'id': mid, 'model_id': mid, 'status': 'downloaded', 'resident': False, 'routes': ['image_generate']}
+                for mid in img_cat_models
+            ],
+            'tiiny_capabilities': {
+                'schema': 1,
+                'source': 'live_management',
+                'execution_authorized': False,
+                'requires_fresh_admission': True,
+                'revision': 'c' * 64,
+                'models': img_cat_models,
+            },
+        }
+        img_list = {'object': 'list', 'data': []}
+
+        class FakeGwImg:
+            base_url = 'http://127.0.0.1:8767'
+            def catalog(self): return img_cat
+            def models(self): return img_list
+
+        info_hi = svc.inspect_tiiny_model('HiDream-O1-Image-Dev', client=FakeGwImg())
+        self.assertTrue(info_hi['ok'])
+        self.assertEqual(info_hi['load_time_seconds'], 4.0)
+        self.assertEqual(info_hi['image_parameters']['declared_image_size'], '2048x2048 (recommended)')
+        self.assertEqual(info_hi['image_parameters']['tiinyos_declared_steps'], 28)
+        self.assertEqual(info_hi['image_parameters']['tiinyos_declared_guidance_scale'], 1.0)
+        self.assertTrue(info_hi['image_parameters']['supports_negative_prompt'])
+        self.assertEqual(info_hi['image_parameters']['max_reference_images'], 10)
+
+        info_fl = svc.inspect_tiiny_model('flux-3-image-klein', client=FakeGwImg())
+        self.assertTrue(info_fl['ok'])
+        self.assertFalse(info_fl['image_parameters']['supports_negative_prompt'])
+        self.assertEqual(info_fl['image_parameters']['tool_default_steps'], 16)
+        self.assertIn('rejects guidance_scale != 1', info_fl['image_parameters']['guidance_scale_policy'])
+
+        listed_img = svc.list_tiiny_models(modality='image_generate', client=FakeGwImg())
+        self.assertTrue(listed_img['ok'])
+        self.assertEqual(listed_img['count'], 2)
+        self.assertIn('image_parameters', listed_img['models'][0])
+
+        # Verify portable_gateway.py raises image timeout to 600s and keeps client disconnect cancel
+        gw_src = (RELEASE_ROOT / 'gateway' / 'portable_gateway.py').read_text(encoding='utf-8')
+        self.assertIn("req_timeout = 600.0 if path == '/v1/images/generations'", gw_src)
+        self.assertIn("'default_steps': def_steps", gw_src)
+        self.assertIn("'image_size': raw_image_size", gw_src)
+
+        # Verify flux-3 strips invalid guidance_scale=0.0 and negative_prompt before posting upstream
+        captured_payloads: list[dict] = []
+
+        class FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self, _n=-1):
+                import base64
+                return json.dumps({'data': [{'b64_json': base64.b64encode(b'\x89PNG\r\n\x1a\nfakepng').decode('ascii')}]}).encode('utf-8')
+
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                captured_payloads.append(json.loads(req.data.decode('utf-8')))
+                return FakeResp()
+
+        with mock.patch.object(svc.urllib.request, 'build_opener', return_value=FakeOpener()), \
+             mock.patch.object(svc, 'resolve_hermes_home', return_value=self.tmp):
+            gen_res = svc.generate_tiiny_image(
+                prompt='A detailed cinematic mountain landscape at golden hour with dramatic clouds and pine trees in the foreground',
+                model='black-forest-labs/flux-3-image-klein',
+                enhance='false',
+                guidance_scale=0.0,
+                negative_prompt='blurry',
+                client=FakeGwImg(),
+            )
+        self.assertTrue(gen_res['ok'], gen_res)
+        self.assertEqual(len(captured_payloads), 1)
+        self.assertNotIn('guidance_scale', captured_payloads[0])
+        self.assertNotIn('negative_prompt', captured_payloads[0])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -110,8 +110,9 @@ _MODEL_INFO_SCHEMA: dict[str, Any] = {
     'name': 'tiiny_model_info',
     'description': (
         'Inspect the full official Tiiny Model Store description, capabilities, supported tasks, '
-        'parameter count, NPU usage, context window, Thinking modes, and usage instructions for '
-        'ANY installed model on Tiiny Pocket Lab (including newly downloaded models).'
+        'parameter count, NPU usage, load time, context window, Thinking modes, structured '
+        'image_parameters (sizes, steps, guidance policy, negative_prompt, max references) for '
+        'image models, and usage instructions for ANY installed model on Tiiny Pocket Lab.'
     ),
     'parameters': {
         'type': 'object',
@@ -164,12 +165,16 @@ _IMAGE_GEN_SCHEMA: dict[str, Any] = {
             'resolution': {
                 'type': 'string',
                 'enum': ['FAST', '1K', '2K'],
+                'description': 'FAST (512x512, ~30s), 1K (1024x1024, recommended default ~60-120s), or 2K (1536x1536, slower ~90-400s on NPU).',
                 'default': '1K',
             },
-            'size': {'type': 'string', 'description': 'Optional explicit WxH size (e.g. "1024x1024", "1536x864").'},
-            'steps': {'type': 'integer', 'description': 'Optional inference step count (auto-picked per model if omitted).'},
-            'guidance_scale': {'type': 'number', 'description': 'Optional guidance scale (0.0 for flux-3/HiDream, 1.0 for Qwen-Image).'},
-            'negative_prompt': {'type': 'string', 'description': 'Optional negative prompt.'},
+            'size': {'type': 'string', 'description': 'Optional explicit WxH size (e.g. "1024x1024", "1536x864", multiples of 32).'},
+            'steps': {'type': 'integer', 'description': 'Optional inference step count (auto-picked per model if omitted; see tiiny_model_info image_parameters).'},
+            'guidance_scale': {
+                'type': 'number',
+                'description': 'Optional guidance scale override. Omit by default so TiinyOS uses each model\'s native setting (flux-3 rejects guidance_scale != 1).',
+            },
+            'negative_prompt': {'type': 'string', 'description': 'Optional negative prompt (unsupported and ignored on flux-3).'},
             'seed': {'type': 'integer', 'description': 'Optional fixed integer seed for reproducibility.'},
             'image_url': {'type': 'string', 'description': 'Optional source image URL, data URI, or local file path for editing.'},
             'reference_image_urls': {
