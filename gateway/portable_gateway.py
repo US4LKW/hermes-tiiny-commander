@@ -311,6 +311,89 @@ class GatewayRuntime:
                 body = {'error': {'message': raw.decode('utf-8', errors='replace')}}
             return exc.code, body
 
+    def _running_model_ids(self) -> set[str]:
+        code, resp = self.upstream_json('/api/v1/models/running', timeout_s=10.0)
+        if code != 200 or not isinstance(resp, dict):
+            return set()
+        rows = ((resp.get('instances') or {}).get('running')) or resp.get('running') or []
+        out: set[str] = set()
+        if isinstance(rows, list):
+            for r in rows:
+                if isinstance(r, dict):
+                    mid = r.get('model_id') or r.get('id')
+                    if isinstance(mid, str) and mid:
+                        out.add(mid)
+        return out
+
+    def stop_model_quiet(self, model_id: str) -> None:
+        if not model_id:
+            return
+        try:
+            enc = urllib.parse.quote(model_id, safe='')
+            self.upstream_json(f'/api/v1/models/{enc}/stop', payload={'model_id': model_id}, timeout_s=20.0)
+        except Exception as exc:
+            LOG.debug('Quiet stop for %s skipped: %s', model_id, type(exc).__name__)
+
+    def ensure_model_loaded(self, model_id: str, *, no_eviction: bool = False) -> tuple[bool, bool, int, str]:
+        """Ensure an installed Tiiny model is loaded on NPU before inference.
+
+        Returns `(ok, launched_by_us, error_http_status, error_message)`.
+        """
+        if not model_id or model_id == 'default':
+            return True, False, 200, ''
+
+        # Fast path: already running in NPU (0 extra load overhead)
+        running = self._running_model_ids()
+        if model_id in running:
+            return True, False, 200, ''
+
+        # Check whether the model is actually installed on this Tiiny device
+        mcode, mgmt = self.upstream_json('/api/v1/models', timeout_s=15.0)
+        if mcode != 200:
+            return False, False, 502, f'Could not query Tiiny models (HTTP {mcode}).'
+        raw_list = (mgmt.get('models') or mgmt.get('data') or []) if isinstance(mgmt, dict) else (mgmt if isinstance(mgmt, list) else [])
+        installed_row = None
+        for r in raw_list:
+            if isinstance(r, dict) and (r.get('model_id') or r.get('id')) == model_id:
+                installed_row = r
+                break
+        if installed_row is None:
+            return False, False, 404, f'Model "{model_id}" is not installed on Tiiny Pocket Lab.'
+        st = str(installed_row.get('status') or '').lower()
+        if st not in ('downloaded', 'running', 'loaded', 'ready'):
+            return False, False, 409, f'Model "{model_id}" is not ready (status={st}).'
+
+        enc = urllib.parse.quote(model_id, safe='')
+        ucode, uinfo = self.upstream_json(f'/api/v1/models/{enc}/unload_candidate', timeout_s=15.0)
+        if ucode == 200 and isinstance(uinfo, dict) and uinfo.get('unload_required'):
+            victims = [str(v) for v in (uinfo.get('model_id') or []) if isinstance(v, str) and v]
+            if victims:
+                if no_eviction:
+                    return False, False, 409, f'Model "{model_id}" requires evicting {victims}, blocked by no-eviction-v1.'
+                LOG.info('Evicting resident model(s) %s to make NPU room for %s...', victims, model_id)
+                for v in victims:
+                    self.stop_model_quiet(v)
+                evict_deadline = time.monotonic() + 20.0
+                while time.monotonic() < evict_deadline:
+                    if not (self._running_model_ids() & set(victims)):
+                        break
+                    time.sleep(0.4)
+
+        LOG.info('Loading installed Tiiny model into NPU: %s ...', model_id)
+        lcode, lresp = self.upstream_json(f'/api/v1/models/{enc}/launch', payload={'model_id': model_id}, timeout_s=180.0)
+        if lcode not in (200, 201, 202):
+            msg = (lresp.get('detail') or lresp.get('message') or str(lresp)) if isinstance(lresp, dict) else str(lresp)
+            return False, False, 502, f'Failed to launch model "{model_id}" (HTTP {lcode}): {msg[:300]}'
+
+        # Wait until model appears in running list (usually instant right after /launch returns)
+        deadline = time.monotonic() + 120.0
+        while time.monotonic() < deadline:
+            if model_id in self._running_model_ids():
+                LOG.info('Tiiny model ready in NPU: %s', model_id)
+                return True, True, 200, ''
+            time.sleep(0.5)
+        return False, True, 504, f'Timed out waiting for model "{model_id}" to become running on Tiiny NPU.'
+
     def _build_thinking_modes(self, thinking_meta: Any) -> dict[str, Any]:
         modes: dict[str, dict[str, Any]] = {'default': {'wire_fields': {}}}
         if isinstance(thinking_meta, dict) and thinking_meta.get('supported'):
@@ -640,7 +723,16 @@ def make_handler(rt: GatewayRuntime) -> type[BaseHTTPRequestHandler]:
                         rt.phase = 'image' if path == '/v1/images/generations' else 'chat'
                         rt.request_id = req_id
 
+                    launched_by_us = False
                     try:
+                        no_evict = self.headers.get('X-Tiiny-Placement-Policy', '').strip() == 'no-eviction-v1'
+                        ok_load, launched_by_us, err_code, err_msg = rt.ensure_model_loaded(model_id, no_eviction=no_evict)
+                        if not ok_load:
+                            if track_receipt:
+                                rt.journal.settle(op_token, status='settled', http_status=err_code)
+                            self._send_json(err_code, {'error': {'message': err_msg, 'type': 'model_load_error'}})
+                            return
+
                         if is_stream:
                             self._proxy_stream(path, raw_body)
                             if track_receipt:
@@ -651,6 +743,8 @@ def make_handler(rt: GatewayRuntime) -> type[BaseHTTPRequestHandler]:
                                 rt.journal.settle(op_token, status='settled', http_status=code)
                             self._send_json(code, resp_obj)
                     finally:
+                        if path == '/v1/images/generations' and launched_by_us:
+                            rt.stop_model_quiet(model_id)
                         with rt.state_lock:
                             rt.active = False
                             rt.phase = 'idle'

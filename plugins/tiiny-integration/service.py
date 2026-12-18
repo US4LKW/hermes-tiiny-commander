@@ -329,17 +329,18 @@ def _unwrap_pe_text(raw_text: str, fallback: str) -> str:
     return cleaned or fallback
 
 
-def _default_img_params(model_id: str) -> tuple[int, float]:
+def _default_img_params(model_id: str) -> tuple[int, float | None]:
+    """Return model-safe default (steps, guidance_scale). None = let TiinyOS use model's native default."""
     low = model_id.lower()
     if 'flux-3' in low or 'klein' in low:
-        return 16, 0.0
+        return 16, None  # FLUX 3 rejects guidance_scale != 1 and negative_prompt
     if 'hidream' in low:
-        return 28, 0.0
+        return 28, None  # Let TiinyOS apply HiDream's native distilled guidance
     if 'qwen-image' in low:
-        return 20, 1.0
+        return 20, None
     if 'turbo' in low:
-        return 8, 1.0
-    return 16, 1.0
+        return 8, None
+    return 16, None
 
 
 def generate_tiiny_image(
@@ -419,7 +420,7 @@ def generate_tiiny_image(
         def _post_gw(path: str, payload: dict[str, Any], timeout_s: float = 600.0) -> dict[str, Any]:
             url = gw.base_url.rstrip('/') + path
             headers = {'Accept': 'application/json', 'Content-Type': 'application/json'}
-            key = gw._read_key()
+            key = getattr(gw, '_key', '')
             if key:
                 headers['Authorization'] = f'Bearer {key}'
             data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
@@ -495,11 +496,12 @@ def generate_tiiny_image(
             'prompt': effective_prompt,
             'size': eff_size,
             'steps': eff_steps,
-            'guidance_scale': eff_guidance,
             'n': 1,
             'response_format': 'b64_json',
         }
-        if isinstance(negative_prompt, str) and negative_prompt.strip():
+        if eff_guidance is not None:
+            gen_payload['guidance_scale'] = eff_guidance
+        if isinstance(negative_prompt, str) and negative_prompt.strip() and 'flux-3' not in chosen_id.lower():
             gen_payload['negative_prompt'] = negative_prompt.strip()
         if seed is not None:
             gen_payload['seed'] = int(seed)
@@ -538,7 +540,18 @@ def generate_tiiny_image(
             'format': ext,
             'elapsed_s': round(time.monotonic() - start, 2),
         }
-    except (GatewayError, urllib.error.HTTPError, OSError, ValueError) as exc:
+    except urllib.error.HTTPError as exc:
+        detail = ''
+        try:
+            detail = exc.read(1024).decode('utf-8', errors='replace').strip()
+        except Exception:
+            pass
+        return {
+            'ok': False,
+            'error_code': exc.code,
+            'error': f'HTTP {exc.code}: {detail or exc.reason}',
+        }
+    except (GatewayError, OSError, ValueError) as exc:
         return {
             'ok': False,
             'error_code': getattr(exc, 'code', type(exc).__name__),

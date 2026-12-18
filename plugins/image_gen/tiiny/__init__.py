@@ -306,11 +306,10 @@ def _default_steps_for(model_id: str) -> int:
     return 16
 
 
-def _default_guidance_for(model_id: str) -> float:
-    low = model_id.lower()
-    if 'flux-3' in low or 'klein' in low or 'hidream' in low:
-        return 0.0
-    return 1.0
+def _default_guidance_for(model_id: str) -> float | None:
+    # Omit guidance_scale by default so TiinyOS applies each model's exact native default
+    # (FLUX 3 Image Klein strictly rejects guidance_scale != 1).
+    return None
 
 
 class TiinyImageProvider(ImageGenProvider):
@@ -493,8 +492,8 @@ class TiinyImageProvider(ImageGenProvider):
             size = _ASPECT_SIZES_1K[aspect]
 
         steps = int(kwargs.get('steps') or _default_steps_for(model_id))
-        guidance = float(
-            kwargs.get('guidance_scale')
+        guidance = (
+            float(kwargs['guidance_scale'])
             if kwargs.get('guidance_scale') is not None
             else _default_guidance_for(model_id)
         )
@@ -504,10 +503,11 @@ class TiinyImageProvider(ImageGenProvider):
             'prompt': effective_prompt,
             'size': size,
             'steps': steps,
-            'guidance_scale': guidance,
             'n': 1,
             'response_format': 'b64_json',
         }
+        if guidance is not None:
+            gen_payload['guidance_scale'] = guidance
         if kwargs.get('seed') is not None:
             gen_payload['seed'] = int(kwargs['seed'])
         if len(all_refs) > 1:
