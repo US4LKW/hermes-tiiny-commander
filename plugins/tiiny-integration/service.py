@@ -371,6 +371,10 @@ _IMG_SIZES = {
 
 def _to_data_uri_if_local(ref: str) -> str:
     s = ref.strip()
+    if s.startswith('MEDIA:'):
+        s = s[len('MEDIA:'):].strip()
+    elif s.startswith('file://'):
+        s = s[len('file://'):].strip()
     if s.startswith(('http://', 'https://', 'data:')):
         return s
     p = Path(s).expanduser()
@@ -595,17 +599,29 @@ def generate_tiiny_image(
                 pe_id = next((p for p in installed_pe_ids if want_tok in p.lower()), installed_pe_ids[0] if installed_pe_ids else '')
             if pe_id:
                 sys_p = (
-                    'Rewrite this image editing request into a clear, detailed English editing instruction.'
+                    'Inspect the provided image(s) and rewrite this image editing request into a clear, detailed English editing instruction.'
                     if is_edit
                     else 'Expand this short image idea into a vivid, well-composed English image prompt.'
                 )
+                pe_rec = reg.records.get(pe_id)
+                pe_accepts_images = (
+                    'pe-i2i' in pe_id.lower()
+                    or (pe_rec is not None and 'image' in (pe_rec.input_modality or '').lower())
+                )
+                if is_edit and pe_accepts_images and refs:
+                    pe_user_content: Any = [
+                        {'type': 'image_url', 'image_url': {'url': ref}}
+                        for ref in refs[:4]
+                    ] + [{'type': 'text', 'text': effective_prompt}]
+                else:
+                    pe_user_content = effective_prompt
                 pe_resp = _post_gw(
                     '/v1/chat/completions',
                     {
                         'model': pe_id,
                         'messages': [
                             {'role': 'system', 'content': sys_p},
-                            {'role': 'user', 'content': effective_prompt},
+                            {'role': 'user', 'content': pe_user_content},
                         ],
                         'stream': False,
                         'temperature': 0.3,

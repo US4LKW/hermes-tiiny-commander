@@ -256,17 +256,31 @@ def _unwrap_enhancer_output(raw_text: str, fallback: str) -> str:
     return cleaned or fallback
 
 
-def _enhance_prompt(prompt: str, enhancer_id: str, *, edit: bool = False, thinking: bool = False) -> str:
+def _enhance_prompt(
+    prompt: str,
+    enhancer_id: str,
+    *,
+    edit: bool = False,
+    thinking: bool = False,
+    reference_images: list[str] | None = None,
+) -> str:
     sys_msg = (
-        'Rewrite this image editing prompt clearly and concisely, preserving all requested details.'
+        'Inspect the provided image(s) and rewrite this image editing prompt clearly and concisely, preserving all requested details.'
         if edit
         else 'Expand this image generation prompt into a vivid, clear, concise English prompt preserving all subject and style constraints.'
     )
+    if edit and reference_images and 'pe-i2i' in enhancer_id.lower():
+        user_content: Any = [
+            {'type': 'image_url', 'image_url': {'url': ref}}
+            for ref in reference_images[:4]
+        ] + [{'type': 'text', 'text': prompt}]
+    else:
+        user_content = prompt
     payload: dict[str, Any] = {
         'model': enhancer_id,
         'messages': [
             {'role': 'system', 'content': sys_msg},
-            {'role': 'user', 'content': prompt},
+            {'role': 'user', 'content': user_content},
         ],
         'stream': False,
         'temperature': 0.3,
@@ -467,7 +481,11 @@ class TiinyImageProvider(ImageGenProvider):
             if pe_id:
                 try:
                     effective_prompt = _enhance_prompt(
-                        effective_prompt, pe_id, edit=is_edit, thinking=enhancer_thinking
+                        effective_prompt,
+                        pe_id,
+                        edit=is_edit,
+                        thinking=enhancer_thinking,
+                        reference_images=(all_refs or ([source_ref] if source_ref else None)),
                     )
                     enhancer_used = pe_id
                 except Exception as exc:

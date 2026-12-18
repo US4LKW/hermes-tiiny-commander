@@ -1342,6 +1342,29 @@ class UniversalInstallerTests(unittest.TestCase):
                 'requires_fresh_admission': True,
                 'revision': 'd' * 64,
             },
+            'Qwen/Qwen-Image-2.1-PE-I2I': {
+                'model': 'Qwen/Qwen-Image-2.1-PE-I2I',
+                'schema': 1,
+                'installed_ready': True,
+                'status': 'downloaded',
+                'resident': False,
+                'routes': ['prompt_enhance'],
+                'npu_usage': 19.0,
+                'thinking': {'resolved_modes': {'default': {'wire_fields': {}}, 'off': {'wire_fields': {}}}},
+                'model_type': 'Image-Text-to-Text',
+                'params': '7B',
+                'input': 'Text,Image',
+                'output': 'Text',
+                'supported': ['Prompt Enhance'],
+                'desc': 'Vision prompt enhancer for image editing.',
+                'image_size': '',
+                'default_steps': None,
+                'default_guidance_scale': None,
+                'load_time': 19.0,
+                'execution_authorized': False,
+                'requires_fresh_admission': True,
+                'revision': 'e' * 64,
+            },
         }
         img_cat = {
             'schema': 1,
@@ -1435,6 +1458,52 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertTrue(gen_auto['ok'], gen_auto)
         self.assertFalse(gen_auto['enhancer_used'])
         self.assertIn('enhance=auto skipped', gen_auto['enhancer_status'])
+
+        # Verify Image-to-Image editing with MEDIA: path passes multimodal image_url to PE-I2I AND image data URI to /v1/images/generations
+        src_png = self.tmp / 'src_fox.png'
+        src_png.write_bytes(b'\x89PNG\r\n\x1a\nsourceimgbytes')
+        i2i_calls: list[tuple[str, dict]] = []
+
+        class FakeI2IResp:
+            def __init__(self, body_obj: dict):
+                self._body = json.dumps(body_obj).encode('utf-8')
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self, _n=-1): return self._body
+
+        class FakeI2IOpener:
+            def open(self, req, timeout=None):
+                import base64
+                payload = json.loads(req.data.decode('utf-8'))
+                i2i_calls.append((req.full_url, payload))
+                if req.full_url.endswith('/v1/chat/completions'):
+                    return FakeI2IResp({'choices': [{'message': {'content': 'Change the neon blue fox glow to bright golden amber while keeping the dark background.'}}]})
+                return FakeI2IResp({'data': [{'b64_json': base64.b64encode(b'\x89PNG\r\n\x1a\neditedpng').decode('ascii')}]})
+
+        with mock.patch.object(svc.urllib.request, 'build_opener', return_value=FakeI2IOpener()), \
+             mock.patch.object(svc, 'resolve_hermes_home', return_value=self.tmp):
+            gen_edit = svc.generate_tiiny_image(
+                prompt='Перекрась лиса в золотой неон',
+                model='black-forest-labs/flux-3-image-klein',
+                enhance='true',
+                image_url=f'MEDIA:{src_png}',
+                client=FakeGwImg(),
+            )
+        self.assertTrue(gen_edit['ok'], gen_edit)
+        self.assertTrue(gen_edit['enhancer_used'])
+        self.assertEqual(gen_edit['enhancer_model'], 'Qwen/Qwen-Image-2.1-PE-I2I')
+        self.assertEqual(len(i2i_calls), 2)
+        pe_url, pe_payload = i2i_calls[0]
+        self.assertTrue(pe_url.endswith('/v1/chat/completions'))
+        self.assertEqual(pe_payload['model'], 'Qwen/Qwen-Image-2.1-PE-I2I')
+        user_parts = pe_payload['messages'][1]['content']
+        self.assertIsInstance(user_parts, list)
+        self.assertEqual(user_parts[0]['type'], 'image_url')
+        self.assertTrue(user_parts[0]['image_url']['url'].startswith('data:image/png;base64,'))
+        self.assertEqual(user_parts[1]['type'], 'text')
+        gen_url, gen_payload = i2i_calls[1]
+        self.assertTrue(gen_url.endswith('/v1/images/generations'))
+        self.assertTrue(gen_payload['image'].startswith('data:image/png;base64,'))
 
 
 if __name__ == '__main__':
