@@ -229,6 +229,29 @@ def rewrite_tiiny_request(
         extra_body['chat_template_kwargs'] = ctk
         changed = True
         reasons.append('translate_off_to_enable_thinking_false')
+    # 2a-toggle. For toggle-only models (no multi-level effort, e.g. Qwen3.5-9B-Turbo), translate any
+    #            enabled reasoning_effort into chat_template_kwargs.enable_thinking=True instead of sending
+    #            an unsupported reasoning_effort level.
+    elif (
+        isinstance(effective_effort, str)
+        and effective_effort.strip().lower() not in (_OFF_TOKENS | {'auto', 'default'})
+        and toggleable
+        and not declared_levels
+        and not has_explicit_ctk
+    ):
+        updated.pop('reasoning_effort', None)
+        extra_body.pop('reasoning_effort', None)
+        ctk['enable_thinking'] = True
+        extra_body['chat_template_kwargs'] = ctk
+        changed = True
+        reasons.append('translate_effort_to_enable_thinking_true')
+    # 2a-none. For non-thinking / non-configurable models (e.g. Qwen3-Coder-Next, Inkling-2-Mini),
+    #          strip any stray reasoning_effort so TiinyOS never sees an unsupported parameter.
+    elif isinstance(effective_effort, str) and rec is not None and not toggleable and not declared_levels:
+        updated.pop('reasoning_effort', None)
+        extra_body.pop('reasoning_effort', None)
+        changed = True
+        reasons.append('strip_unsupported_reasoning_effort')
     # 2b. If caller sent an undeclared level (e.g., Hermes default 'medium' to Qwen4 whose levels are low/high/xhigh),
     #     map cleanly to saved profile's valid default_thinking OR nearest declared level instead of crashing with 502/422!
     elif (

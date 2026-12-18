@@ -245,7 +245,7 @@
         h("div", { className: "flex gap-2" },
           h(Button, { variant: "outline", size: "sm", disabled: loading || busy, onClick: reload }, "Refresh"),
           h(Button, { variant: "outline", size: "sm", disabled: busy, onClick: function () { runSync(false); } }, "Dry-Run Sync"),
-          h(Button, { size: "sm", disabled: busy, onClick: function () { runSync(true); } }, "Sync Dead Models")
+          h(Button, { size: "sm", disabled: busy, onClick: function () { runSync(true); } }, "Sync Models & Capabilities")
         )
       ),
 

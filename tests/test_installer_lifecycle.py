@@ -1112,6 +1112,114 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertIn('4. For images, prefer `tiiny_image_generate`', rendered)
         self.assertIn('exact parameters and purpose.', rendered)
 
+        # Case G: Dynamic per-model Thinking/Effort/Vision capability sync into config.yaml + middleware guards
+        cs_mod = importlib.import_module(f'{svc.__package__}.core.config_sync')
+        dig = 'b' * 64
+
+        def _cap_row(mid: str, *, npu: float, mtype: str, inp: str, modes: dict) -> dict:
+            return {
+                'model': mid, 'schema': 1, 'installed_ready': True, 'status': 'downloaded', 'resident': False,
+                'routes': ['text', 'tool_use'], 'npu_usage': npu, 'model_type': mtype, 'input': inp,
+                'thinking': {'resolved_modes': modes}, 'execution_authorized': False,
+                'requires_fresh_admission': True, 'revision': dig,
+            }
+
+        def _oai_row(mid: str, ctx: int) -> dict:
+            return {
+                'id': mid, 'context_window': ctx, 'tiiny_context': {
+                    'schema': 1, 'model_id': mid, 'state': 'DECLARED', 'execution_authorized': False,
+                    'binding_schema': 1, 'binding_revision': dig, 'declared_tokens': ctx,
+                    'management_reported_input_limit_tokens': ctx,
+                },
+            }
+
+        cap_cat = {
+            'schema': 1,
+            'installed': [
+                {'id': 'Qwen/Qwen3-Coder-Next', 'status': 'downloaded'},
+                {'id': 'Qwen/Qwen3.5-9B-Turbo', 'status': 'downloaded'},
+                {'id': 'Qwen/Qwen3.6-35B-A3B-Turbo', 'status': 'downloaded'},
+                {'id': 'orcarouter/Qwen4-35B-A3B-Uncensored', 'status': 'downloaded'},
+            ],
+            'tiiny_capabilities': {
+                'schema': 1, 'source': 'live_management', 'execution_authorized': False,
+                'requires_fresh_admission': True, 'revision': dig,
+                'models': {
+                    'Qwen/Qwen3-Coder-Next': _cap_row(
+                        'Qwen/Qwen3-Coder-Next', npu=94.0, mtype='Text Generation', inp='Text',
+                        modes={'default': {'wire_fields': {}}, 'off': {'wire_fields': {}}},
+                    ),
+                    'Qwen/Qwen3.5-9B-Turbo': _cap_row(
+                        'Qwen/Qwen3.5-9B-Turbo', npu=24.0, mtype='Image-Text-to-Text', inp='Text, Image',
+                        modes={
+                            'default': {'wire_fields': {}},
+                            'off': {'wire_fields': {'chat_template_kwargs': {'enable_thinking': False}}},
+                            'on': {'wire_fields': {'chat_template_kwargs': {'enable_thinking': True}}},
+                        },
+                    ),
+                    'Qwen/Qwen3.6-35B-A3B-Turbo': _cap_row(
+                        'Qwen/Qwen3.6-35B-A3B-Turbo', npu=49.0, mtype='Image-Text-to-Text', inp='Text, Image',
+                        modes={
+                            'default': {'wire_fields': {}},
+                            'off': {'wire_fields': {'chat_template_kwargs': {'enable_thinking': False}}},
+                            'on': {'wire_fields': {'chat_template_kwargs': {'enable_thinking': True}}},
+                            'level:low': {'wire_fields': {'reasoning_effort': 'low'}},
+                        },
+                    ),
+                    'orcarouter/Qwen4-35B-A3B-Uncensored': _cap_row(
+                        'orcarouter/Qwen4-35B-A3B-Uncensored', npu=48.0, mtype='Image-Text-to-Text', inp='Text, Image',
+                        modes={
+                            'default': {'wire_fields': {}},
+                            'off': {'wire_fields': {'chat_template_kwargs': {'enable_thinking': False}}},
+                            'on': {'wire_fields': {'chat_template_kwargs': {'enable_thinking': True}}},
+                            'level:low': {'wire_fields': {'reasoning_effort': 'low'}},
+                            'level:high': {'wire_fields': {'reasoning_effort': 'high'}},
+                            'level:xhigh': {'wire_fields': {'reasoning_effort': 'xhigh'}},
+                        },
+                    ),
+                },
+            },
+        }
+        cap_list = {
+            'object': 'list',
+            'data': [
+                _oai_row('Qwen/Qwen3-Coder-Next', 131072),
+                _oai_row('Qwen/Qwen3.5-9B-Turbo', 131072),
+                _oai_row('Qwen/Qwen3.6-35B-A3B-Turbo', 262144),
+                _oai_row('orcarouter/Qwen4-35B-A3B-Uncensored', 262144),
+            ],
+        }
+        cap_reg = dr.DynamicRegistry(cap_cat, cap_list)
+        prov_entry, ov_map = cs_mod.build_tiiny_provider_capabilities(cap_reg)
+        self.assertEqual(prov_entry['name'], 'Tiiny Pocket Lab')
+        self.assertFalse(ov_map['Qwen/Qwen3-Coder-Next']['supports_reasoning'])
+        self.assertFalse(ov_map['Qwen/Qwen3-Coder-Next']['supports_vision'])
+        self.assertNotIn('reasoning_efforts', prov_entry['models']['Qwen/Qwen3-Coder-Next'])
+        self.assertTrue(ov_map['Qwen/Qwen3.5-9B-Turbo']['supports_reasoning'])
+        self.assertEqual(prov_entry['models']['Qwen/Qwen3.5-9B-Turbo']['reasoning_efforts'], ['none'])
+        self.assertEqual(prov_entry['models']['Qwen/Qwen3.6-35B-A3B-Turbo']['reasoning_efforts'], ['none', 'low'])
+        self.assertEqual(prov_entry['models']['orcarouter/Qwen4-35B-A3B-Uncensored']['reasoning_efforts'], ['none', 'low', 'high', 'xhigh'])
+
+        # Middleware translates toggle-only effort -> enable_thinking=True and strips effort on non-thinking models
+        rw_toggle = mw.rewrite_tiiny_request(
+            {'model': 'Qwen/Qwen3.5-9B-Turbo', 'reasoning_effort': 'medium', 'messages': []},
+            base_url='http://127.0.0.1:8767/v1',
+            profile_store=EmptyStore(),
+            registry=cap_reg,
+        )
+        self.assertIsNotNone(rw_toggle)
+        self.assertEqual(rw_toggle['request']['extra_body']['chat_template_kwargs']['enable_thinking'], True)
+        self.assertNotIn('reasoning_effort', rw_toggle['request'])
+
+        rw_coder = mw.rewrite_tiiny_request(
+            {'model': 'Qwen/Qwen3-Coder-Next', 'reasoning_effort': 'medium', 'messages': []},
+            base_url='http://127.0.0.1:8767/v1',
+            profile_store=EmptyStore(),
+            registry=cap_reg,
+        )
+        self.assertIsNotNone(rw_coder)
+        self.assertNotIn('reasoning_effort', rw_coder['request'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

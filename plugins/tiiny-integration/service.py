@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 
 from .core import _CORE_DIR  # noqa: F401 - ensures core modules resolve cleanly
-from .core.config_sync import sync_config_if_needed
+from .core.config_sync import sync_config_if_needed, sync_tiiny_model_capabilities_to_config
 from .core.dynamic_registry import DynamicRegistry
 from .core.gateway_client import GatewayClient, GatewayError
 from .core.model_profiles import (
@@ -767,17 +767,35 @@ def sync_tiiny_models(
         reg2 = DynamicRegistry(gw.catalog(), gw.models())
         cfg = config_path or (resolve_hermes_home() / 'config.yaml')
         res = sync_config_if_needed(cfg, reg1, reg2, gateway_health=health, dry_run=not apply, backup=True)
+        cap_sync: dict[str, Any] = {'modified': False, 'models_synced': 0}
+        if cfg.is_file():
+            cap_sync = sync_tiiny_model_capabilities_to_config(
+                cfg,
+                reg2,
+                base_url=f'{gw.base_url.rstrip("/")}/v1',
+                dry_run=not apply,
+            )
+        notices = list(res.get('notices') or [])
+        if cap_sync.get('modified'):
+            notices.append(
+                f"Synced per-model Thinking, Effort, Vision & Context capabilities for {cap_sync.get('models_synced', 0)} Tiiny chat model(s) into config.yaml."
+            )
+        elif cap_sync.get('would_modify'):
+            notices.append(
+                f"Would sync per-model Thinking, Effort, Vision & Context capabilities for {cap_sync.get('models_synced', 0)} Tiiny chat model(s) (run with apply=true)."
+            )
         return {
             'ok': True,
             'status': res['status'],
-            'modified': res['modified'],
+            'modified': bool(res['modified'] or cap_sync.get('modified')),
             'dry_run': res['dry_run'],
             'backup_path': res.get('backup_path'),
             'targets_checked': res['audit']['targets_checked'],
             'confirmed_dead_count': res['audit']['confirmed_dead_count'],
             'unready_hold_count': res['audit']['unready_hold_count'],
+            'capabilities_synced': cap_sync.get('models_synced', 0),
             'changes': res['changes'],
-            'notices': res['notices'],
+            'notices': notices,
         }
     except (GatewayError, OSError, ValueError) as exc:
         return {

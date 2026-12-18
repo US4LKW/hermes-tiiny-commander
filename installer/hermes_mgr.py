@@ -1043,7 +1043,11 @@ finally:
     if src == 0 and sout.strip():
         try:
             sync_data = json.loads(sout)
-            log(f'Live model sync status: {sync_data.get("status")} (dead={sync_data.get("confirmed_dead_count", 0)})')
+            log(
+                f'Live model sync status: {sync_data.get("status")} '
+                f'(dead={sync_data.get("confirmed_dead_count", 0)}, '
+                f'capabilities_synced={sync_data.get("capabilities_synced", 0)})'
+            )
         except Exception:
             pass
     else:

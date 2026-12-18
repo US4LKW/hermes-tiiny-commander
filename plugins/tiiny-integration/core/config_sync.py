@@ -109,13 +109,43 @@ def _fallback_parse_tiiny_config_yaml(text: str) -> dict[str, Any]:
     return result
 
 
-def _safe_load_yaml(text: str) -> Any:
-    """Parse YAML via PyYAML when available, or fall back cleanly to pure-stdlib Tiiny-section parser."""
+def _get_yaml_module() -> Any | None:
+    """Resolve PyYAML or Hermes v1.0.6+ `hermes_yaml` (or `ruamel.yaml`) cleanly across runtimes."""
+    for mod_name in ('yaml', 'hermes_yaml'):
+        try:
+            return __import__(mod_name)
+        except ModuleNotFoundError:
+            continue
     try:
-        import yaml  # type: ignore
-        return yaml.safe_load(text)
+        from ruamel.yaml import YAML  # type: ignore
+        import io
+
+        class _RuamelCompat:
+            @staticmethod
+            def safe_load(text: str) -> Any:
+                y = YAML(typ='safe')
+                return y.load(text)
+
+            @staticmethod
+            def safe_dump(data: Any, sort_keys: bool = False, allow_unicode: bool = True) -> str:
+                y = YAML(typ='safe')
+                y.default_flow_style = False
+                y.allow_unicode = allow_unicode
+                buf = io.StringIO()
+                y.dump(data, buf)
+                return buf.getvalue()
+
+        return _RuamelCompat
     except ModuleNotFoundError:
-        return _fallback_parse_tiiny_config_yaml(text)
+        return None
+
+
+def _safe_load_yaml(text: str) -> Any:
+    """Parse YAML via PyYAML/hermes_yaml when available, or fall back cleanly to pure-stdlib Tiiny-section parser."""
+    ymod = _get_yaml_module()
+    if ymod is not None:
+        return ymod.safe_load(text)
+    return _fallback_parse_tiiny_config_yaml(text)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -500,6 +530,154 @@ def sync_config_if_needed(
                 f"Healed confirmed-deleted Tiiny model {c['old_model']!r} ({c['role']}) -> {c['new_model']!r}."
                 for c in planned
             ],
+        }
+    finally:
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        finally:
+            os.close(lfd)
+
+
+_CANONICAL_EFFORT_ORDER = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+
+
+def build_tiiny_provider_capabilities(
+    registry: DynamicRegistry,
+    *,
+    base_url: str = 'http://127.0.0.1:8767/v1',
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Build Hermes v12+ `providers.tiiny-pocket-lab` and `model_overrides` directly from live Tiiny /catalog.
+
+    Guarantees that Hermes WebApp & TUI show ONLY each model's real supported Thinking/Effort controls
+    (hiding Thinking/Effort completely on non-thinking models like Qwen3-Coder-Next and restricting
+    multi-level Effort menus to the exact levels declared by TiinyOS).
+    """
+    models_cfg: dict[str, dict[str, Any]] = {}
+    overrides: dict[str, dict[str, Any]] = {}
+
+    for model_id in sorted(registry.chat_models()):
+        rec = registry.records[model_id]
+        if not rec.installed_ready or 'text' not in rec.routes:
+            continue
+        ctx = int(rec.declared_context_window or rec.declared_input_limit or 131072)
+        modes = set(rec.thinking_modes)
+        toggleable = ('off' in modes and 'on' in modes)
+        raw_levels = {m[6:].strip().lower() for m in modes if m.startswith('level:')}
+        ordered_levels = [lv for lv in _CANONICAL_EFFORT_ORDER if lv in raw_levels]
+        has_configurable_reasoning = bool(toggleable or ordered_levels)
+
+        m_entry: dict[str, Any] = {'context_length': ctx}
+        if has_configurable_reasoning:
+            # 'none' enables the Thinking ON/OFF switch; ordered_levels populates ONLY the real Effort levels
+            m_entry['reasoning_efforts'] = ['none', *ordered_levels]
+        models_cfg[model_id] = m_entry
+
+        type_low = (rec.model_type or '').lower()
+        in_low = (rec.input_modality or '').lower()
+        supports_vision = ('image' in type_low or 'vision' in type_low or 'image' in in_low)
+        overrides[model_id] = {
+            'context_window': ctx,
+            'supports_tools': True,
+            'supports_vision': supports_vision,
+            'supports_reasoning': has_configurable_reasoning,
+        }
+
+    provider_entry: dict[str, Any] = {
+        'api': base_url,
+        'name': 'Tiiny Pocket Lab',
+        'key_env': 'TIINY_CONTEXT_CHAT_API_KEY',
+        'transport': 'chat_completions',
+        'discover_models': True,
+        'models': models_cfg,
+    }
+    return provider_entry, overrides
+
+
+def sync_tiiny_model_capabilities_to_config(
+    config_path: Path,
+    registry: DynamicRegistry,
+    *,
+    base_url: str = 'http://127.0.0.1:8767/v1',
+    lock_path: Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Atomically sync live Tiiny per-model Thinking/Effort/Vision/Context metadata into Hermes config.yaml."""
+    path = Path(config_path)
+    if not path.is_file() or path.is_symlink():
+        return {'ok': False, 'modified': False, 'reason': 'CONFIG_NOT_FOUND'}
+    if not registry.chat_models():
+        return {'ok': True, 'modified': False, 'reason': 'NO_CHAT_MODELS'}
+
+    yaml = _get_yaml_module()
+    if yaml is None:
+        return {'ok': False, 'modified': False, 'reason': 'YAML_MODULE_UNAVAILABLE'}
+
+    provider_entry, overrides = build_tiiny_provider_capabilities(registry, base_url=base_url)
+
+    lpath = Path(lock_path) if lock_path is not None else path.parent / f'{path.name}.lock'
+    lfd = os.open(lpath, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.fchmod(lfd, 0o600)
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+
+        st = path.lstat()
+        need(not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode), 'CONFIG_NOT_REGULAR_FILE')
+        before_bytes = path.read_bytes()
+        cfg = yaml.safe_load(before_bytes.decode('utf-8'))
+        need(isinstance(cfg, dict), 'CONFIG_YAML_INVALID')
+
+        provs = copy.deepcopy(cfg.get('providers')) if isinstance(cfg.get('providers'), dict) else {}
+        existing_tiiny = provs.get('tiiny-pocket-lab')
+        mo = copy.deepcopy(cfg.get('model_overrides')) if isinstance(cfg.get('model_overrides'), dict) else {}
+        existing_mo_t = mo.get('tiiny-pocket-lab')
+        existing_mo_c = mo.get('custom')
+
+        needs_update = (
+            existing_tiiny != provider_entry
+            or existing_mo_t != overrides
+            or existing_mo_c != overrides
+        )
+        if not needs_update or dry_run:
+            return {
+                'ok': True,
+                'modified': False,
+                'would_modify': needs_update,
+                'models_synced': len(overrides),
+            }
+
+        provs['tiiny-pocket-lab'] = provider_entry
+        cfg['providers'] = provs
+        mo['tiiny-pocket-lab'] = copy.deepcopy(overrides)
+        mo['custom'] = copy.deepcopy(overrides)
+        cfg['model_overrides'] = mo
+
+        # Ensure default agent.reasoning_effort is valid for the configured default Tiiny model
+        model_sec = cfg.get('model') if isinstance(cfg.get('model'), dict) else {}
+        def_model = str(model_sec.get('default') or '').strip()
+        if def_model in provider_entry['models']:
+            effs = provider_entry['models'][def_model].get('reasoning_efforts') or []
+            non_none = [lv for lv in effs if lv != 'none']
+            agent_sec = cfg.get('agent') if isinstance(cfg.get('agent'), dict) else {}
+            cur_eff = str(agent_sec.get('reasoning_effort') or '').strip().lower()
+            if non_none and cur_eff and cur_eff != 'none' and cur_eff not in non_none:
+                agent_sec['reasoning_effort'] = 'low' if 'low' in non_none else non_none[0]
+                cfg['agent'] = agent_sec
+
+        after_bytes = yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True).encode('utf-8')
+        tmp_path = path.parent / f'.{path.name}.tiiny-caps.{os.getpid()}.tmp'
+        tfd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.write(tfd, after_bytes)
+            os.fsync(tfd)
+        finally:
+            os.close(tfd)
+        os.chmod(tmp_path, stat.S_IMODE(st.st_mode))
+        os.replace(tmp_path, path)
+        _fsync_dir(path.parent)
+        return {
+            'ok': True,
+            'modified': True,
+            'models_synced': len(overrides),
         }
     finally:
         try:
