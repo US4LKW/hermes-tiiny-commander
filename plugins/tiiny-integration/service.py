@@ -670,7 +670,7 @@ def generate_tiiny_image(
         elif refs:
             gen_payload['image'] = refs[0]
 
-        gen_resp = _post_gw('/v1/images/generations', gen_payload, timeout_s=600.0)
+        gen_resp = _post_gw('/v1/images/generations', gen_payload, timeout_s=780.0)
         items = gen_resp.get('data') or []
         b64 = items[0].get('b64_json') if (items and isinstance(items[0], dict)) else None
         if not isinstance(b64, str) or not b64:

@@ -633,11 +633,18 @@ def sync_tiiny_model_capabilities_to_config(
         mo = copy.deepcopy(cfg.get('model_overrides')) if isinstance(cfg.get('model_overrides'), dict) else {}
         existing_mo_t = mo.get('tiiny-pocket-lab')
         existing_mo_c = mo.get('custom')
+        timeouts_sec = copy.deepcopy(cfg.get('timeouts')) if isinstance(cfg.get('timeouts'), dict) else {}
+        tools_to = copy.deepcopy(timeouts_sec.get('tools')) if isinstance(timeouts_sec.get('tools'), dict) else {}
+        needs_timeout_init = (
+            'sequential_call' not in tools_to
+            or 'concurrent_batch' not in tools_to
+        )
 
         needs_update = (
             existing_tiiny != provider_entry
             or existing_mo_t != overrides
             or existing_mo_c != overrides
+            or needs_timeout_init
         )
         if not needs_update or dry_run:
             return {
@@ -652,6 +659,13 @@ def sync_tiiny_model_capabilities_to_config(
         mo['tiiny-pocket-lab'] = copy.deepcopy(overrides)
         mo['custom'] = copy.deepcopy(overrides)
         cfg['model_overrides'] = mo
+        if needs_timeout_init:
+            # Local 2K image generation/editing (PE-I2I + FLUX 3 / Qwen-Image-2.1) can legitimately take
+            # 6-11 minutes on Tiiny NPU, exceeding Hermes core's default 420s tool timeout.
+            tools_to.setdefault('sequential_call', 900)
+            tools_to.setdefault('concurrent_batch', 900)
+            timeouts_sec['tools'] = tools_to
+            cfg['timeouts'] = timeouts_sec
 
         # Ensure default agent.reasoning_effort is valid for the configured default Tiiny model
         model_sec = cfg.get('model') if isinstance(cfg.get('model'), dict) else {}

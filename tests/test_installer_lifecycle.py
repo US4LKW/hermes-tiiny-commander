@@ -1251,6 +1251,9 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertTrue(res_auto1['ok'])
         self.assertTrue(res_auto1['modified'])
         self.assertEqual(res_auto1['capabilities_synced'], 4)
+        cfg_written = cfg_file.read_text(encoding='utf-8')
+        self.assertIn('sequential_call: 900', cfg_written)
+        self.assertIn('concurrent_batch: 900', cfg_written)
         # 2nd run with identical inventory -> 0-write no-op!
         res_auto2 = svc.sync_tiiny_capabilities_only(client=FakeGwForAutoSync(), config_path=cfg_file)
         self.assertTrue(res_auto2['ok'])
@@ -1408,9 +1411,9 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertEqual(listed_img['count'], 2)
         self.assertIn('image_parameters', listed_img['models'][0])
 
-        # Verify portable_gateway.py raises image timeout to 600s and keeps client disconnect cancel
+        # Verify portable_gateway.py raises image timeout to 780s and keeps client disconnect cancel
         gw_src = (RELEASE_ROOT / 'gateway' / 'portable_gateway.py').read_text(encoding='utf-8')
-        self.assertIn("req_timeout = 600.0 if path == '/v1/images/generations'", gw_src)
+        self.assertIn("req_timeout = 780.0 if path == '/v1/images/generations'", gw_src)
         self.assertIn("'default_steps': def_steps", gw_src)
         self.assertIn("'image_size': raw_image_size", gw_src)
 

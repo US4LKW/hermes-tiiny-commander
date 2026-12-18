@@ -1137,8 +1137,8 @@ def make_handler(rt: GatewayRuntime) -> type[BaseHTTPRequestHandler]:
                                 rt.journal.settle(op_token, status='settled', http_status=200)
                         else:
                             # Image renders (especially 2K flux-3 or 40-step Qwen-Image-2.1) can legitimately take
-                            # 3-8 minutes on local NPU. Client-disconnect detection aborts in ~0.4s if the user cancels.
-                            req_timeout = 600.0 if path == '/v1/images/generations' else 300.0
+                            # 3-11 minutes on local NPU. Client-disconnect detection aborts in ~0.4s if the user cancels.
+                            req_timeout = 780.0 if path == '/v1/images/generations' else 300.0
                             code, resp_obj, aborted_upstream = rt.upstream_json_cancellable(
                                 path,
                                 payload=body,

@@ -534,7 +534,7 @@ class TiinyImageProvider(ImageGenProvider):
             gen_payload['image'] = source_ref
 
         try:
-            resp = _http_json('/v1/images/generations', payload=gen_payload, timeout_s=600.0)
+            resp = _http_json('/v1/images/generations', payload=gen_payload, timeout_s=780.0)
             items = resp.get('data') or []
             b64 = items[0].get('b64_json') if (items and isinstance(items[0], dict)) else None
             if not isinstance(b64, str) or not b64:
