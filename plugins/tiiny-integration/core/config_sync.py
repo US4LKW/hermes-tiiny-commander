@@ -566,10 +566,12 @@ def build_tiiny_provider_capabilities(
         ordered_levels = [lv for lv in _CANONICAL_EFFORT_ORDER if lv in raw_levels]
         has_configurable_reasoning = bool(toggleable or ordered_levels)
 
-        m_entry: dict[str, Any] = {'context_length': ctx}
-        if has_configurable_reasoning:
-            # 'none' enables the Thinking ON/OFF switch; ordered_levels populates ONLY the real Effort levels
-            m_entry['reasoning_efforts'] = ['none', *ordered_levels]
+        m_entry: dict[str, Any] = {
+            'context_length': ctx,
+            # Always declare exact wire efforts: ['none'] for non-thinking/toggle-only models so TUI /reasoning
+            # never falls back to all 8 generic levels, and ['none', *ordered_levels] for multi-level models.
+            'reasoning_efforts': ['none', *ordered_levels] if has_configurable_reasoning else ['none'],
+        }
         models_cfg[model_id] = m_entry
 
         type_low = (rec.model_type or '').lower()

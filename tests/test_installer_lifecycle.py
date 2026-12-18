@@ -1194,7 +1194,7 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertEqual(prov_entry['name'], 'Tiiny Pocket Lab')
         self.assertFalse(ov_map['Qwen/Qwen3-Coder-Next']['supports_reasoning'])
         self.assertFalse(ov_map['Qwen/Qwen3-Coder-Next']['supports_vision'])
-        self.assertNotIn('reasoning_efforts', prov_entry['models']['Qwen/Qwen3-Coder-Next'])
+        self.assertEqual(prov_entry['models']['Qwen/Qwen3-Coder-Next']['reasoning_efforts'], ['none'])
         self.assertTrue(ov_map['Qwen/Qwen3.5-9B-Turbo']['supports_reasoning'])
         self.assertEqual(prov_entry['models']['Qwen/Qwen3.5-9B-Turbo']['reasoning_efforts'], ['none'])
         self.assertEqual(prov_entry['models']['Qwen/Qwen3.6-35B-A3B-Turbo']['reasoning_efforts'], ['none', 'low'])
