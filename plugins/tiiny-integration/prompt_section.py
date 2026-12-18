@@ -62,7 +62,7 @@ def build_tiiny_prompt_section(
     status_fn: Any = None,
     models_fn: Any = None,
     docker_ready: bool | None = None,
-    max_chars: int = 3200,
+    max_chars: int = 4800,
 ) -> str:
     """Build live dynamic Markdown summary for Hermes's system prompt (never raises)."""
     try:
@@ -133,15 +133,15 @@ def build_tiiny_prompt_section(
     sandbox_rule = (
         '  3. Code Sandbox: `terminal` runs locally on this host, AND Isolated Docker sandbox is AVAILABLE '
         '(`docker` daemon accessible). When testing untrusted or generated code safely, run it inside an '
-        'isolated container (`docker run --rm --network none -v <dir>:/work -w /work python:3.12-slim ...`) '
-        'and verify tests independently before claiming success.'
+        'isolated container (`docker run --rm --network none -v <dir>:/work -w /work python:3.12-slim ...`), '
+        'ALWAYS pass `--rm` so exited containers are never left behind, and verify tests independently before claiming success.'
         if sandbox_ok
         else '  3. Code Sandbox: Docker sandbox is NOT installed or not accessible on this host. '
         'Do NOT assume or claim Docker container sandboxing is available; use standard local tools only '
         'and confirm with the user before executing untrusted scripts.'
     )
 
-    lines.extend([
+    rules_block = '\n'.join([
         '- Orchestration & Safety Rules:',
         '  1. Respect the user\'s explicit model/Thinking choice; never silently substitute it. If a user asks for a task without specifying a model (e.g. image creation, deep coding, quick summary), inspect installed models via `tiiny_models` / `tiiny_model_info` and choose the best fit.',
         '  2. Single NPU hardware: serialize heavy delegations (`delegate_task` with `option`: `fast`, `general`, `coding`, `deep_coding`, `uncensored`) — avoid launching multiple heavy models simultaneously. If a task stalls, escalate cleanly to a stronger specialist and return verified results.',
@@ -149,10 +149,15 @@ def build_tiiny_prompt_section(
         '  4. For images, prefer `tiiny_image_generate` when selecting a specific model or deciding whether to run a prompt enhancer (`PE-T2I` / `PE-I2I`). Use `tiiny_model_info` whenever a new/unfamiliar model appears so you understand its exact parameters and purpose.',
     ])
 
-    text = '\n'.join(lines)
-    if len(text) > max_chars:
-        text = text[: max_chars - 20].rstrip() + '\n... (truncated)'
-    return text
+    inventory_block = '\n'.join(lines)
+    full_text = inventory_block + '\n' + rules_block
+    if len(full_text) <= max_chars:
+        return full_text
+
+    # Never truncate Orchestration & Safety Rules: trim only the verbose inventory list if many models are installed
+    budget_inv = max(256, max_chars - len(rules_block) - 48)
+    trimmed_inv = inventory_block[:budget_inv].rstrip() + '\n  ... (use `tiiny_models` for full list)'
+    return trimmed_inv + '\n' + rules_block
 
 
 def render_tiiny_prompt_section(_context: Any = None) -> str:

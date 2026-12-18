@@ -1103,6 +1103,14 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertEqual(ns.tiiny_action, 'limits')
         self.assertEqual(ns.chat_limit_percent, 90.0)
         self.assertEqual(ns.image_limit_percent, 80.0)
+        # Prompt section NEVER truncates Orchestration & Safety Rules even with 40 installed models
+        ps_mod = importlib.import_module(f'{svc.__package__}.prompt_section')
+        fake_st = {'ok': True, 'gateway_health': {'version': '0.8.4', 'phase': 'idle', 'npu_limit_percent': 95, 'resident_allocated_percent': 24, 'available_headroom_percent': 71}, 'resident_models': ['m/0'], 'residency_mode': 'multi_fit'}
+        fake_ml = {'ok': True, 'models': [{'model_id': f'org/Very-Long-Model-Name-{i:02d}-Turbo', 'routes': ['text'], 'npu_usage': 25, 'declared_input_limit': 131072, 'thinking_modes': ['off', 'on'], 'resident': False} for i in range(40)]}
+        rendered = ps_mod.build_tiiny_prompt_section(status_fn=lambda: fake_st, models_fn=lambda: fake_ml, docker_ready=True, max_chars=2800)
+        self.assertIn('ALWAYS pass `--rm`', rendered)
+        self.assertIn('4. For images, prefer `tiiny_image_generate`', rendered)
+        self.assertIn('exact parameters and purpose.', rendered)
 
 
 if __name__ == '__main__':
