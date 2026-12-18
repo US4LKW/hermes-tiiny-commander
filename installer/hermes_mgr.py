@@ -993,12 +993,12 @@ try:
     plugins['disabled'] = disabled
     data['plugins'] = plugins
 
-    # Local 2K image editing/generation (PE-I2I + FLUX 3 / Qwen-Image-2.1) can take 6-11 min on local NPU;
-    # set official Hermes tool timeout defaults to 900s if user has not customized them.
+    # Local 2K image editing/generation (PE-I2I + FLUX 3 / Qwen-Image-2.1) can take 8-20 min on local NPU;
+    # set official Hermes tool timeout defaults to 1800s (30 min) if user has not customized them.
     timeouts_sec = data.get('timeouts') if isinstance(data.get('timeouts'), dict) else {}
     tools_to = timeouts_sec.get('tools') if isinstance(timeouts_sec.get('tools'), dict) else {}
-    tools_to.setdefault('sequential_call', 900)
-    tools_to.setdefault('concurrent_batch', 900)
+    tools_to.setdefault('sequential_call', 1800)
+    tools_to.setdefault('concurrent_batch', 1800)
     timeouts_sec['tools'] = tools_to
     data['timeouts'] = timeouts_sec
 

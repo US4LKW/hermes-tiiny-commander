@@ -71,6 +71,13 @@ class NpuLimitsBody(BaseModel):
     reset: bool = False
 
 
+class TimeoutsBody(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    image_generation_timeout_seconds: Optional[int] = None
+    hermes_tool_timeout_seconds: Optional[int] = None
+    reset: bool = False
+
+
 class ModelIdBody(BaseModel):
     model_config = ConfigDict(extra='forbid')
     model_id: str
@@ -147,6 +154,23 @@ def api_set_limits(body: NpuLimitsBody) -> dict[str, Any]:
     )
     if not res.get('ok'):
         raise HTTPException(status_code=422, detail=res.get('error', 'Invalid NPU limits'))
+    return res
+
+
+@router.get('/timeouts')
+def api_get_timeouts() -> dict[str, Any]:
+    return _svc.manage_timeouts()
+
+
+@router.post('/timeouts')
+def api_set_timeouts(body: TimeoutsBody) -> dict[str, Any]:
+    res = _svc.manage_timeouts(
+        image_generation_timeout_seconds=body.image_generation_timeout_seconds,
+        hermes_tool_timeout_seconds=body.hermes_tool_timeout_seconds,
+        reset=body.reset,
+    )
+    if not res.get('ok'):
+        raise HTTPException(status_code=422, detail=res.get('error', 'Invalid timeout settings'))
     return res
 
 

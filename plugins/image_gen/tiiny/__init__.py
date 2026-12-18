@@ -533,8 +533,18 @@ class TiinyImageProvider(ImageGenProvider):
         elif source_ref:
             gen_payload['image'] = source_ref
 
+        img_timeout_s = 1500.0
         try:
-            resp = _http_json('/v1/images/generations', payload=gen_payload, timeout_s=780.0)
+            prof_p = Path(os.environ.get('HERMES_HOME', str(Path.home() / '.hermes'))) / 'tiiny-model-profiles.json'
+            if prof_p.is_file():
+                gw_s = (json.loads(prof_p.read_text(encoding='utf-8')).get('gateway_settings') or {})
+                raw_ito = gw_s.get('image_generation_timeout_seconds')
+                if isinstance(raw_ito, (int, float)) and not isinstance(raw_ito, bool) and 120 <= float(raw_ito) <= 3600:
+                    img_timeout_s = float(raw_ito)
+        except Exception:
+            pass
+        try:
+            resp = _http_json('/v1/images/generations', payload=gen_payload, timeout_s=img_timeout_s + 30.0)
             items = resp.get('data') or []
             b64 = items[0].get('b64_json') if (items and isinstance(items[0], dict)) else None
             if not isinstance(b64, str) or not b64:

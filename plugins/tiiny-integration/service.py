@@ -22,11 +22,14 @@ from .core import _CORE_DIR  # noqa: F401 - ensures core modules resolve cleanly
 from .core.config_sync import (
     build_tiiny_provider_capabilities,
     sync_config_if_needed,
+    sync_hermes_tool_timeout_to_config,
     sync_tiiny_model_capabilities_to_config,
 )
 from .core.dynamic_registry import DynamicRegistry
 from .core.gateway_client import GatewayClient, GatewayError
 from .core.model_profiles import (
+    DEFAULT_HERMES_TOOL_TIMEOUT_SECONDS,
+    DEFAULT_IMAGE_TIMEOUT_SECONDS,
     DEFAULT_NPU_CHAT_LIMIT_PERCENT,
     DEFAULT_NPU_IMAGE_LIMIT_PERCENT,
     ModelProfileStore,
@@ -172,6 +175,7 @@ def get_tiiny_status(
         saved_profiles = store.load()
         residency_mode = store.get_residency_mode()
         npu_limits = store.get_npu_limits()
+        timeouts_cfg = store.get_timeouts()
         image_npu_limit = float(
             health.get('image_npu_limit_percent')
             or health.get('heavy_image_npu_limit_percent')
@@ -187,6 +191,14 @@ def get_tiiny_status(
                 'defaults': {
                     'chat_limit_percent': DEFAULT_NPU_CHAT_LIMIT_PERCENT,
                     'image_limit_percent': DEFAULT_NPU_IMAGE_LIMIT_PERCENT,
+                },
+            },
+            'timeouts': {
+                'image_generation_timeout_seconds': timeouts_cfg['image_generation_timeout_seconds'],
+                'hermes_tool_timeout_seconds': timeouts_cfg['hermes_tool_timeout_seconds'],
+                'defaults': {
+                    'image_generation_timeout_seconds': DEFAULT_IMAGE_TIMEOUT_SECONDS,
+                    'hermes_tool_timeout_seconds': DEFAULT_HERMES_TOOL_TIMEOUT_SECONDS,
                 },
             },
             'llm_middleware_active': True,
@@ -670,7 +682,11 @@ def generate_tiiny_image(
         elif refs:
             gen_payload['image'] = refs[0]
 
-        gen_resp = _post_gw('/v1/images/generations', gen_payload, timeout_s=780.0)
+        try:
+            live_img_to = int(resolve_profile_store().get_timeouts()['image_generation_timeout_seconds'])
+        except Exception:
+            live_img_to = DEFAULT_IMAGE_TIMEOUT_SECONDS
+        gen_resp = _post_gw('/v1/images/generations', gen_payload, timeout_s=float(live_img_to + 30))
         items = gen_resp.get('data') or []
         b64 = items[0].get('b64_json') if (items and isinstance(items[0], dict)) else None
         if not isinstance(b64, str) or not b64:
@@ -912,6 +928,67 @@ def manage_npu_limits(
         }
 
 
+def manage_timeouts(
+    *,
+    image_generation_timeout_seconds: int | float | None = None,
+    hermes_tool_timeout_seconds: int | float | None = None,
+    reset: bool = False,
+    profile_path: Path | None = None,
+    config_path: Path | None = None,
+) -> dict[str, Any]:
+    """Get, update, or reset live image-generation and Hermes tool timeouts (applied immediately, no restart)."""
+    try:
+        store = resolve_profile_store(profile_path)
+        cfg = config_path or (resolve_hermes_home() / 'config.yaml')
+        defaults_obj = {
+            'image_generation_timeout_seconds': DEFAULT_IMAGE_TIMEOUT_SECONDS,
+            'hermes_tool_timeout_seconds': DEFAULT_HERMES_TOOL_TIMEOUT_SECONDS,
+        }
+        if reset:
+            saved = store.reset_timeouts()
+            cfg_res = sync_hermes_tool_timeout_to_config(cfg, saved['hermes_tool_timeout_seconds'])
+            return {
+                'ok': True,
+                'updated': True,
+                'reset': True,
+                'image_generation_timeout_seconds': saved['image_generation_timeout_seconds'],
+                'hermes_tool_timeout_seconds': saved['hermes_tool_timeout_seconds'],
+                'config_synced': bool(cfg_res.get('ok')),
+                'defaults': defaults_obj,
+                'store_path': str(store.path),
+            }
+        if image_generation_timeout_seconds is None and hermes_tool_timeout_seconds is None:
+            cur = store.get_timeouts()
+            return {
+                'ok': True,
+                'updated': False,
+                'image_generation_timeout_seconds': cur['image_generation_timeout_seconds'],
+                'hermes_tool_timeout_seconds': cur['hermes_tool_timeout_seconds'],
+                'defaults': defaults_obj,
+                'store_path': str(store.path),
+            }
+        saved = store.set_timeouts(
+            image_generation_timeout_seconds=image_generation_timeout_seconds,
+            hermes_tool_timeout_seconds=hermes_tool_timeout_seconds,
+        )
+        cfg_res = sync_hermes_tool_timeout_to_config(cfg, saved['hermes_tool_timeout_seconds'])
+        return {
+            'ok': True,
+            'updated': True,
+            'image_generation_timeout_seconds': saved['image_generation_timeout_seconds'],
+            'hermes_tool_timeout_seconds': saved['hermes_tool_timeout_seconds'],
+            'config_synced': bool(cfg_res.get('ok')),
+            'defaults': defaults_obj,
+            'store_path': str(store.path),
+        }
+    except (OSError, ValueError) as exc:
+        return {
+            'ok': False,
+            'error_code': type(exc).__name__,
+            'error': str(exc),
+        }
+
+
 def sync_tiiny_capabilities_only(
     *,
     client: GatewayClient | None = None,
@@ -1094,5 +1171,11 @@ def format_slash_output(subcmd: str, payload: dict[str, Any]) -> str:
         i = payload.get('image_limit_percent', DEFAULT_NPU_IMAGE_LIMIT_PERCENT)
         tag = ' (updated — active immediately in Tiiny Gateway)' if payload.get('updated') else ''
         return f"Tiiny NPU limits: chat={c}% / image={i}% (defaults: 95% / 85%){tag}"
+
+    if subcmd == 'timeouts':
+        img_s = payload.get('image_generation_timeout_seconds', DEFAULT_IMAGE_TIMEOUT_SECONDS)
+        tool_s = payload.get('hermes_tool_timeout_seconds', DEFAULT_HERMES_TOOL_TIMEOUT_SECONDS)
+        tag = ' (updated — active immediately in Tiiny Gateway and Hermes)' if payload.get('updated') else ''
+        return f"Tiiny timeouts: image={img_s}s / hermes_tool={tool_s}s (defaults: 1500s / 1800s){tag}"
 
     return json.dumps(payload, indent=2, sort_keys=True)

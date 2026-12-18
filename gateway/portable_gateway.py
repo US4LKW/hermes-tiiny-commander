@@ -241,6 +241,7 @@ class GatewayRuntime:
         self._limits_stat: tuple[int, int] | None = None
         self._cached_limits: tuple[float, float] = (self.npu_limit, self.image_npu_limit)
         self._cached_residency_mode: str = 'multi_fit'
+        self._cached_image_timeout_s: float = 1500.0
         self.journal = ReceiptJournal(state_dir)
         self.npu_lock = threading.Lock()
         self.state_lock = threading.Lock()
@@ -343,19 +344,25 @@ class GatewayRuntime:
 
         threading.Thread(target=_loop, daemon=True, name='tiiny-model-watcher').start()
 
-    def get_effective_gateway_settings(self) -> tuple[float, float, str]:
-        """Return live `(chat_limit_percent, image_limit_percent, residency_mode)`, hot-reloading with zero restart."""
+    def get_effective_gateway_settings(self) -> tuple[float, float, str, float]:
+        """Return live `(chat_limit_percent, image_limit_percent, residency_mode, image_timeout_s)`, hot-reloading with zero restart."""
         with self._limits_lock:
             try:
                 st = self.profile_path.stat()
                 sig = (st.st_mtime_ns, st.st_size)
                 if sig == self._limits_stat:
-                    return self._cached_limits[0], self._cached_limits[1], self._cached_residency_mode
+                    return (
+                        self._cached_limits[0],
+                        self._cached_limits[1],
+                        self._cached_residency_mode,
+                        self._cached_image_timeout_s,
+                    )
                 raw = json.loads(self.profile_path.read_text(encoding='utf-8'))
                 gw = raw.get('gateway_settings') if isinstance(raw, dict) else None
                 chat_lim = self.npu_limit
                 img_lim = self.image_npu_limit
                 res_mode = 'multi_fit'
+                img_to = 1500.0
                 if isinstance(gw, dict):
                     c = gw.get('npu_chat_limit_percent')
                     if isinstance(c, (int, float)) and not isinstance(c, bool) and 50.0 <= float(c) <= 100.0:
@@ -366,25 +373,37 @@ class GatewayRuntime:
                     rm = str(gw.get('residency_mode') or '').strip().lower()
                     if rm in ('multi_fit', 'single_model'):
                         res_mode = rm
+                    ito = gw.get('image_generation_timeout_seconds')
+                    if isinstance(ito, (int, float)) and not isinstance(ito, bool) and 120.0 <= float(ito) <= 3600.0:
+                        img_to = float(int(round(float(ito))))
                 if (chat_lim, img_lim) != self._cached_limits:
                     LOG.info('Applied live NPU limits: chat=%.1f%% image=%.1f%%', chat_lim, img_lim)
                 if res_mode != self._cached_residency_mode:
                     LOG.info('Applied live NPU residency mode: %s', res_mode)
+                if img_to != self._cached_image_timeout_s:
+                    LOG.info('Applied live image generation timeout: %.0fs', img_to)
                 self._cached_limits = (chat_lim, img_lim)
                 self._cached_residency_mode = res_mode
+                self._cached_image_timeout_s = img_to
                 self._limits_stat = sig
-                return chat_lim, img_lim, res_mode
+                return chat_lim, img_lim, res_mode, img_to
             except FileNotFoundError:
                 self._limits_stat = None
                 self._cached_limits = (self.npu_limit, self.image_npu_limit)
                 self._cached_residency_mode = 'multi_fit'
-                return self.npu_limit, self.image_npu_limit, 'multi_fit'
+                self._cached_image_timeout_s = 1500.0
+                return self.npu_limit, self.image_npu_limit, 'multi_fit', 1500.0
             except Exception:
-                return self._cached_limits[0], self._cached_limits[1], self._cached_residency_mode
+                return (
+                    self._cached_limits[0],
+                    self._cached_limits[1],
+                    self._cached_residency_mode,
+                    self._cached_image_timeout_s,
+                )
 
     def get_effective_npu_limits(self) -> tuple[float, float]:
         """Return live `(chat_limit_percent, image_limit_percent)`, auto-reloading from profile store with zero restart."""
-        chat_lim, img_lim, _ = self.get_effective_gateway_settings()
+        chat_lim, img_lim, _, _ = self.get_effective_gateway_settings()
         return chat_lim, img_lim
 
     def _find_tiiny_cli(self) -> str | None:
@@ -434,7 +453,7 @@ class GatewayRuntime:
         return any(hmac.compare_digest(token, k) for k in self.client_keys)
 
     def health_dict(self) -> dict[str, Any]:
-        chat_lim, img_lim, res_mode = self.get_effective_gateway_settings()
+        chat_lim, img_lim, res_mode, img_to = self.get_effective_gateway_settings()
         with self.state_lock:
             return {
                 'ok': True,
@@ -450,6 +469,7 @@ class GatewayRuntime:
                 'external_wait_seconds': 300,
                 'image_npu_limit_percent': img_lim,
                 'heavy_image_npu_limit_percent': img_lim,
+                'image_timeout_seconds': int(img_to),
                 'heavy_image_settle_seconds': 10.0,
                 'media_cleanup_settle_seconds': 12.0,
                 'media_lifecycle': 'release_request_owned_after_success',
@@ -678,7 +698,7 @@ class GatewayRuntime:
         if not model_id or model_id == 'default':
             return True, False, 200, ''
 
-        chat_lim, img_lim, residency_mode = self.get_effective_gateway_settings()
+        chat_lim, img_lim, residency_mode, _ = self.get_effective_gateway_settings()
 
         # Fast path: already running in NPU (still evict other models if single_model mode is active!)
         running_rows = self._running_instances()
@@ -1136,9 +1156,10 @@ def make_handler(rt: GatewayRuntime) -> type[BaseHTTPRequestHandler]:
                             if track_receipt:
                                 rt.journal.settle(op_token, status='settled', http_status=200)
                         else:
-                            # Image renders (especially 2K flux-3 or 40-step Qwen-Image-2.1) can legitimately take
-                            # 3-11 minutes on local NPU. Client-disconnect detection aborts in ~0.4s if the user cancels.
-                            req_timeout = 780.0 if path == '/v1/images/generations' else 300.0
+                            # Image renders (especially 2K flux-3 or Qwen-Image-2.1) use the live user-configurable
+                            # timeout (default 1500s / 25 min); client-disconnect detection still aborts in ~0.4s on Stop.
+                            _, _, _, live_img_timeout = rt.get_effective_gateway_settings()
+                            req_timeout = live_img_timeout if path == '/v1/images/generations' else 300.0
                             code, resp_obj, aborted_upstream = rt.upstream_json_cancellable(
                                 path,
                                 payload=body,

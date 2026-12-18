@@ -53,6 +53,8 @@
     var _busy = useState(false), busy = _busy[0], setBusy = _busy[1];
     var _cl = useState("95"), chatLimitInput = _cl[0], setChatLimitInput = _cl[1];
     var _il = useState("85"), imageLimitInput = _il[0], setImageLimitInput = _il[1];
+    var _ito = useState("1500"), imageTimeoutInput = _ito[0], setImageTimeoutInput = _ito[1];
+    var _tto = useState("1800"), toolTimeoutInput = _tto[0], setToolTimeoutInput = _tto[1];
 
     var reload = useCallback(function () {
       setLoading(true);
@@ -70,6 +72,11 @@
           var iLim = lims.image_limit_percent !== undefined ? lims.image_limit_percent : (gwh.image_npu_limit_percent !== undefined ? gwh.image_npu_limit_percent : 85);
           setChatLimitInput(String(cLim));
           setImageLimitInput(String(iLim));
+          var tos = (st && st.timeouts) || {};
+          var iTo = tos.image_generation_timeout_seconds !== undefined ? tos.image_generation_timeout_seconds : (gwh.image_timeout_seconds !== undefined ? gwh.image_timeout_seconds : 1500);
+          var tTo = tos.hermes_tool_timeout_seconds !== undefined ? tos.hermes_tool_timeout_seconds : 1800;
+          setImageTimeoutInput(String(iTo));
+          setToolTimeoutInput(String(tTo));
           setModels((pair[1] && pair[1].models) || []);
           setLoading(false);
         })
@@ -208,6 +215,34 @@
         });
     }
 
+    function saveTimeouts(resetFlag) {
+      setBusy(true);
+      setError(null);
+      var payload = resetFlag
+        ? { reset: true }
+        : {
+            image_generation_timeout_seconds: intOrNull(imageTimeoutInput),
+            hermes_tool_timeout_seconds: intOrNull(toolTimeoutInput),
+          };
+      if (!resetFlag && (payload.image_generation_timeout_seconds === null || payload.hermes_tool_timeout_seconds === null)) {
+        setError("Enter valid integer seconds (Image: 120-3600s, Hermes Tool: 180-3600s, Tool >= Image).");
+        setBusy(false);
+        return;
+      }
+      postJSON("/timeouts", payload)
+        .then(function (res) {
+          setNotice(
+            "Timeouts updated (Image: " + res.image_generation_timeout_seconds + "s / Hermes Tool: " + res.hermes_tool_timeout_seconds + "s) — applied immediately (no restart needed)."
+          );
+          setBusy(false);
+          reload();
+        })
+        .catch(function (err) {
+          setError(String((err && err.message) || err));
+          setBusy(false);
+        });
+    }
+
     function runSync(applyFlag) {
       setBusy(true);
       setError(null);
@@ -319,6 +354,35 @@
             h(Button, { size: "sm", disabled: busy, onClick: function () { saveNpuLimits(false); } }, "Apply NPU Limits"),
             h(Button, { size: "sm", variant: "outline", disabled: busy, onClick: function () { saveNpuLimits(true); } }, "Defaults (95% / 85%)"),
             h("span", { className: "text-xs text-muted-foreground" }, "Applies immediately without restarting gateway. Keep ≥15% headroom for image models to avoid diffusion OOM.")
+          ),
+          h("div", { className: "border-t pt-3 flex flex-wrap items-end gap-3" },
+            h("div", { className: "w-48" },
+              h(Label, { className: "text-xs" }, "Image Gen Timeout (120–3600s)"),
+              h(Input, {
+                type: "number",
+                min: "120",
+                max: "3600",
+                step: "30",
+                disabled: busy,
+                value: imageTimeoutInput,
+                onChange: function (e) { setImageTimeoutInput(e.target.value); },
+              })
+            ),
+            h("div", { className: "w-48" },
+              h(Label, { className: "text-xs" }, "Hermes Tool Timeout (180–3600s)"),
+              h(Input, {
+                type: "number",
+                min: "180",
+                max: "3600",
+                step: "30",
+                disabled: busy,
+                value: toolTimeoutInput,
+                onChange: function (e) { setToolTimeoutInput(e.target.value); },
+              })
+            ),
+            h(Button, { size: "sm", disabled: busy, onClick: function () { saveTimeouts(false); } }, "Apply Timeouts"),
+            h(Button, { size: "sm", variant: "outline", disabled: busy, onClick: function () { saveTimeouts(true); } }, "Defaults (1500s / 1800s)"),
+            h("span", { className: "text-xs text-muted-foreground" }, "Applies immediately (no restart). Allows slow 2K local NPU renders to finish; Stop button still cancels in ~1s.")
           )
         )
       ),

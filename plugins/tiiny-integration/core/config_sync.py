@@ -661,9 +661,9 @@ def sync_tiiny_model_capabilities_to_config(
         cfg['model_overrides'] = mo
         if needs_timeout_init:
             # Local 2K image generation/editing (PE-I2I + FLUX 3 / Qwen-Image-2.1) can legitimately take
-            # 6-11 minutes on Tiiny NPU, exceeding Hermes core's default 420s tool timeout.
-            tools_to.setdefault('sequential_call', 900)
-            tools_to.setdefault('concurrent_batch', 900)
+            # 8-20 minutes on Tiiny NPU, exceeding Hermes core's default 420s tool timeout.
+            tools_to.setdefault('sequential_call', 1800)
+            tools_to.setdefault('concurrent_batch', 1800)
             timeouts_sec['tools'] = tools_to
             cfg['timeouts'] = timeouts_sec
 
@@ -695,6 +695,65 @@ def sync_tiiny_model_capabilities_to_config(
             'modified': True,
             'models_synced': len(overrides),
         }
+    finally:
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        finally:
+            os.close(lfd)
+
+
+def sync_hermes_tool_timeout_to_config(
+    config_path: Path,
+    tool_timeout_seconds: int,
+    *,
+    lock_path: Path | None = None,
+) -> dict[str, Any]:
+    """Atomically update official Hermes `timeouts.tools.{sequential_call,concurrent_batch}` in config.yaml.
+
+    Hermes Core's `agent.deadline.resolve_timeout()` reads config.yaml live on every tool call,
+    so this takes effect immediately with zero restart.
+    """
+    path = Path(config_path)
+    if not path.is_file() or path.is_symlink():
+        return {'ok': False, 'modified': False, 'reason': 'CONFIG_MISSING'}
+    yaml = _get_yaml_module()
+    if yaml is None:
+        return {'ok': False, 'modified': False, 'reason': 'YAML_MODULE_UNAVAILABLE'}
+
+    val = int(tool_timeout_seconds)
+    lpath = Path(lock_path) if lock_path is not None else path.parent / f'{path.name}.lock'
+    lfd = os.open(lpath, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.fchmod(lfd, 0o600)
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+
+        st = path.lstat()
+        need(not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode), 'CONFIG_NOT_REGULAR_FILE')
+        cfg = yaml.safe_load(path.read_bytes().decode('utf-8'))
+        need(isinstance(cfg, dict), 'CONFIG_YAML_INVALID')
+
+        timeouts_sec = copy.deepcopy(cfg.get('timeouts')) if isinstance(cfg.get('timeouts'), dict) else {}
+        tools_to = copy.deepcopy(timeouts_sec.get('tools')) if isinstance(timeouts_sec.get('tools'), dict) else {}
+        if tools_to.get('sequential_call') == val and tools_to.get('concurrent_batch') == val:
+            return {'ok': True, 'modified': False, 'tool_timeout_seconds': val}
+
+        tools_to['sequential_call'] = val
+        tools_to['concurrent_batch'] = val
+        timeouts_sec['tools'] = tools_to
+        cfg['timeouts'] = timeouts_sec
+
+        after_bytes = yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True).encode('utf-8')
+        tmp_path = path.parent / f'.{path.name}.tiiny-to.{os.getpid()}.tmp'
+        tfd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.write(tfd, after_bytes)
+            os.fsync(tfd)
+        finally:
+            os.close(tfd)
+        os.chmod(tmp_path, stat.S_IMODE(st.st_mode))
+        os.replace(tmp_path, path)
+        _fsync_dir(path.parent)
+        return {'ok': True, 'modified': True, 'tool_timeout_seconds': val}
     finally:
         try:
             fcntl.flock(lfd, fcntl.LOCK_UN)

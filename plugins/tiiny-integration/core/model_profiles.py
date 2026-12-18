@@ -41,6 +41,11 @@ DEFAULT_NPU_CHAT_LIMIT_PERCENT = 95.0
 DEFAULT_NPU_IMAGE_LIMIT_PERCENT = 85.0
 MIN_NPU_LIMIT_PERCENT = 50.0
 MAX_NPU_LIMIT_PERCENT = 100.0
+DEFAULT_IMAGE_TIMEOUT_SECONDS = 1500
+DEFAULT_HERMES_TOOL_TIMEOUT_SECONDS = 1800
+MIN_IMAGE_TIMEOUT_SECONDS = 120
+MIN_HERMES_TOOL_TIMEOUT_SECONDS = 180
+MAX_TIMEOUT_SECONDS = 3600
 
 
 def _validate_npu_limit(value: Any, *, code: str) -> float:
@@ -52,6 +57,17 @@ def _validate_npu_limit(value: Any, *, code: str) -> float:
         f'{code}:must be between {int(MIN_NPU_LIMIT_PERCENT)} and {int(MAX_NPU_LIMIT_PERCENT)}',
     )
     return round(float(value), 1)
+
+
+def _validate_timeout_seconds(value: Any, *, min_s: int, max_s: int, code: str) -> int:
+    need(
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and min_s <= float(value) <= max_s,
+        f'{code}:must be between {min_s} and {max_s} seconds',
+    )
+    return int(round(float(value)))
 
 
 def validate_profile_entry(
@@ -260,6 +276,8 @@ class ModelProfileStore:
             'residency_mode': 'multi_fit',
             'npu_chat_limit_percent': DEFAULT_NPU_CHAT_LIMIT_PERCENT,
             'npu_image_limit_percent': DEFAULT_NPU_IMAGE_LIMIT_PERCENT,
+            'image_generation_timeout_seconds': DEFAULT_IMAGE_TIMEOUT_SECONDS,
+            'hermes_tool_timeout_seconds': DEFAULT_HERMES_TOOL_TIMEOUT_SECONDS,
         }
         if not self.path.exists():
             return {'schema': 1, 'gateway_settings': dict(default_gw), 'models': {}}
@@ -283,12 +301,36 @@ class ModelProfileStore:
             img_lim = _validate_npu_limit(raw_img, code='INVALID_NPU_IMAGE_LIMIT')
         except ValueError:
             img_lim = DEFAULT_NPU_IMAGE_LIMIT_PERCENT
+        raw_img_to = gw_set.get('image_generation_timeout_seconds', DEFAULT_IMAGE_TIMEOUT_SECONDS)
+        try:
+            img_to = _validate_timeout_seconds(
+                raw_img_to,
+                min_s=MIN_IMAGE_TIMEOUT_SECONDS,
+                max_s=MAX_TIMEOUT_SECONDS,
+                code='INVALID_IMAGE_TIMEOUT',
+            )
+        except ValueError:
+            img_to = DEFAULT_IMAGE_TIMEOUT_SECONDS
+        raw_tool_to = gw_set.get('hermes_tool_timeout_seconds', DEFAULT_HERMES_TOOL_TIMEOUT_SECONDS)
+        try:
+            tool_to = _validate_timeout_seconds(
+                raw_tool_to,
+                min_s=MIN_HERMES_TOOL_TIMEOUT_SECONDS,
+                max_s=MAX_TIMEOUT_SECONDS,
+                code='INVALID_TOOL_TIMEOUT',
+            )
+        except ValueError:
+            tool_to = DEFAULT_HERMES_TOOL_TIMEOUT_SECONDS
+        if tool_to < img_to:
+            tool_to = min(MAX_TIMEOUT_SECONDS, img_to)
         return {
             'schema': 1,
             'gateway_settings': {
                 'residency_mode': mode,
                 'npu_chat_limit_percent': chat_lim,
                 'npu_image_limit_percent': img_lim,
+                'image_generation_timeout_seconds': img_to,
+                'hermes_tool_timeout_seconds': tool_to,
             },
             'models': copy.deepcopy(raw['models']),
         }
@@ -307,6 +349,13 @@ class ModelProfileStore:
         return {
             'chat_limit_percent': float(gw['npu_chat_limit_percent']),
             'image_limit_percent': float(gw['npu_image_limit_percent']),
+        }
+
+    def get_timeouts(self) -> dict[str, int]:
+        gw = self._load_doc()['gateway_settings']
+        return {
+            'image_generation_timeout_seconds': int(gw['image_generation_timeout_seconds']),
+            'hermes_tool_timeout_seconds': int(gw['hermes_tool_timeout_seconds']),
         }
 
     def _write_locked(self, doc: dict[str, Any]) -> None:
@@ -369,6 +418,54 @@ class ModelProfileStore:
         return self.set_npu_limits(
             chat_limit_percent=DEFAULT_NPU_CHAT_LIMIT_PERCENT,
             image_limit_percent=DEFAULT_NPU_IMAGE_LIMIT_PERCENT,
+        )
+
+    def set_timeouts(
+        self,
+        *,
+        image_generation_timeout_seconds: int | float | None = None,
+        hermes_tool_timeout_seconds: int | float | None = None,
+    ) -> dict[str, int]:
+        doc = self._load_doc()
+        gw = doc['gateway_settings']
+        new_img = (
+            _validate_timeout_seconds(
+                image_generation_timeout_seconds,
+                min_s=MIN_IMAGE_TIMEOUT_SECONDS,
+                max_s=MAX_TIMEOUT_SECONDS,
+                code='INVALID_IMAGE_TIMEOUT',
+            )
+            if image_generation_timeout_seconds is not None
+            else int(gw['image_generation_timeout_seconds'])
+        )
+        new_tool = (
+            _validate_timeout_seconds(
+                hermes_tool_timeout_seconds,
+                min_s=MIN_HERMES_TOOL_TIMEOUT_SECONDS,
+                max_s=MAX_TIMEOUT_SECONDS,
+                code='INVALID_TOOL_TIMEOUT',
+            )
+            if hermes_tool_timeout_seconds is not None
+            else int(gw['hermes_tool_timeout_seconds'])
+        )
+        if hermes_tool_timeout_seconds is None and new_tool < new_img:
+            new_tool = min(MAX_TIMEOUT_SECONDS, new_img + 180)
+        need(
+            new_tool >= new_img,
+            f'INVALID_TIMEOUTS:hermes_tool_timeout_seconds ({new_tool}s) must be >= image_generation_timeout_seconds ({new_img}s)',
+        )
+        gw['image_generation_timeout_seconds'] = new_img
+        gw['hermes_tool_timeout_seconds'] = new_tool
+        self._write_locked(doc)
+        return {
+            'image_generation_timeout_seconds': new_img,
+            'hermes_tool_timeout_seconds': new_tool,
+        }
+
+    def reset_timeouts(self) -> dict[str, int]:
+        return self.set_timeouts(
+            image_generation_timeout_seconds=DEFAULT_IMAGE_TIMEOUT_SECONDS,
+            hermes_tool_timeout_seconds=DEFAULT_HERMES_TOOL_TIMEOUT_SECONDS,
         )
 
     def set_profile(

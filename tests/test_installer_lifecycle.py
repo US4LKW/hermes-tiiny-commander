@@ -1252,8 +1252,8 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertTrue(res_auto1['modified'])
         self.assertEqual(res_auto1['capabilities_synced'], 4)
         cfg_written = cfg_file.read_text(encoding='utf-8')
-        self.assertIn('sequential_call: 900', cfg_written)
-        self.assertIn('concurrent_batch: 900', cfg_written)
+        self.assertIn('sequential_call: 1800', cfg_written)
+        self.assertIn('concurrent_batch: 1800', cfg_written)
         # 2nd run with identical inventory -> 0-write no-op!
         res_auto2 = svc.sync_tiiny_capabilities_only(client=FakeGwForAutoSync(), config_path=cfg_file)
         self.assertTrue(res_auto2['ok'])
@@ -1411,9 +1411,9 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertEqual(listed_img['count'], 2)
         self.assertIn('image_parameters', listed_img['models'][0])
 
-        # Verify portable_gateway.py raises image timeout to 780s and keeps client disconnect cancel
+        # Verify portable_gateway.py uses live user-configurable image timeout and keeps client disconnect cancel
         gw_src = (RELEASE_ROOT / 'gateway' / 'portable_gateway.py').read_text(encoding='utf-8')
-        self.assertIn("req_timeout = 780.0 if path == '/v1/images/generations'", gw_src)
+        self.assertIn("req_timeout = live_img_timeout if path == '/v1/images/generations'", gw_src)
         self.assertIn("'default_steps': def_steps", gw_src)
         self.assertIn("'image_size': raw_image_size", gw_src)
 
@@ -1559,6 +1559,45 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertFalse(launched)
         self.assertEqual(code, 200)
         self.assertEqual(evicted_fast, [['Qwen/Qwen3.5-9B-Turbo']])
+
+        # Case K: Live user-configurable timeouts (profiles + config.yaml + gateway hot-reload + CLI + Dashboard UI)
+        to_res = svc.manage_timeouts(
+            image_generation_timeout_seconds=1200,
+            hermes_tool_timeout_seconds=1500,
+            profile_path=sm_prof,
+            config_path=cfg_file,
+        )
+        self.assertTrue(to_res['ok'], to_res)
+        self.assertTrue(to_res['updated'])
+        self.assertTrue(to_res['config_synced'])
+        self.assertEqual(to_res['image_generation_timeout_seconds'], 1200)
+        self.assertEqual(to_res['hermes_tool_timeout_seconds'], 1500)
+        self.assertEqual(rt_sm.health_dict()['image_timeout_seconds'], 1200)
+        self.assertIn('sequential_call: 1500', cfg_file.read_text(encoding='utf-8'))
+        # Guard: tool timeout < image timeout must fail cleanly
+        bad_to = svc.manage_timeouts(
+            image_generation_timeout_seconds=1500,
+            hermes_tool_timeout_seconds=900,
+            profile_path=sm_prof,
+            config_path=cfg_file,
+        )
+        self.assertFalse(bad_to['ok'])
+        # Reset restores 1500s / 1800s defaults immediately
+        rst_to = svc.manage_timeouts(reset=True, profile_path=sm_prof, config_path=cfg_file)
+        self.assertTrue(rst_to['ok'])
+        self.assertEqual(rst_to['image_generation_timeout_seconds'], 1500)
+        self.assertEqual(rst_to['hermes_tool_timeout_seconds'], 1800)
+        self.assertEqual(rt_sm.health_dict()['image_timeout_seconds'], 1500)
+        self.assertIn('sequential_call: 1800', cfg_file.read_text(encoding='utf-8'))
+        # CLI parser & Dashboard UI expose timeouts cleanly
+        ns_to = cli_p.parse_args(['timeouts', '--image', '1200', '--tool', '1500', '--json'])
+        self.assertEqual(ns_to.tiiny_action, 'timeouts')
+        self.assertEqual(ns_to.image_generation_timeout_seconds, 1200)
+        self.assertEqual(ns_to.hermes_tool_timeout_seconds, 1500)
+        dash_js2 = (RELEASE_ROOT / 'plugins' / 'tiiny-integration' / 'dashboard' / 'dist' / 'index.js').read_text(encoding='utf-8')
+        self.assertIn('/timeouts', dash_js2)
+        self.assertIn('Apply Timeouts', dash_js2)
+        self.assertIn('Defaults (1500s / 1800s)', dash_js2)
 
 
 if __name__ == '__main__':

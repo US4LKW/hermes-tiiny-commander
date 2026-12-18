@@ -26,6 +26,7 @@ from .service import (
     manage_npu_limits,
     manage_residency_mode,
     manage_tiiny_profile,
+    manage_timeouts,
     sync_tiiny_capabilities_only,
     sync_tiiny_models,
 )
@@ -290,7 +291,18 @@ def handle_slash_command(raw_args: str = '') -> str:
         except ValueError:
             return 'Usage: /tiiny limits [<chat_percent> [image_percent] | reset]  (e.g. /tiiny limits 90 80)'
         return format_slash_output('limits', manage_npu_limits(chat_limit_percent=chat_val, image_limit_percent=img_val))
-    return 'Usage: /tiiny [status | models [modality] [--resident] | info <model_id> | sync [--apply] | mode [multi_fit|single_model] | limits [chat% [image%] | reset] | profile [show|preset|reset]]'
+    if sub == 'timeouts':
+        if not rest:
+            return format_slash_output('timeouts', manage_timeouts())
+        if rest[0].lower() == 'reset':
+            return format_slash_output('timeouts', manage_timeouts(reset=True))
+        try:
+            img_s = int(float(rest[0].rstrip('sS')))
+            tool_s = int(float(rest[1].rstrip('sS'))) if len(rest) >= 2 else None
+        except ValueError:
+            return 'Usage: /tiiny timeouts [<image_sec> [tool_sec] | reset]  (e.g. /tiiny timeouts 1500 1800)'
+        return format_slash_output('timeouts', manage_timeouts(image_generation_timeout_seconds=img_s, hermes_tool_timeout_seconds=tool_s))
+    return 'Usage: /tiiny [status | models [modality] [--resident] | info <model_id> | sync [--apply] | mode [multi_fit|single_model] | limits [chat% [image%] | reset] | timeouts [image_s [tool_s] | reset] | profile [show|preset|reset]]'
 
 
 def _setup_cli(parser: Any) -> None:
@@ -340,6 +352,12 @@ def _setup_cli(parser: Any) -> None:
     lp.add_argument('--reset', action='store_true', help='Reset NPU limits to defaults (95 chat / 85 image percent)')
     lp.add_argument('--json', action='store_true', dest='as_json', help='Print raw JSON output')
 
+    tp = sub.add_parser('timeouts', help='Show, update, or reset live image-generation and Hermes tool timeouts (applied immediately, no restart)')
+    tp.add_argument('--image', type=int, default=None, dest='image_generation_timeout_seconds', help='Image generation timeout in seconds (120-3600, default 1500)')
+    tp.add_argument('--tool', type=int, default=None, dest='hermes_tool_timeout_seconds', help='Hermes tool call timeout in seconds (180-3600, default 1800)')
+    tp.add_argument('--reset', action='store_true', help='Reset timeouts to defaults (1500s image / 1800s tool)')
+    tp.add_argument('--json', action='store_true', dest='as_json', help='Print raw JSON output')
+
 
 def _handle_cli(args: Any) -> int:
     action = getattr(args, 'tiiny_action', None) or 'status'
@@ -377,6 +395,12 @@ def _handle_cli(args: Any) -> int:
         payload = manage_npu_limits(
             chat_limit_percent=getattr(args, 'chat_limit_percent', None),
             image_limit_percent=getattr(args, 'image_limit_percent', None),
+            reset=bool(getattr(args, 'reset', False)),
+        )
+    elif action == 'timeouts':
+        payload = manage_timeouts(
+            image_generation_timeout_seconds=getattr(args, 'image_generation_timeout_seconds', None),
+            hermes_tool_timeout_seconds=getattr(args, 'hermes_tool_timeout_seconds', None),
             reset=bool(getattr(args, 'reset', False)),
         )
     else:
