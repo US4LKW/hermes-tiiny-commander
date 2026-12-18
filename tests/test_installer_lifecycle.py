@@ -1220,6 +1220,43 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertIsNotNone(rw_coder)
         self.assertNotIn('reasoning_effort', rw_coder['request'])
 
+        # Case H: Automatic capability-only sync updates config.yaml non-destructively & detects new models
+        cfg_file = self.tmp / 'auto-sync-config.yaml'
+        cfg_file.write_text(
+            'model:\n  default: Qwen/Qwen3.6-35B-A3B-Turbo\n  provider: custom\n  base_url: http://127.0.0.1:8767/v1\n'
+            'agent:\n  reasoning_effort: medium\n',
+            encoding='utf-8',
+        )
+
+        class FakeGwForAutoSync:
+            base_url = 'http://127.0.0.1:8767'
+            def health(self): return {'ok': True, 'uncertain': False}
+            def catalog(self): return cap_cat
+            def models(self): return cap_list
+
+        res_auto1 = svc.sync_tiiny_capabilities_only(client=FakeGwForAutoSync(), config_path=cfg_file)
+        self.assertTrue(res_auto1['ok'])
+        self.assertTrue(res_auto1['modified'])
+        self.assertEqual(res_auto1['capabilities_synced'], 4)
+        # 2nd run with identical inventory -> 0-write no-op!
+        res_auto2 = svc.sync_tiiny_capabilities_only(client=FakeGwForAutoSync(), config_path=cfg_file)
+        self.assertTrue(res_auto2['ok'])
+        self.assertFalse(res_auto2['modified'])
+        self.assertEqual(res_auto2['status'], 'CAPABILITIES_UP_TO_DATE')
+        # CLI parser accepts `sync --capabilities-only`
+        ns_sync = cli_p.parse_args(['sync', '--capabilities-only', '--json'])
+        self.assertEqual(ns_sync.tiiny_action, 'sync')
+        self.assertTrue(ns_sync.capabilities_only)
+        # Gateway chat capability signature detects newly added model
+        sig_a = rt._compute_chat_caps_sig(cap_cat['tiiny_capabilities']['models'], cap_list['data'])
+        models_plus = dict(cap_cat['tiiny_capabilities']['models'])
+        models_plus['brandnew/Model-X'] = _cap_row(
+            'brandnew/Model-X', npu=30.0, mtype='Text Generation', inp='Text',
+            modes={'default': {'wire_fields': {}}, 'off': {'wire_fields': {}}},
+        )
+        sig_b = rt._compute_chat_caps_sig(models_plus, cap_list['data'])
+        self.assertNotEqual(sig_a, sig_b)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

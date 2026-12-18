@@ -26,6 +26,7 @@ from .service import (
     manage_npu_limits,
     manage_residency_mode,
     manage_tiiny_profile,
+    sync_tiiny_capabilities_only,
     sync_tiiny_models,
 )
 
@@ -250,6 +251,8 @@ def handle_slash_command(raw_args: str = '') -> str:
         modality = next((p for p in rest if not p.startswith('-')), None)
         return format_slash_output('models', list_tiiny_models(modality=modality, only_resident=only_res))
     if sub == 'sync':
+        if '--capabilities-only' in rest:
+            return format_slash_output('sync', sync_tiiny_capabilities_only())
         apply_flag = '--apply' in rest
         return format_slash_output('sync', sync_tiiny_models(apply=apply_flag))
     if sub == 'profile':
@@ -292,6 +295,7 @@ def _setup_cli(parser: Any) -> None:
 
     sp = sub.add_parser('sync', help='Audit or heal confirmed-deleted Tiiny models in config.yaml')
     sp.add_argument('--apply', action='store_true', help='Apply replacements under config.yaml.lock with backup')
+    sp.add_argument('--capabilities-only', action='store_true', dest='capabilities_only', help='Sync per-model Thinking/Effort/Vision/Context capabilities only without touching model.default or delegation')
     sp.add_argument('--json', action='store_true', dest='as_json', help='Print raw JSON output')
 
     pp = sub.add_parser('profile', help='Manage per-model default parameters in tiiny-model-profiles.json')
@@ -334,7 +338,10 @@ def _handle_cli(args: Any) -> int:
             only_resident=bool(getattr(args, 'resident', False)),
         )
     elif action == 'sync':
-        payload = sync_tiiny_models(apply=bool(getattr(args, 'apply', False)))
+        if bool(getattr(args, 'capabilities_only', False)):
+            payload = sync_tiiny_capabilities_only()
+        else:
+            payload = sync_tiiny_models(apply=bool(getattr(args, 'apply', False)))
     elif action == 'profile':
         settings: dict[str, Any] = {}
         for attr in (

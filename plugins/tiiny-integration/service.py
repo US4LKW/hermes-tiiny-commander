@@ -19,7 +19,11 @@ import urllib.error
 import urllib.request
 
 from .core import _CORE_DIR  # noqa: F401 - ensures core modules resolve cleanly
-from .core.config_sync import sync_config_if_needed, sync_tiiny_model_capabilities_to_config
+from .core.config_sync import (
+    build_tiiny_provider_capabilities,
+    sync_config_if_needed,
+    sync_tiiny_model_capabilities_to_config,
+)
 from .core.dynamic_registry import DynamicRegistry
 from .core.gateway_client import GatewayClient, GatewayError
 from .core.model_profiles import (
@@ -28,6 +32,47 @@ from .core.model_profiles import (
     ModelProfileStore,
     recommended_preset_for_model,
 )
+
+_AUTO_CAP_SYNC_CACHE: dict[str, Any] = {'digest': None}
+
+
+def _capabilities_digest(registry: DynamicRegistry, base_url: str) -> str:
+    import hashlib
+    prov, ov = build_tiiny_provider_capabilities(registry, base_url=base_url)
+    raw = json.dumps({'p': prov, 'o': ov}, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _maybe_auto_sync_capabilities(
+    registry: DynamicRegistry,
+    gw: GatewayClient,
+    *,
+    config_path: Path | None = None,
+) -> None:
+    """Non-destructively sync live Tiiny per-model capabilities into config.yaml whenever installed models change.
+
+    Never touches `model.default`, `delegation`, credentials, or other providers; confirms with a second
+    live read before writing so transient states never modify config.yaml.
+    """
+    try:
+        cfg = config_path or (resolve_hermes_home() / 'config.yaml')
+        if not cfg.is_file() or not registry.chat_models():
+            return
+        base_v1 = f'{gw.base_url.rstrip("/")}/v1'
+        dig1 = _capabilities_digest(registry, base_v1)
+        if dig1 == _AUTO_CAP_SYNC_CACHE.get('digest'):
+            return
+        health = gw.health()
+        if not (isinstance(health, dict) and health.get('ok') is True and health.get('uncertain') is False):
+            return
+        reg2 = DynamicRegistry(gw.catalog(), gw.models())
+        if not reg2.chat_models() or _capabilities_digest(reg2, base_v1) != dig1:
+            return
+        res = sync_tiiny_model_capabilities_to_config(cfg, reg2, base_url=base_v1, dry_run=False)
+        if res.get('ok'):
+            _AUTO_CAP_SYNC_CACHE['digest'] = dig1
+    except Exception:
+        pass
 
 
 def resolve_hermes_home() -> Path:
@@ -108,6 +153,7 @@ def get_tiiny_status(
         npu_headroom = max(0.0, round(npu_limit - resident_alloc, 1))
 
         cfg = config_path or (resolve_hermes_home() / 'config.yaml')
+        _maybe_auto_sync_capabilities(reg1, gw, config_path=cfg)
         config_health: dict[str, Any] = {'checked': False}
         if cfg.is_file():
             cat2, lst2 = gw.catalog(), gw.models()
@@ -183,6 +229,7 @@ def list_tiiny_models(
     try:
         gw = client or resolve_client()
         reg = DynamicRegistry(gw.catalog(), gw.models())
+        _maybe_auto_sync_capabilities(reg, gw)
         saved_profiles = resolve_profile_store(profile_path).load()
         rows: list[dict[str, Any]] = []
         for mid, rec in sorted(reg.records.items()):
@@ -749,6 +796,54 @@ def manage_npu_limits(
         return {
             'ok': False,
             'error_code': type(exc).__name__,
+            'error': str(exc),
+        }
+
+
+def sync_tiiny_capabilities_only(
+    *,
+    client: GatewayClient | None = None,
+    config_path: Path | None = None,
+) -> dict[str, Any]:
+    """Two-read confirmed, non-destructive sync of Tiiny per-model capabilities into config.yaml only.
+
+    Used by automatic background detection when models are added/removed on TiinyOS; never mutates
+    `model.default`, `delegation`, credentials, or other providers.
+    """
+    try:
+        gw = client or resolve_client()
+        health = gw.health()
+        if not (isinstance(health, dict) and health.get('ok') is True and health.get('uncertain') is False):
+            return {'ok': False, 'modified': False, 'error_code': 'GATEWAY_UNREADY', 'error': 'Tiiny Gateway is not healthy/ready.'}
+        reg1 = DynamicRegistry(gw.catalog(), gw.models())
+        reg2 = DynamicRegistry(gw.catalog(), gw.models())
+        base_v1 = f'{gw.base_url.rstrip("/")}/v1'
+        if not reg1.chat_models() or _capabilities_digest(reg1, base_v1) != _capabilities_digest(reg2, base_v1):
+            return {'ok': True, 'status': 'DEFERRED_TRANSIENT_INVENTORY', 'modified': False, 'capabilities_synced': 0}
+        cfg = config_path or (resolve_hermes_home() / 'config.yaml')
+        cap_sync = sync_tiiny_model_capabilities_to_config(cfg, reg2, base_url=base_v1, dry_run=False)
+        if cap_sync.get('ok'):
+            _AUTO_CAP_SYNC_CACHE['digest'] = _capabilities_digest(reg2, base_v1)
+        return {
+            'ok': bool(cap_sync.get('ok')),
+            'status': 'CAPABILITIES_SYNCED' if cap_sync.get('modified') else 'CAPABILITIES_UP_TO_DATE',
+            'modified': bool(cap_sync.get('modified')),
+            'dry_run': False,
+            'targets_checked': 0,
+            'confirmed_dead_count': 0,
+            'unready_hold_count': 0,
+            'capabilities_synced': cap_sync.get('models_synced', 0),
+            'changes': [],
+            'notices': (
+                [f"Auto-synced per-model Thinking, Effort, Vision & Context capabilities for {cap_sync.get('models_synced', 0)} Tiiny chat model(s)."]
+                if cap_sync.get('modified')
+                else []
+            ),
+        }
+    except (GatewayError, OSError, ValueError) as exc:
+        return {
+            'ok': False,
+            'error_code': getattr(exc, 'code', type(exc).__name__),
             'error': str(exc),
         }
 

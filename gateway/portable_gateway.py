@@ -205,6 +205,7 @@ class GatewayRuntime:
         npu_limit: float = 95.0,
         image_npu_limit: float = 85.0,
         profile_path: Path | None = None,
+        enable_auto_cap_sync: bool = False,
     ) -> None:
         self.device_url = device_url.rstrip('/')
         self.api_key = api_key
@@ -212,6 +213,12 @@ class GatewayRuntime:
         self.npu_limit = float(npu_limit)
         self.image_npu_limit = float(image_npu_limit)
         self.profile_path = Path(profile_path) if profile_path is not None else (Path(state_dir).parent / 'tiiny-model-profiles.json')
+        self.hermes_home = self.profile_path.parent
+        self.enable_auto_cap_sync = bool(enable_auto_cap_sync)
+        self._cap_sync_lock = threading.Lock()
+        self._last_synced_cap_sig: str | None = None
+        self._cap_sync_in_flight = False
+        self._stop_event = threading.Event()
         self._limits_lock = threading.Lock()
         self._limits_stat: tuple[int, int] | None = None
         self._cached_limits: tuple[float, float] = (self.npu_limit, self.image_npu_limit)
@@ -225,6 +232,94 @@ class GatewayRuntime:
         self.uncertain = False
         self._unlock_lock = threading.Lock()
         self._last_unlock_at = 0.0
+
+    def _find_hermes_cli(self) -> str | None:
+        found = shutil.which('hermes')
+        if found:
+            return found
+        cand = Path.home() / '.local/bin/hermes'
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+        return None
+
+    def _compute_chat_caps_sig(self, cap_models: dict[str, dict[str, Any]], oai_data: list[dict[str, Any]]) -> str:
+        ctx_by_id = {str(r.get('id') or ''): r.get('context_window') for r in oai_data if isinstance(r, dict)}
+        sig_rows = []
+        for mid in sorted(cap_models.keys()):
+            rec = cap_models[mid]
+            if not isinstance(rec, dict) or not rec.get('installed_ready') or 'text' not in (rec.get('routes') or []):
+                continue
+            modes = sorted(((rec.get('thinking') or {}).get('resolved_modes') or {}).keys())
+            sig_rows.append((mid, ctx_by_id.get(mid), modes, rec.get('model_type'), rec.get('input')))
+        return _sha256_json(sig_rows)
+
+    def maybe_schedule_capability_sync(self, cap_models: dict[str, dict[str, Any]], oai_data: list[dict[str, Any]]) -> None:
+        """Auto-sync Hermes config.yaml per-model Thinking/Effort/Vision metadata whenever installed chat models change."""
+        if not self.enable_auto_cap_sync or not oai_data:
+            return
+        if not (self.hermes_home / 'config.yaml').is_file():
+            return
+        sig = self._compute_chat_caps_sig(cap_models, oai_data)
+        with self._cap_sync_lock:
+            if sig == self._last_synced_cap_sig or self._cap_sync_in_flight:
+                return
+            self._cap_sync_in_flight = True
+
+        def _worker() -> None:
+            try:
+                hermes_bin = self._find_hermes_cli()
+                if not hermes_bin:
+                    return
+                p = subprocess.run(
+                    [hermes_bin, 'tiiny', 'sync', '--capabilities-only', '--json'],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=45.0,
+                )
+                if p.returncode == 0 and p.stdout.strip():
+                    try:
+                        res = json.loads(p.stdout)
+                    except Exception:
+                        res = {}
+                    if res.get('ok'):
+                        with self._cap_sync_lock:
+                            self._last_synced_cap_sig = sig
+                        if res.get('modified'):
+                            LOG.info(
+                                'Auto-synced live Tiiny model capabilities into Hermes config.yaml (%d chat models).',
+                                int(res.get('capabilities_synced') or len(oai_data)),
+                            )
+            except Exception as exc:
+                LOG.debug('Background capability sync skipped: %s', type(exc).__name__)
+            finally:
+                with self._cap_sync_lock:
+                    self._cap_sync_in_flight = False
+
+        threading.Thread(target=_worker, daemon=True, name='tiiny-cap-sync').start()
+
+    def start_background_model_watcher(self, interval_s: float = 60.0) -> None:
+        """Gentle 60s idle watcher so newly downloaded/deleted TiinyOS models auto-sync into WebApp & TUI."""
+        if not self.enable_auto_cap_sync:
+            return
+
+        def _loop() -> None:
+            # Short initial delay after gateway boot so server socket is already serving /catalog
+            if self._stop_event.wait(5.0):
+                return
+            while not self._stop_event.is_set():
+                try:
+                    with self.state_lock:
+                        busy = self.active or self.queued > 0
+                    if not busy:
+                        self.fetch_live_catalog_and_models()
+                except Exception:
+                    pass
+                if self._stop_event.wait(interval_s):
+                    break
+
+        threading.Thread(target=_loop, daemon=True, name='tiiny-model-watcher').start()
 
     def get_effective_npu_limits(self) -> tuple[float, float]:
         """Return live `(chat_limit_percent, image_limit_percent)`, auto-reloading from profile store with zero restart."""
@@ -725,6 +820,7 @@ class GatewayRuntime:
             'object': 'list',
             'data': sorted(oai_data_out, key=lambda x: x['id']),
         }
+        self.maybe_schedule_capability_sync(cap_models, models_doc['data'])
         return catalog_doc, models_doc
 
 
@@ -1003,12 +1099,15 @@ def main() -> int:
         npu_limit=npu_limit,
         image_npu_limit=image_npu_limit,
         profile_path=profile_path,
+        enable_auto_cap_sync=True,
     )
     server = ThreadingHTTPServer((DEFAULT_HOST, port), make_handler(rt))
+    rt.start_background_model_watcher(interval_s=60.0)
     LOG.info('Tiiny Portable Gateway %s listening on http://%s:%d -> %s', PORTABLE_TAG, DEFAULT_HOST, port, device_url)
 
     def _stop(_sig: int, _frame: Any) -> None:
         LOG.info('Received shutdown signal; stopping gateway cleanly')
+        rt._stop_event.set()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGINT, _stop)
