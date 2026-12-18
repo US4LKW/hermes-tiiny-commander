@@ -130,7 +130,8 @@ def build_tiiny_prompt_section(
     sandbox_ok = is_docker_sandbox_ready() if docker_ready is None else bool(docker_ready)
     sandbox_rule = (
         '  3. Code Sandbox: Isolated Docker sandbox is AVAILABLE. For untrusted/generated code tests, run inside '
-        '`docker run --rm --network none -v <dir>:/work -w /work python:3.12-slim ...` (ALWAYS pass `--rm`).'
+        '`docker run --rm --network none -u $(id -u):$(id -g) -e PYTHONDONTWRITEBYTECODE=1 -v <dir>:/work -w /work python:3.12-slim ...` '
+        '(ALWAYS pass `--rm`, `-u $(id -u):$(id -g)`, and `-e PYTHONDONTWRITEBYTECODE=1` so container files stay user-owned and never need `sudo` to clean up).'
         if sandbox_ok
         else '  3. Code Sandbox: Docker sandbox is NOT installed or accessible on this host. Do NOT assume or claim Docker container sandboxing is available; confirm before running untrusted scripts locally.'
     )

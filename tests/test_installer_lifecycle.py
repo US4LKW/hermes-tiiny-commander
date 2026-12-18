@@ -596,6 +596,9 @@ class UniversalInstallerTests(unittest.TestCase):
 
         txt_with_docker = ps.build_tiiny_prompt_section(status_fn=lambda: fake_st, models_fn=lambda: fake_ml, docker_ready=True)
         self.assertIn('Isolated Docker sandbox is AVAILABLE', txt_with_docker)
+        self.assertIn('-u $(id -u):$(id -g)', txt_with_docker)
+        self.assertIn('PYTHONDONTWRITEBYTECODE=1', txt_with_docker)
+        self.assertLessEqual(len(txt_with_docker), 3100)
 
         # 2. docker_mgr counts sandbox vs other containers accurately and never deletes user's containers
         def fake_quiet(argv, **_kw):
