@@ -203,11 +203,18 @@ class GatewayRuntime:
         client_keys: set[str],
         state_dir: Path,
         npu_limit: float = 95.0,
+        image_npu_limit: float = 85.0,
+        profile_path: Path | None = None,
     ) -> None:
         self.device_url = device_url.rstrip('/')
         self.api_key = api_key
         self.client_keys = {k for k in client_keys if k}
         self.npu_limit = float(npu_limit)
+        self.image_npu_limit = float(image_npu_limit)
+        self.profile_path = Path(profile_path) if profile_path is not None else (Path(state_dir).parent / 'tiiny-model-profiles.json')
+        self._limits_lock = threading.Lock()
+        self._limits_stat: tuple[int, int] | None = None
+        self._cached_limits: tuple[float, float] = (self.npu_limit, self.image_npu_limit)
         self.journal = ReceiptJournal(state_dir)
         self.npu_lock = threading.Lock()
         self.state_lock = threading.Lock()
@@ -218,6 +225,37 @@ class GatewayRuntime:
         self.uncertain = False
         self._unlock_lock = threading.Lock()
         self._last_unlock_at = 0.0
+
+    def get_effective_npu_limits(self) -> tuple[float, float]:
+        """Return live `(chat_limit_percent, image_limit_percent)`, auto-reloading from profile store with zero restart."""
+        with self._limits_lock:
+            try:
+                st = self.profile_path.stat()
+                sig = (st.st_mtime_ns, st.st_size)
+                if sig == self._limits_stat:
+                    return self._cached_limits
+                raw = json.loads(self.profile_path.read_text(encoding='utf-8'))
+                gw = raw.get('gateway_settings') if isinstance(raw, dict) else None
+                chat_lim = self.npu_limit
+                img_lim = self.image_npu_limit
+                if isinstance(gw, dict):
+                    c = gw.get('npu_chat_limit_percent')
+                    if isinstance(c, (int, float)) and not isinstance(c, bool) and 50.0 <= float(c) <= 100.0:
+                        chat_lim = round(float(c), 1)
+                    i = gw.get('npu_image_limit_percent')
+                    if isinstance(i, (int, float)) and not isinstance(i, bool) and 50.0 <= float(i) <= 100.0:
+                        img_lim = round(float(i), 1)
+                if (chat_lim, img_lim) != self._cached_limits:
+                    LOG.info('Applied live NPU limits: chat=%.1f%% image=%.1f%%', chat_lim, img_lim)
+                self._cached_limits = (chat_lim, img_lim)
+                self._limits_stat = sig
+                return self._cached_limits
+            except FileNotFoundError:
+                self._limits_stat = None
+                self._cached_limits = (self.npu_limit, self.image_npu_limit)
+                return self._cached_limits
+            except Exception:
+                return self._cached_limits
 
     def _find_tiiny_cli(self) -> str | None:
         found = shutil.which('tiiny')
@@ -266,6 +304,7 @@ class GatewayRuntime:
         return any(hmac.compare_digest(token, k) for k in self.client_keys)
 
     def health_dict(self) -> dict[str, Any]:
+        chat_lim, img_lim = self.get_effective_npu_limits()
         with self.state_lock:
             return {
                 'ok': True,
@@ -276,9 +315,10 @@ class GatewayRuntime:
                 'queued': self.queued,
                 'request_id': self.request_id,
                 'uncertain': self.uncertain,
-                'npu_limit_percent': self.npu_limit,
+                'npu_limit_percent': chat_lim,
                 'external_wait_seconds': 300,
-                'heavy_image_npu_limit_percent': 85.0,
+                'image_npu_limit_percent': img_lim,
+                'heavy_image_npu_limit_percent': img_lim,
                 'heavy_image_settle_seconds': 10.0,
                 'media_cleanup_settle_seconds': 12.0,
                 'media_lifecycle': 'release_request_owned_after_success',
@@ -440,8 +480,9 @@ class GatewayRuntime:
             return False, False, 409, f'Model "{model_id}" is not ready (status={st}).'
 
         target_npu = float(npu_by_id.get(model_id, 0.0))
-        # Image diffusion models need >= 15% free NPU headroom for VAE/activations regardless of weight size
-        budget_limit = min(self.npu_limit, 85.0) if is_image else self.npu_limit
+        chat_lim, img_lim = self.get_effective_npu_limits()
+        # Use live user-configurable NPU ceilings (defaults: 95% chat, 85% image for VAE/activation headroom)
+        budget_limit = img_lim if is_image else chat_lim
 
         # 1. Enforce our strict Gateway NPU ceiling (95% chat / 85% heavy image), even when TiinyOS allows up to 100%!
         victims = self._select_npu_eviction_victims(
@@ -950,7 +991,9 @@ def main() -> int:
 
     port = int(os.environ.get('TIINY_GATEWAY_PORT') or DEFAULT_PORT)
     npu_limit = float(os.environ.get('TIINY_NPU_MAX_PERCENT') or 95.0)
+    image_npu_limit = float(os.environ.get('TIINY_IMAGE_NPU_MAX_PERCENT') or 85.0)
     state_dir = Path(os.environ.get('TIINY_GATEWAY_STATE_DIR') or (home / 'tiiny-gateway-state'))
+    profile_path = Path(os.environ.get('TIINY_MODEL_PROFILES_PATH') or (home / 'tiiny-model-profiles.json'))
 
     rt = GatewayRuntime(
         device_url=device_url,
@@ -958,6 +1001,8 @@ def main() -> int:
         client_keys=client_keys,
         state_dir=state_dir,
         npu_limit=npu_limit,
+        image_npu_limit=image_npu_limit,
+        profile_path=profile_path,
     )
     server = ThreadingHTTPServer((DEFAULT_HOST, port), make_handler(rt))
     LOG.info('Tiiny Portable Gateway %s listening on http://%s:%d -> %s', PORTABLE_TAG, DEFAULT_HOST, port, device_url)

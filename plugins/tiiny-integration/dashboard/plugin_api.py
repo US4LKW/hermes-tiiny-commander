@@ -64,6 +64,13 @@ class ResidencyModeBody(BaseModel):
     residency_mode: str
 
 
+class NpuLimitsBody(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    chat_limit_percent: Optional[float] = None
+    image_limit_percent: Optional[float] = None
+    reset: bool = False
+
+
 class ModelIdBody(BaseModel):
     model_config = ConfigDict(extra='forbid')
     model_id: str
@@ -123,6 +130,23 @@ def api_set_mode(body: ResidencyModeBody) -> dict[str, Any]:
     res = _svc.manage_residency_mode(mode=body.residency_mode)
     if not res.get('ok'):
         raise HTTPException(status_code=422, detail=res.get('error', 'Invalid residency mode'))
+    return res
+
+
+@router.get('/limits')
+def api_get_limits() -> dict[str, Any]:
+    return _svc.manage_npu_limits()
+
+
+@router.post('/limits')
+def api_set_limits(body: NpuLimitsBody) -> dict[str, Any]:
+    res = _svc.manage_npu_limits(
+        chat_limit_percent=body.chat_limit_percent,
+        image_limit_percent=body.image_limit_percent,
+        reset=body.reset,
+    )
+    if not res.get('ok'):
+        raise HTTPException(status_code=422, detail=res.get('error', 'Invalid NPU limits'))
     return res
 
 

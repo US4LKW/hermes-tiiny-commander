@@ -51,6 +51,8 @@
     var _ed = useState(null), editing = _ed[0], setEditing = _ed[1];
     var _fm = useState({}), form = _fm[0], setForm = _fm[1];
     var _busy = useState(false), busy = _busy[0], setBusy = _busy[1];
+    var _cl = useState("95"), chatLimitInput = _cl[0], setChatLimitInput = _cl[1];
+    var _il = useState("85"), imageLimitInput = _il[0], setImageLimitInput = _il[1];
 
     var reload = useCallback(function () {
       setLoading(true);
@@ -60,7 +62,14 @@
         SDK.fetchJSON(API + "/models"),
       ])
         .then(function (pair) {
-          setStatus(pair[0]);
+          var st = pair[0];
+          setStatus(st);
+          var lims = (st && st.npu_limits) || {};
+          var gwh = (st && st.gateway_health) || {};
+          var cLim = lims.chat_limit_percent !== undefined ? lims.chat_limit_percent : (gwh.npu_limit_percent !== undefined ? gwh.npu_limit_percent : 95);
+          var iLim = lims.image_limit_percent !== undefined ? lims.image_limit_percent : (gwh.image_npu_limit_percent !== undefined ? gwh.image_npu_limit_percent : 85);
+          setChatLimitInput(String(cLim));
+          setImageLimitInput(String(iLim));
           setModels((pair[1] && pair[1].models) || []);
           setLoading(false);
         })
@@ -171,6 +180,34 @@
         });
     }
 
+    function saveNpuLimits(resetFlag) {
+      setBusy(true);
+      setError(null);
+      var payload = resetFlag
+        ? { reset: true }
+        : {
+            chat_limit_percent: numOrNull(chatLimitInput),
+            image_limit_percent: numOrNull(imageLimitInput),
+          };
+      if (!resetFlag && (payload.chat_limit_percent === null || payload.image_limit_percent === null)) {
+        setError("Enter valid numbers between 50 and 100 for both Chat and Image NPU limits.");
+        setBusy(false);
+        return;
+      }
+      postJSON("/limits", payload)
+        .then(function (res) {
+          setNotice(
+            "NPU limits updated (Chat: " + res.chat_limit_percent + "% / Image: " + res.image_limit_percent + "%) — applied immediately by Tiiny Gateway (no restart needed)."
+          );
+          setBusy(false);
+          reload();
+        })
+        .catch(function (err) {
+          setError(String((err && err.message) || err));
+          setBusy(false);
+        });
+    }
+
     function runSync(applyFlag) {
       setBusy(true);
       setError(null);
@@ -239,18 +276,49 @@
             )
           )
         ),
-        h(CardContent, { className: "grid grid-cols-1 md:grid-cols-3 gap-4 text-sm" },
-          h("div", null,
-            h("div", { className: "text-xs text-muted-foreground" }, "NPU Allocation"),
-            h("div", { className: "font-medium" }, (gw.resident_allocated_percent || 0) + "% / " + (gw.npu_limit_percent || 95) + "% (headroom " + (gw.available_headroom_percent || 0) + "%)")
+        h(CardContent, { className: "space-y-4 text-sm" },
+          h("div", { className: "grid grid-cols-1 md:grid-cols-3 gap-4" },
+            h("div", null,
+              h("div", { className: "text-xs text-muted-foreground" }, "NPU Allocation"),
+              h("div", { className: "font-medium" }, (gw.resident_allocated_percent || 0) + "% / " + (gw.npu_limit_percent || 95) + "% chat (" + (gw.image_npu_limit_percent || 85) + "% image · headroom " + (gw.available_headroom_percent || 0) + "%)")
+            ),
+            h("div", null,
+              h("div", { className: "text-xs text-muted-foreground" }, "Resident Models"),
+              h("div", { className: "font-medium" }, (status.resident_models || []).join(", ") || "none")
+            ),
+            h("div", null,
+              h("div", { className: "text-xs text-muted-foreground" }, "Config Health"),
+              h("div", { className: "font-medium" }, (ch.status || "unchecked") + " (dead=" + (ch.confirmed_dead_count || 0) + ", profiles=" + (status.saved_profiles_count || 0) + ")")
+            )
           ),
-          h("div", null,
-            h("div", { className: "text-xs text-muted-foreground" }, "Resident Models"),
-            h("div", { className: "font-medium" }, (status.resident_models || []).join(", ") || "none")
-          ),
-          h("div", null,
-            h("div", { className: "text-xs text-muted-foreground" }, "Config Health"),
-            h("div", { className: "font-medium" }, (ch.status || "unchecked") + " (dead=" + (ch.confirmed_dead_count || 0) + ", profiles=" + (status.saved_profiles_count || 0) + ")")
+          h("div", { className: "border-t pt-3 flex flex-wrap items-end gap-3" },
+            h("div", { className: "w-44" },
+              h(Label, { className: "text-xs" }, "Chat NPU Limit (50–100%)"),
+              h(Input, {
+                type: "number",
+                min: "50",
+                max: "100",
+                step: "1",
+                disabled: busy,
+                value: chatLimitInput,
+                onChange: function (e) { setChatLimitInput(e.target.value); },
+              })
+            ),
+            h("div", { className: "w-44" },
+              h(Label, { className: "text-xs" }, "Image NPU Limit (50–100%)"),
+              h(Input, {
+                type: "number",
+                min: "50",
+                max: "100",
+                step: "1",
+                disabled: busy,
+                value: imageLimitInput,
+                onChange: function (e) { setImageLimitInput(e.target.value); },
+              })
+            ),
+            h(Button, { size: "sm", disabled: busy, onClick: function () { saveNpuLimits(false); } }, "Apply NPU Limits"),
+            h(Button, { size: "sm", variant: "outline", disabled: busy, onClick: function () { saveNpuLimits(true); } }, "Defaults (95% / 85%)"),
+            h("span", { className: "text-xs text-muted-foreground" }, "Applies immediately without restarting gateway. Keep ≥15% headroom for image models to avoid diffusion OOM.")
           )
         )
       ),

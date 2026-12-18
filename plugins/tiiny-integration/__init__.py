@@ -23,6 +23,7 @@ from .service import (
     get_tiiny_status,
     inspect_tiiny_model,
     list_tiiny_models,
+    manage_npu_limits,
     manage_residency_mode,
     manage_tiiny_profile,
     sync_tiiny_models,
@@ -263,7 +264,18 @@ def handle_slash_command(raw_args: str = '') -> str:
     if sub == 'mode':
         new_mode = rest[0].lower() if rest else None
         return format_slash_output('mode', manage_residency_mode(mode=new_mode))
-    return 'Usage: /tiiny [status | models [modality] [--resident] | info <model_id> | sync [--apply] | mode [multi_fit|single_model] | profile [show|preset|reset]]'
+    if sub == 'limits':
+        if not rest:
+            return format_slash_output('limits', manage_npu_limits())
+        if rest[0].lower() == 'reset':
+            return format_slash_output('limits', manage_npu_limits(reset=True))
+        try:
+            chat_val = float(rest[0].rstrip('%'))
+            img_val = float(rest[1].rstrip('%')) if len(rest) >= 2 else None
+        except ValueError:
+            return 'Usage: /tiiny limits [<chat_percent> [image_percent] | reset]  (e.g. /tiiny limits 90 80)'
+        return format_slash_output('limits', manage_npu_limits(chat_limit_percent=chat_val, image_limit_percent=img_val))
+    return 'Usage: /tiiny [status | models [modality] [--resident] | info <model_id> | sync [--apply] | mode [multi_fit|single_model] | limits [chat% [image%] | reset] | profile [show|preset|reset]]'
 
 
 def _setup_cli(parser: Any) -> None:
@@ -306,6 +318,12 @@ def _setup_cli(parser: Any) -> None:
     rmp.add_argument('residency_mode', choices=['multi_fit', 'single_model'], nargs='?', default=None)
     rmp.add_argument('--json', action='store_true', dest='as_json', help='Print raw JSON output')
 
+    lp = sub.add_parser('limits', help='Show, update, or reset live NPU memory limits (applied immediately, no restart)')
+    lp.add_argument('--chat', type=float, default=None, dest='chat_limit_percent', help='Chat NPU limit percent (50-100, default 95)')
+    lp.add_argument('--image', type=float, default=None, dest='image_limit_percent', help='Image NPU limit percent (50-100, default 85)')
+    lp.add_argument('--reset', action='store_true', help='Reset NPU limits to defaults (95 chat / 85 image percent)')
+    lp.add_argument('--json', action='store_true', dest='as_json', help='Print raw JSON output')
+
 
 def _handle_cli(args: Any) -> int:
     action = getattr(args, 'tiiny_action', None) or 'status'
@@ -336,6 +354,12 @@ def _handle_cli(args: Any) -> int:
         payload = inspect_tiiny_model(getattr(args, 'model_id', '') or '')
     elif action == 'mode':
         payload = manage_residency_mode(mode=getattr(args, 'residency_mode', None))
+    elif action == 'limits':
+        payload = manage_npu_limits(
+            chat_limit_percent=getattr(args, 'chat_limit_percent', None),
+            image_limit_percent=getattr(args, 'image_limit_percent', None),
+            reset=bool(getattr(args, 'reset', False)),
+        )
     else:
         action = 'status'
         payload = get_tiiny_status()

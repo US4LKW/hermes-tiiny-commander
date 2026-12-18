@@ -22,7 +22,12 @@ from .core import _CORE_DIR  # noqa: F401 - ensures core modules resolve cleanly
 from .core.config_sync import sync_config_if_needed
 from .core.dynamic_registry import DynamicRegistry
 from .core.gateway_client import GatewayClient, GatewayError
-from .core.model_profiles import ModelProfileStore, recommended_preset_for_model
+from .core.model_profiles import (
+    DEFAULT_NPU_CHAT_LIMIT_PERCENT,
+    DEFAULT_NPU_IMAGE_LIMIT_PERCENT,
+    ModelProfileStore,
+    recommended_preset_for_model,
+)
 
 
 def resolve_hermes_home() -> Path:
@@ -120,10 +125,24 @@ def get_tiiny_status(
         store = resolve_profile_store(profile_path)
         saved_profiles = store.load()
         residency_mode = store.get_residency_mode()
+        npu_limits = store.get_npu_limits()
+        image_npu_limit = float(
+            health.get('image_npu_limit_percent')
+            or health.get('heavy_image_npu_limit_percent')
+            or npu_limits['image_limit_percent']
+        )
         return {
             'ok': True,
             'gateway_url': gw.base_url,
             'residency_mode': residency_mode,
+            'npu_limits': {
+                'chat_limit_percent': npu_limits['chat_limit_percent'],
+                'image_limit_percent': npu_limits['image_limit_percent'],
+                'defaults': {
+                    'chat_limit_percent': DEFAULT_NPU_CHAT_LIMIT_PERCENT,
+                    'image_limit_percent': DEFAULT_NPU_IMAGE_LIMIT_PERCENT,
+                },
+            },
             'llm_middleware_active': True,
             'gateway_health': {
                 'ok': health.get('ok'),
@@ -133,6 +152,7 @@ def get_tiiny_status(
                 'uncertain': health.get('uncertain'),
                 'phase': health.get('phase'),
                 'npu_limit_percent': npu_limit,
+                'image_npu_limit_percent': image_npu_limit,
                 'resident_allocated_percent': round(resident_alloc, 1),
                 'available_headroom_percent': npu_headroom,
             },
@@ -673,6 +693,66 @@ def manage_residency_mode(
         }
 
 
+def manage_npu_limits(
+    *,
+    chat_limit_percent: float | None = None,
+    image_limit_percent: float | None = None,
+    reset: bool = False,
+    profile_path: Path | None = None,
+) -> dict[str, Any]:
+    """Get, update, or reset live Tiiny Gateway NPU memory limits (applied immediately without restart)."""
+    try:
+        store = resolve_profile_store(profile_path)
+        if reset:
+            saved = store.reset_npu_limits()
+            return {
+                'ok': True,
+                'updated': True,
+                'reset': True,
+                'chat_limit_percent': saved['chat_limit_percent'],
+                'image_limit_percent': saved['image_limit_percent'],
+                'defaults': {
+                    'chat_limit_percent': DEFAULT_NPU_CHAT_LIMIT_PERCENT,
+                    'image_limit_percent': DEFAULT_NPU_IMAGE_LIMIT_PERCENT,
+                },
+                'store_path': str(store.path),
+            }
+        if chat_limit_percent is None and image_limit_percent is None:
+            cur = store.get_npu_limits()
+            return {
+                'ok': True,
+                'updated': False,
+                'chat_limit_percent': cur['chat_limit_percent'],
+                'image_limit_percent': cur['image_limit_percent'],
+                'defaults': {
+                    'chat_limit_percent': DEFAULT_NPU_CHAT_LIMIT_PERCENT,
+                    'image_limit_percent': DEFAULT_NPU_IMAGE_LIMIT_PERCENT,
+                },
+                'store_path': str(store.path),
+            }
+        saved = store.set_npu_limits(
+            chat_limit_percent=chat_limit_percent,
+            image_limit_percent=image_limit_percent,
+        )
+        return {
+            'ok': True,
+            'updated': True,
+            'chat_limit_percent': saved['chat_limit_percent'],
+            'image_limit_percent': saved['image_limit_percent'],
+            'defaults': {
+                'chat_limit_percent': DEFAULT_NPU_CHAT_LIMIT_PERCENT,
+                'image_limit_percent': DEFAULT_NPU_IMAGE_LIMIT_PERCENT,
+            },
+            'store_path': str(store.path),
+        }
+    except (OSError, ValueError) as exc:
+        return {
+            'ok': False,
+            'error_code': type(exc).__name__,
+            'error': str(exc),
+        }
+
+
 def sync_tiiny_models(
     *,
     apply: bool = False,
@@ -718,7 +798,7 @@ def format_slash_output(subcmd: str, payload: dict[str, Any]) -> str:
         res_models = ', '.join(payload.get('resident_models') or []) or 'none'
         lines = [
             f"Tiiny Gateway v{h.get('version')} ({payload['gateway_url']}): ok={h.get('ok')} phase={h.get('phase')} active={h.get('active')} queued={h.get('queued')}",
-            f"NPU: {h.get('resident_allocated_percent', 0)}% allocated / {h.get('npu_limit_percent', 95)}% limit (headroom {h.get('available_headroom_percent', 0)}%) | mode={payload.get('residency_mode', 'multi_fit')}",
+            f"NPU: {h.get('resident_allocated_percent', 0)}% allocated / {h.get('npu_limit_percent', 95)}% chat limit (image limit {h.get('image_npu_limit_percent', 85)}%, headroom {h.get('available_headroom_percent', 0)}%) | mode={payload.get('residency_mode', 'multi_fit')}",
             f"Models: {payload['installed_count']} installed ({payload['chat_count']} chat), resident: {res_models}, saved profiles: {payload.get('saved_profiles_count', 0)}",
         ]
         if ch.get('checked'):
@@ -783,5 +863,11 @@ def format_slash_output(subcmd: str, payload: dict[str, Any]) -> str:
         mode = payload.get('residency_mode')
         desc = 'only 1 model loaded in NPU at a time (max speed)' if mode == 'single_model' else 'keep models loaded while NPU headroom permits (default)'
         return f"Tiiny NPU residency mode: {mode} — {desc}"
+
+    if subcmd == 'limits':
+        c = payload.get('chat_limit_percent', DEFAULT_NPU_CHAT_LIMIT_PERCENT)
+        i = payload.get('image_limit_percent', DEFAULT_NPU_IMAGE_LIMIT_PERCENT)
+        tag = ' (updated — active immediately in Tiiny Gateway)' if payload.get('updated') else ''
+        return f"Tiiny NPU limits: chat={c}% / image={i}% (defaults: 95% / 85%){tag}"
 
     return json.dumps(payload, indent=2, sort_keys=True)

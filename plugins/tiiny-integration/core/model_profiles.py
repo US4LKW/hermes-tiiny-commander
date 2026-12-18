@@ -37,6 +37,21 @@ EXTENDED_EXTRA_BODY_KEYS = ('min_p', 'top_k', 'repetition_penalty')
 ALLOWED_SAMPLING_KEYS = (*OPENAI_TOPLEVEL_KEYS, *EXTENDED_EXTRA_BODY_KEYS)
 ALLOWED_PROFILE_KEYS = frozenset((*ALLOWED_SAMPLING_KEYS, 'default_thinking', 'notes'))
 VALID_RESIDENCY_MODES = frozenset(('multi_fit', 'single_model'))
+DEFAULT_NPU_CHAT_LIMIT_PERCENT = 95.0
+DEFAULT_NPU_IMAGE_LIMIT_PERCENT = 85.0
+MIN_NPU_LIMIT_PERCENT = 50.0
+MAX_NPU_LIMIT_PERCENT = 100.0
+
+
+def _validate_npu_limit(value: Any, *, code: str) -> float:
+    need(
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and MIN_NPU_LIMIT_PERCENT <= float(value) <= MAX_NPU_LIMIT_PERCENT,
+        f'{code}:must be between {int(MIN_NPU_LIMIT_PERCENT)} and {int(MAX_NPU_LIMIT_PERCENT)}',
+    )
+    return round(float(value), 1)
 
 
 def validate_profile_entry(
@@ -241,21 +256,40 @@ class ModelProfileStore:
         self.lock_path = self.path.parent / f'{self.path.name}.lock'
 
     def _load_doc(self) -> dict[str, Any]:
+        default_gw = {
+            'residency_mode': 'multi_fit',
+            'npu_chat_limit_percent': DEFAULT_NPU_CHAT_LIMIT_PERCENT,
+            'npu_image_limit_percent': DEFAULT_NPU_IMAGE_LIMIT_PERCENT,
+        }
         if not self.path.exists():
-            return {'schema': 1, 'gateway_settings': {'residency_mode': 'multi_fit'}, 'models': {}}
+            return {'schema': 1, 'gateway_settings': dict(default_gw), 'models': {}}
         st = self.path.lstat()
         need(not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode), 'PROFILE_STORE_NOT_REGULAR')
         raw = json.loads(self.path.read_text(encoding='utf-8'))
         need(isinstance(raw, dict) and raw.get('schema') == 1 and isinstance(raw.get('models'), dict), 'PROFILE_STORE_SCHEMA')
         gw_set = raw.get('gateway_settings')
         if not isinstance(gw_set, dict):
-            gw_set = {'residency_mode': 'multi_fit'}
+            gw_set = {}
         mode = gw_set.get('residency_mode', 'multi_fit')
         if mode not in VALID_RESIDENCY_MODES:
             mode = 'multi_fit'
+        raw_chat = gw_set.get('npu_chat_limit_percent', DEFAULT_NPU_CHAT_LIMIT_PERCENT)
+        try:
+            chat_lim = _validate_npu_limit(raw_chat, code='INVALID_NPU_CHAT_LIMIT')
+        except ValueError:
+            chat_lim = DEFAULT_NPU_CHAT_LIMIT_PERCENT
+        raw_img = gw_set.get('npu_image_limit_percent', DEFAULT_NPU_IMAGE_LIMIT_PERCENT)
+        try:
+            img_lim = _validate_npu_limit(raw_img, code='INVALID_NPU_IMAGE_LIMIT')
+        except ValueError:
+            img_lim = DEFAULT_NPU_IMAGE_LIMIT_PERCENT
         return {
             'schema': 1,
-            'gateway_settings': {'residency_mode': mode},
+            'gateway_settings': {
+                'residency_mode': mode,
+                'npu_chat_limit_percent': chat_lim,
+                'npu_image_limit_percent': img_lim,
+            },
             'models': copy.deepcopy(raw['models']),
         }
 
@@ -267,6 +301,13 @@ class ModelProfileStore:
 
     def get_residency_mode(self) -> str:
         return str(self._load_doc()['gateway_settings']['residency_mode'])
+
+    def get_npu_limits(self) -> dict[str, float]:
+        gw = self._load_doc()['gateway_settings']
+        return {
+            'chat_limit_percent': float(gw['npu_chat_limit_percent']),
+            'image_limit_percent': float(gw['npu_image_limit_percent']),
+        }
 
     def _write_locked(self, doc: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -300,6 +341,35 @@ class ModelProfileStore:
         doc['gateway_settings']['residency_mode'] = mode
         self._write_locked(doc)
         return mode
+
+    def set_npu_limits(
+        self,
+        *,
+        chat_limit_percent: float | None = None,
+        image_limit_percent: float | None = None,
+    ) -> dict[str, float]:
+        doc = self._load_doc()
+        if chat_limit_percent is not None:
+            doc['gateway_settings']['npu_chat_limit_percent'] = _validate_npu_limit(
+                chat_limit_percent,
+                code='INVALID_NPU_CHAT_LIMIT',
+            )
+        if image_limit_percent is not None:
+            doc['gateway_settings']['npu_image_limit_percent'] = _validate_npu_limit(
+                image_limit_percent,
+                code='INVALID_NPU_IMAGE_LIMIT',
+            )
+        self._write_locked(doc)
+        return {
+            'chat_limit_percent': float(doc['gateway_settings']['npu_chat_limit_percent']),
+            'image_limit_percent': float(doc['gateway_settings']['npu_image_limit_percent']),
+        }
+
+    def reset_npu_limits(self) -> dict[str, float]:
+        return self.set_npu_limits(
+            chat_limit_percent=DEFAULT_NPU_CHAT_LIMIT_PERCENT,
+            image_limit_percent=DEFAULT_NPU_IMAGE_LIMIT_PERCENT,
+        )
 
     def set_profile(
         self,

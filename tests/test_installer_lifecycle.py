@@ -1050,6 +1050,60 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertTrue(rt.is_ephemeral_media_model('Qwen/Qwen-Image-2.1-PE-I2I', '/v1/chat/completions'))
         self.assertFalse(rt.is_ephemeral_media_model('Qwen/Qwen3.6-35B-A3B-Turbo', '/v1/chat/completions'))
 
+        # Case F: Live user-configurable NPU limits in ModelProfileStore hot-reload in GatewayRuntime with zero restart!
+        prof_path = self.tmp / 'live-npu-profiles.json'
+        store = svc.ModelProfileStore(prof_path)
+        self.assertEqual(store.get_npu_limits(), {'chat_limit_percent': 95.0, 'image_limit_percent': 85.0})
+        rt_live = pgw.GatewayRuntime(
+            device_url='http://127.0.0.1:9999',
+            api_key='k',
+            client_keys={'k'},
+            state_dir=self.tmp / 'gw-live',
+            npu_limit=95.0,
+            image_npu_limit=85.0,
+            profile_path=prof_path,
+        )
+        self.assertEqual(rt_live.health_dict()['npu_limit_percent'], 95.0)
+        self.assertEqual(rt_live.health_dict()['image_npu_limit_percent'], 85.0)
+        # Update limits -> immediate effect without recreating GatewayRuntime!
+        updated = store.set_npu_limits(chat_limit_percent=90.0, image_limit_percent=78.0)
+        self.assertEqual(updated, {'chat_limit_percent': 90.0, 'image_limit_percent': 78.0})
+        h_after = rt_live.health_dict()
+        self.assertEqual(h_after['npu_limit_percent'], 90.0)
+        self.assertEqual(h_after['image_npu_limit_percent'], 78.0)
+        self.assertEqual(h_after['heavy_image_npu_limit_percent'], 78.0)
+        # Bounds validation rejects out-of-range values
+        with self.assertRaises(ValueError):
+            store.set_npu_limits(chat_limit_percent=40.0)
+        with self.assertRaises(ValueError):
+            store.set_npu_limits(image_limit_percent=105.0)
+        # Reset restores defaults immediately
+        store.reset_npu_limits()
+        h_reset = rt_live.health_dict()
+        self.assertEqual(h_reset['npu_limit_percent'], 95.0)
+        self.assertEqual(h_reset['image_npu_limit_percent'], 85.0)
+        # Dashboard UI exposes NPU limits controls
+        dash_js = (RELEASE_ROOT / 'plugins/tiiny-integration/dashboard/dist/index.js').read_text(encoding='utf-8')
+        self.assertIn('/limits', dash_js)
+        self.assertIn('Apply NPU Limits', dash_js)
+        self.assertIn('Defaults (95% / 85%)', dash_js)
+        # CLI parser builds and renders help cleanly (catches unescaped '%' in argparse help strings!)
+        import argparse
+        tiiny_init = sys.modules[svc.__package__]
+        cli_p = argparse.ArgumentParser(prog='tiiny')
+        tiiny_init._setup_cli(cli_p)
+        help_txt = cli_p.format_help()
+        self.assertIn('limits', help_txt)
+        # Also verify subparser help formatting catches unescaped '%' in subparser options!
+        for action in cli_p._subparsers._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                for sub_p in action.choices.values():
+                    sub_p.format_help()
+        ns = cli_p.parse_args(['limits', '--chat', '90', '--image', '80'])
+        self.assertEqual(ns.tiiny_action, 'limits')
+        self.assertEqual(ns.chat_limit_percent, 90.0)
+        self.assertEqual(ns.image_limit_percent, 80.0)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
