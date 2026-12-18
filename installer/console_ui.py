@@ -357,7 +357,8 @@ def run_console_wizard(
 
         print('\nDetected System State:')
         print(f'  - Official Tiiny CLI : {"Installed v" + (snap["tiiny_cli"]["version"] or "?") if snap["tiiny_cli"]["installed"] else "Not installed"} (READY={snap["tiiny_cli"]["ready"]})')
-        print(f'  - Hermes Agent       : {"Installed v" + (snap["hermes"]["version"] or "?") if snap["hermes"]["installed"] else "Not installed"}')
+        h_auth = 'browser login configured' if snap['hermes'].get('browser_auth_configured') else 'no browser login yet'
+        print(f'  - Hermes Agent       : {"Installed v" + (snap["hermes"]["version"] or "?") + " (" + h_auth + ")" if snap["hermes"]["installed"] else "Not installed"}')
         gw_lbl = 'active' if snap['integration']['tiiny_gateway_active'] else ('installed (stopped)' if snap['integration'].get('tiiny_gateway_installed') else 'not installed')
         print(f'  - Tiiny Gateway      : {gw_lbl}')
         print(f'  - Tiiny Plugins      : tiiny-integration={snap["integration"]["plugin_tiiny_integration"]}, image_gen/tiiny={snap["integration"]["plugin_image_gen_tiiny"]}')
@@ -434,8 +435,9 @@ def run_console_wizard(
                     _err('Non-interactive uninstall only removes the Tiiny integration, which is not installed. Run interactively to confirm full Hermes removal.')
                     return 2
             else:
-                _hdr('Uninstall Scope Selection')
-                print(f'{C_CYAN}Note:{C_RESET} Official Tiiny CLI and your Tiiny device enrollment are NEVER removed.\n')
+                _hdr('Uninstall — Step 1: Choose Removal Scope')
+                print(f'{C_CYAN}Protected:{C_RESET} Official Tiiny CLI and your Tiiny device enrollment are NEVER removed.')
+                print(f'{C_CYAN}Docker   :{C_RESET} Docker Engine & your containers are NEVER touched unless you explicitly choose so in Step 2.\n')
                 u_opts: list[tuple[str, str]] = []
                 if int_enabled:
                     u_opts.append(('integration_only', f'Remove {C_BOLD}hermes-tiiny-commander{C_RESET} integration only (gateway & plugins) — {C_GREEN}Keep Hermes Agent & chats (Recommended){C_RESET}'))
@@ -449,24 +451,18 @@ def run_console_wizard(
                 if u_choice in (cancel_num, 'quit'):
                     print('Uninstall cancelled.')
                     return 0
-                chosen_scope = u_opts[int(u_choice) - 1][0]
-                if chosen_scope == 'full_with_hermes':
-                    _warn('FULL REMOVAL selected: this will delete Hermes Agent (~/.hermes, chats, config) and this integration.')
-                    print('Official Tiiny CLI will remain installed and untouched.')
-                    confirm_phrase = _ask('Type "DELETE ALL" to confirm full removal (or press Enter to cancel)')
-                    if confirm_phrase != 'DELETE ALL':
-                        print('Full removal cancelled.')
-                        return 0
-                    uninstall_scope = 'full_with_hermes'
-                else:
-                    uninstall_scope = 'integration_only'
+                uninstall_scope = u_opts[int(u_choice) - 1][0]
+                if uninstall_scope == 'integration_only':
                     ans = _ask('Also remove saved per-model profiles (~/.hermes/tiiny-model-profiles.json)? (y/N)', default='n')
+                    if ans.lower() in ('q', 'quit', 'cancel'):
+                        print('Uninstall cancelled.')
+                        return 0
                     remove_profiles = ans.lower().startswith('y')
 
-                # Optional Docker Sandbox cleanup (protects user's own Docker containers!)
+                # Step 2 (BEFORE final confirmation!): Optional Docker Sandbox / Engine cleanup
                 dinfo = snap['os_tools'].get('docker_info') or {}
                 if dinfo.get('installed'):
-                    print(f'\n{C_BOLD}Optional Docker Sandbox Cleanup:{C_RESET}')
+                    _hdr('Uninstall — Step 2: Optional Docker Sandbox Cleanup')
                     other_c = int(dinfo.get('other_containers_count') or 0)
                     origin = (
                         'installed by this installer'
@@ -476,20 +472,63 @@ def run_console_wizard(
                     print(f'  Docker status : {dinfo.get("label")} ({origin})')
                     if other_c > 0:
                         _warn(f'Detected {other_c} other non-Hermes Docker container(s) on this host!')
-                    print(f'  {C_BOLD}[1]{C_RESET} Keep Docker Engine and all images untouched {C_GREEN}(Safest default){C_RESET}')
-                    print(f'  {C_BOLD}[2]{C_RESET} Remove ONLY Hermes/Tiiny sandbox containers & base image (keeps Docker & your other containers)')
-                    print(f'  {C_BOLD}[3]{C_RESET} {C_RED}Uninstall Docker Engine system-wide{C_RESET} (DANGEROUS: deletes ALL containers & images on this host; requires sudo)')
-                    d_pick = _ask_choice('Choose Docker cleanup option (1, 2, or 3)', ['1', '2', '3'], default='1')
+                    print(f'  {C_BOLD}[1]{C_RESET} Keep Docker Engine and ALL containers/images untouched {C_GREEN}(Safest default){C_RESET}')
+                    print(f'  {C_BOLD}[2]{C_RESET} Remove ONLY Hermes/Tiiny sandbox containers & base image (safe — keeps Docker & your other containers)')
+                    print(f'  {C_BOLD}[3]{C_RESET} {C_RED}Uninstall Docker Engine system-wide{C_RESET} (DESTRUCTIVE: deletes ALL containers, volumes & images on this machine, including your personal/other projects; requires sudo)')
+                    d_pick = _ask_choice('Choose Docker option (1, 2, or 3; q to cancel)', ['1', '2', '3'], default='1')
+                    if d_pick == 'quit':
+                        print('Uninstall cancelled.')
+                        return 0
                     if d_pick == '2':
                         cleanup_sandbox = True
                     elif d_pick == '3':
-                        _warn('WARNING: Uninstalling Docker Engine deletes ALL Docker containers, volumes, and images on this entire machine!')
-                        print('If you run any other containers or projects on this PC, press Enter to cancel Docker removal.')
+                        _warn('THINK CAREFULLY: Uninstalling Docker Engine permanently deletes ALL Docker containers, volumes, and images on this entire machine — including any personal or non-Hermes projects!')
+                        print('If you use Docker for anything else on this machine, press Enter to KEEP Docker.')
                         d_confirm = _ask('Type "REMOVE DOCKER" to confirm system-wide Docker removal (or press Enter to keep Docker)')
                         if d_confirm == 'REMOVE DOCKER':
                             uninstall_docker = True
                         else:
-                            print('System-wide Docker removal skipped — Docker Engine will be preserved.')
+                            print('System-wide Docker removal skipped — Docker Engine and your containers will be preserved.')
+
+                # Step 3: Exact Summary & Final Confirmation (user sees EVERY item before confirming!)
+                _hdr('Uninstall — Final Summary & Confirmation')
+                will_remove: list[str] = ['hermes-tiiny-commander plugins & portable Tiiny Gateway']
+                will_keep: list[str] = ['Official Tiiny CLI & Tiiny device enrollment']
+                if uninstall_scope == 'full_with_hermes':
+                    will_remove.append('Hermes Agent (~/.hermes, chats, sessions, config, systemd services)')
+                else:
+                    if remove_profiles:
+                        will_remove.append('Saved Tiiny per-model profiles (~/.hermes/tiiny-model-profiles.json)')
+                    else:
+                        will_keep.append('Saved Tiiny per-model profiles (~/.hermes/tiiny-model-profiles.json)')
+                    will_keep.append('Hermes Agent, chats, sessions & config')
+                if dinfo.get('installed'):
+                    if uninstall_docker:
+                        will_remove.append('Docker Engine SYSTEM-WIDE (ALL containers, volumes & images on this host!)')
+                    elif cleanup_sandbox:
+                        will_remove.append('Hermes/Tiiny sandbox containers & base image ONLY')
+                        will_keep.append('Docker Engine & all your other containers/images')
+                    else:
+                        will_keep.append('Docker Engine & all containers/images (100% untouched)')
+
+                print(f'  {C_RED}WILL BE REMOVED:{C_RESET}')
+                for item in will_remove:
+                    print(f'    - {item}')
+                print(f'  {C_GREEN}WILL BE PRESERVED (UNTOUCHED):{C_RESET}')
+                for item in will_keep:
+                    print(f'    - {item}')
+                print('')
+
+                if uninstall_scope == 'full_with_hermes':
+                    confirm_phrase = _ask('Type "DELETE ALL" to proceed with removal (or press Enter to cancel)')
+                    if confirm_phrase != 'DELETE ALL':
+                        print('Uninstall cancelled — nothing was removed.')
+                        return 0
+                else:
+                    confirm_int = _ask('Proceed with uninstalling integration? (y/N)', default='n')
+                    if not confirm_int.lower().startswith('y'):
+                        print('Uninstall cancelled — nothing was removed.')
+                        return 0
         else:
             tiiny_binary, device_ip = _stage2_tiiny_cli_gate(snap, non_interactive=non_interactive)
             if tiiny_binary is None:
@@ -506,7 +545,10 @@ def run_console_wizard(
                 print(f'  Current Docker status: {C_YELLOW}{dinfo.get("label") or "Not installed"}{C_RESET}\n')
                 print(f'  {C_BOLD}[1]{C_RESET} Skip Docker Sandbox for now {C_GREEN}(continue without sudo){C_RESET}')
                 print(f'  {C_BOLD}[2]{C_RESET} Install / Enable Docker Sandbox now (will prompt for sudo password in this terminal)')
-                d_choice = _ask_choice('Select option (1 or 2)', ['1', '2'], default='1')
+                d_choice = _ask_choice('Select option (1 or 2; q to cancel)', ['1', '2'], default='1')
+                if d_choice == 'quit':
+                    print('Installation cancelled before making changes.')
+                    return 0
                 if d_choice == '2':
                     try:
                         d_res = docker_mgr.install_or_enable_docker_sandbox(journal, _info)
@@ -570,10 +612,15 @@ def run_console_wizard(
         )
 
         if mode == 'uninstall':
+            docker_note = (
+                ' Docker Engine was removed system-wide.'
+                if uninstall_docker
+                else (' Hermes/Tiiny sandbox containers cleaned; Docker Engine preserved.' if cleanup_sandbox else ' Docker Engine (if present) was preserved untouched.')
+            )
             if uninstall_scope == 'full_with_hermes':
-                _ok('Full removal completed: hermes-tiiny-commander and Hermes Agent were removed. Official Tiiny CLI was preserved.')
+                _ok(f'Full removal completed: hermes-tiiny-commander and Hermes Agent were removed. Official Tiiny CLI was preserved.{docker_note}')
             else:
-                _ok('hermes-tiiny-commander integration uninstalled cleanly. Your Hermes Agent, chats, and official Tiiny CLI were preserved.')
+                _ok(f'hermes-tiiny-commander integration uninstalled cleanly. Your Hermes Agent, chats, and official Tiiny CLI were preserved.{docker_note}')
             return 0
 
         # Stage 8: Final Reference Card & Explicit Finish Confirmation

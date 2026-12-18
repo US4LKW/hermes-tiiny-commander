@@ -804,6 +804,72 @@ class UniversalInstallerTests(unittest.TestCase):
             self.assertTrue(vi['installed'])
             self.assertEqual(vi['version'], '1.0.6')
 
+    def test_16_console_uninstall_shows_docker_and_summary_before_confirm(self) -> None:
+        from installer import console_ui
+        import io
+        from contextlib import redirect_stdout
+
+        installed_snap = {
+            'previous_state': {'status': 'COMMITTED_COMPLETE'},
+            'recommended_mode': 'update',
+            'available_actions': engine.compute_available_actions(
+                hermes_installed=True,
+                plugin_tiiny_integration=True,
+                plugin_image_gen_tiiny=True,
+                gateway_installed=True,
+                previous_status='COMMITTED_COMPLETE',
+            ),
+            'os_tools': {
+                'docker': True,
+                'docker_info': {
+                    'installed': True,
+                    'status': 'ready',
+                    'label': 'Ready (daemon accessible)',
+                    'installed_by_installer': False,
+                    'other_containers_count': 2,
+                },
+                'systemd_user_ready': True,
+            },
+            'tiiny_cli': {'installed': True, 'binary': '/fake/tiiny', 'version': '0.0.11', 'ready': True, 'device_ip': '192.168.1.50'},
+            'hermes': {'installed': True, 'version': '1.0.6', 'browser_auth_configured': True},
+            'integration': {'tiiny_gateway_active': True, 'tiiny_gateway_installed': True, 'plugin_tiiny_integration': True, 'plugin_image_gen_tiiny': True},
+        }
+
+        # 1. Full removal -> Docker menu MUST appear BEFORE final summary & DELETE ALL confirmation
+        prompts_seen: list[str] = []
+        answers = iter(['2', '1', ''])  # 2=Full Removal, 1=Keep Docker, ''=cancel at DELETE ALL
+
+        def fake_input(prompt: str = '') -> str:
+            prompts_seen.append(prompt)
+            return next(answers)
+
+        buf = io.StringIO()
+        with mock.patch.object(engine, 'inspect_host', return_value=installed_snap), \
+             mock.patch.object(engine, 'execute_install_pipeline') as m_exec, \
+             mock.patch('builtins.input', side_effect=fake_input), \
+             redirect_stdout(buf):
+            rc = console_ui.run_console_wizard(RELEASE_ROOT, self.journal, preset_mode='uninstall', non_interactive=False)
+
+        out = buf.getvalue()
+        self.assertEqual(rc, 0)
+        m_exec.assert_not_called()
+        self.assertEqual(len(prompts_seen), 3)
+        self.assertIn('Choose Docker option', prompts_seen[1])
+        self.assertIn('DELETE ALL', prompts_seen[2])
+        self.assertIn('WILL BE REMOVED:', out)
+        self.assertIn('WILL BE PRESERVED (UNTOUCHED):', out)
+        self.assertIn('Docker Engine & all containers/images (100% untouched)', out)
+        self.assertIn('Detected 2 other non-Hermes Docker container(s)', out)
+
+        # 2. Typing 'q' at Docker step cleanly cancels without executing pipeline
+        answers_q = iter(['2', 'q'])
+        with mock.patch.object(engine, 'inspect_host', return_value=installed_snap), \
+             mock.patch.object(engine, 'execute_install_pipeline') as m_exec2, \
+             mock.patch('builtins.input', side_effect=lambda _p='': next(answers_q)):
+            rc_q = console_ui.run_console_wizard(RELEASE_ROOT, self.journal, preset_mode='uninstall', non_interactive=False)
+        self.assertEqual(rc_q, 0)
+        m_exec2.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
