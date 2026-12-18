@@ -84,19 +84,51 @@ def _run(argv: list[str], *, timeout_s: float = 300.0, env_extra: dict[str, str]
     return p.returncode, p.stdout or '', p.stderr or ''
 
 
+def _read_local_hermes_version(hhome: Path | None = None) -> str | None:
+    """Instant local fallback for reading Hermes version from git tag or pyproject.toml."""
+    repo = (hhome or hermes_home()) / 'hermes-agent'
+    if not repo.is_dir():
+        return None
+    try:
+        rc, out, _ = _run(['git', '-C', str(repo), 'describe', '--tags', '--abbrev=0'], timeout_s=5.0)
+        if rc == 0:
+            m = re.search(r'v?(\d+\.\d+\.\d+[A-Za-z0-9._-]*)', out.strip())
+            if m:
+                return m.group(1)
+    except Exception:
+        pass
+    pyproject = repo / 'pyproject.toml'
+    if pyproject.is_file():
+        try:
+            text = pyproject.read_text(encoding='utf-8', errors='ignore')
+            m = re.search(r'^\s*version\s*=\s*["\'](\d+\.\d+\.\d+[A-Za-z0-9._-]*)["\']', text, re.M)
+            if m:
+                return m.group(1)
+        except OSError:
+            pass
+    return None
+
+
 def get_hermes_version_info(binary: str) -> dict[str, Any]:
     try:
-        rc, out, err = _run([binary, '--version'], timeout_s=20.0)
+        rc, out, err = _run([binary, '--version'], timeout_s=45.0)
         text = (out + '\n' + err).strip()
-        m = re.search(r'v(\d+\.\d+\.\d+[A-Za-z0-9._-]*)', text)
+        m = re.search(r'v?(\d+\.\d+\.\d+[A-Za-z0-9._-]*)', text)
+        ver = m.group(1) if m else _read_local_hermes_version()
         return {
-            'installed': rc == 0,
-            'version': m.group(1) if m else None,
+            'installed': rc == 0 or bool(ver),
+            'version': ver,
             'update_available': 'update available' in text.lower(),
             'raw': text,
         }
     except Exception as exc:
-        return {'installed': False, 'version': None, 'update_available': False, 'raw': str(exc)}
+        ver = _read_local_hermes_version()
+        return {
+            'installed': bool(ver) or Path(binary).is_file(),
+            'version': ver,
+            'update_available': False,
+            'raw': str(exc),
+        }
 
 
 _ANSI_RE = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\r')
@@ -243,18 +275,21 @@ def ensure_hermes_installed_and_updated(log: LogFn, *, force_update: bool = True
         if not binary:
             raise RuntimeError('Hermes installer completed, but `hermes` binary was not found in ~/.local/bin or PATH.')
         info = get_hermes_version_info(binary)
-        log(f'Hermes Agent installed: v{info.get("version") or "unknown"} ({binary})')
+        v_txt = f'v{info["version"]}' if info.get('version') else 'ready'
+        log(f'Hermes Agent installed: {v_txt} ({binary})')
         return {'binary': binary, 'action': 'installed', **info}
 
     info = get_hermes_version_info(binary)
-    log(f'Hermes Agent detected: v{info.get("version") or "unknown"} ({binary})')
+    v_txt = f'v{info["version"]}' if info.get('version') else 'ready'
+    log(f'Hermes Agent detected: {v_txt} ({binary})')
     if force_update or info.get('update_available'):
         log('Updating Hermes Agent to latest stable release via terminal `hermes update` (streaming live output)...')
         rc, _ = _run_streaming([binary, 'update'], log, prefix='hermes update', timeout_s=900.0)
         if rc != 0:
             log(f'  Warning: `hermes update` returned code {rc}; continuing with current Hermes installation.')
         info = get_hermes_version_info(binary)
-        log(f'Hermes Agent version now: v{info.get("version") or "unknown"}')
+        v_now = f'v{info["version"]}' if info.get('version') else 'ready'
+        log(f'Hermes Agent version now: {v_now}')
     return {'binary': binary, 'action': 'updated' if force_update else 'verified', **info}
 
 

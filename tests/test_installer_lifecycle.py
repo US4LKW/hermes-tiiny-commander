@@ -794,6 +794,16 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertIn('value="local_with_password"', web_ui._INDEX_HTML)
         self.assertNotIn('type="password"', web_ui._INDEX_HTML)
 
+        # 6. Hermes version detection falls back cleanly to local pyproject.toml if --version times out
+        repo_dir = fake_hhome / 'hermes-agent'
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        (repo_dir / 'pyproject.toml').write_text('[project]\nname = "hermes-agent"\nversion = "1.0.6"\n', encoding='utf-8')
+        with mock.patch.object(hermes_mgr, 'hermes_home', return_value=fake_hhome), \
+             mock.patch.object(hermes_mgr, '_run', side_effect=subprocess.TimeoutExpired(['hermes', '--version'], 45.0)):
+            vi = hermes_mgr.get_hermes_version_info('/fake/hermes')
+            self.assertTrue(vi['installed'])
+            self.assertEqual(vi['version'], '1.0.6')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
