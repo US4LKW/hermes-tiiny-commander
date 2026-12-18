@@ -146,7 +146,7 @@ def build_tiiny_prompt_section(
         '  1. Respect the user\'s explicit model/Thinking choice; never silently substitute it. If a user asks for a task without specifying a model (e.g. image creation, deep coding, quick summary), inspect installed models via `tiiny_models` / `tiiny_model_info` and choose the best fit.',
         '  2. Single NPU hardware: serialize heavy delegations (`delegate_task` with `option`: `fast`, `general`, `coding`, `deep_coding`, `uncensored`) — avoid launching multiple heavy models simultaneously. If a task stalls, escalate cleanly to a stronger specialist and return verified results.',
         sandbox_rule,
-        '  4. For images, prefer `tiiny_image_generate` when selecting a specific model or deciding whether to run a prompt enhancer (`PE-T2I` / `PE-I2I`). Use `tiiny_model_info` whenever a new/unfamiliar model appears so you understand its exact parameters and purpose.',
+        '  4. For images, prefer `tiiny_image_generate` when selecting a specific model or deciding whether to run a prompt enhancer (`PE-T2I` / `PE-I2I`), and ALWAYS include the returned `MEDIA:<path>` on its own standalone line in your final reply so the chat displays the image inline. Use `tiiny_model_info` whenever a new/unfamiliar model appears so you understand its exact parameters and purpose.',
     ])
 
     inventory_block = '\n'.join(lines)

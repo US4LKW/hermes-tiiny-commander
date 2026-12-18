@@ -504,7 +504,10 @@ def generate_tiiny_image(
         elif isinstance(enhance, str) and enhance.strip().lower() in ('false', 'no', '0', 'off'):
             want_enhance = False
         else:
-            want_enhance = bool(installed_pe_ids) and len(clean_prompt) < 140 and ('qwen-image' in chosen_id.lower())
+            # In auto mode, run installed prompt enhancer for short (<120 chars) or non-English (non-ASCII)
+            # prompts so FLUX/HiDream/Qwen-Image receive rich English visual descriptions on the first try.
+            has_non_ascii = any(ord(ch) > 127 for ch in clean_prompt)
+            want_enhance = bool(installed_pe_ids) and (has_non_ascii or len(clean_prompt) < 120)
 
         effective_prompt = clean_prompt
         enhancer_used: str | None = None
@@ -597,6 +600,11 @@ def generate_tiiny_image(
         return {
             'ok': True,
             'image': str(out_path),
+            'media_tag': f'MEDIA:{out_path}',
+            'display_instruction': (
+                f'Include the exact standalone line `MEDIA:{out_path}` in your final reply so the user sees the image inline in chat '
+                '(single colon MEDIA:/path, never MEDIA://path, never embedded mid-sentence).'
+            ),
             'model': chosen_id,
             'enhancer_model': enhancer_used,
             'effective_prompt': effective_prompt,

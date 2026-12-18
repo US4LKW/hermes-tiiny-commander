@@ -133,7 +133,8 @@ _IMAGE_GEN_SCHEMA: dict[str, Any] = {
         'installed prompt enhancer (`enhance`: auto/true/false, `enhancer_model`), single or '
         'multi-reference image editing (`image_url`, `reference_image_urls`), resolution/size, '
         'steps, guidance_scale, and seed. Call `tiiny_model_info` first if unsure which installed '
-        'image model best fits the task.'
+        'image model best fits the task. ALWAYS include the returned `MEDIA:<path>` tag on its '
+        'own standalone line in your final reply so the image renders inline in chat.'
     ),
     'parameters': {
         'type': 'object',
