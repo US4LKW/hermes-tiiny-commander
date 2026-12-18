@@ -150,7 +150,12 @@ _IMAGE_GEN_SCHEMA: dict[str, Any] = {
             'enhance': {
                 'type': 'string',
                 'enum': ['auto', 'true', 'false'],
-                'description': 'Whether to run an installed prompt enhancer (PE-T2I / PE-I2I) before generation.',
+                'description': (
+                    'Prompt-enhancer (PE-T2I / PE-I2I) mode: "true" forces expansion into a rich multi-sentence scene '
+                    '(great for short ideas, detailed scenes, or edits); "false" keeps your exact prompt as-is '
+                    '(ideal for minimalist logos or strict layouts); "auto" (default) runs PE only for short (<120 chars) '
+                    'or non-English prompts and skips PE when you already pass a detailed English prompt.'
+                ),
                 'default': 'auto',
             },
             'enhancer_model': {

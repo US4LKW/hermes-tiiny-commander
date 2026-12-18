@@ -1316,12 +1316,35 @@ class UniversalInstallerTests(unittest.TestCase):
                 'requires_fresh_admission': True,
                 'revision': 'b' * 64,
             },
+            'Qwen/Qwen-Image-2.1-PE-T2I': {
+                'model': 'Qwen/Qwen-Image-2.1-PE-T2I',
+                'schema': 1,
+                'installed_ready': True,
+                'status': 'downloaded',
+                'resident': False,
+                'routes': ['prompt_enhance'],
+                'npu_usage': 19.0,
+                'thinking': {'resolved_modes': {'default': {'wire_fields': {}}, 'off': {'wire_fields': {}}}},
+                'model_type': 'Text Generation',
+                'params': '7B',
+                'input': 'Text',
+                'output': 'Text',
+                'supported': ['Prompt Enhance'],
+                'desc': 'Prompt enhancer for text-to-image.',
+                'image_size': '',
+                'default_steps': None,
+                'default_guidance_scale': None,
+                'load_time': 9.0,
+                'execution_authorized': False,
+                'requires_fresh_admission': True,
+                'revision': 'd' * 64,
+            },
         }
         img_cat = {
             'schema': 1,
             'installed': [
-                {'id': mid, 'model_id': mid, 'status': 'downloaded', 'resident': False, 'routes': ['image_generate']}
-                for mid in img_cat_models
+                {'id': mid, 'model_id': mid, 'status': 'downloaded', 'resident': False, 'routes': row['routes']}
+                for mid, row in img_cat_models.items()
             ],
             'tiiny_capabilities': {
                 'schema': 1,
@@ -1391,9 +1414,24 @@ class UniversalInstallerTests(unittest.TestCase):
                 client=FakeGwImg(),
             )
         self.assertTrue(gen_res['ok'], gen_res)
+        self.assertFalse(gen_res['enhancer_used'])
+        self.assertIn('enhance=false', gen_res['enhancer_status'])
         self.assertEqual(len(captured_payloads), 1)
         self.assertNotIn('guidance_scale', captured_payloads[0])
         self.assertNotIn('negative_prompt', captured_payloads[0])
+
+        # Verify enhance="auto" on already-detailed English prompt reports honest enhancer_status
+        with mock.patch.object(svc.urllib.request, 'build_opener', return_value=FakeOpener()), \
+             mock.patch.object(svc, 'resolve_hermes_home', return_value=self.tmp):
+            gen_auto = svc.generate_tiiny_image(
+                prompt='A detailed minimalist neon blue fox logo on a dark charcoal background with clean symmetrical vector geometry and sharp glowing edges',
+                model='black-forest-labs/flux-3-image-klein',
+                enhance='auto',
+                client=FakeGwImg(),
+            )
+        self.assertTrue(gen_auto['ok'], gen_auto)
+        self.assertFalse(gen_auto['enhancer_used'])
+        self.assertIn('enhance=auto skipped', gen_auto['enhancer_status'])
 
 
 if __name__ == '__main__':

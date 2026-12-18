@@ -562,12 +562,16 @@ def generate_tiiny_image(
                 return json.loads(resp.read(64 * 1024 * 1024).decode('utf-8'))
 
         installed_pe_ids = sorted(r.model_id for r in pe_recs)
+        enhance_mode = 'auto'
         if isinstance(enhance, bool):
             want_enhance = enhance
+            enhance_mode = 'true' if enhance else 'false'
         elif isinstance(enhance, str) and enhance.strip().lower() in ('true', 'yes', '1', 'on'):
             want_enhance = True
+            enhance_mode = 'true'
         elif isinstance(enhance, str) and enhance.strip().lower() in ('false', 'no', '0', 'off'):
             want_enhance = False
+            enhance_mode = 'false'
         else:
             # In auto mode, run installed prompt enhancer for short (<120 chars) or non-Latin-script
             # prompts (e.g. Cyrillic/CJK) so FLUX/HiDream/Qwen-Image receive rich English descriptions,
@@ -663,6 +667,18 @@ def generate_tiiny_image(
         elif raw_bytes.startswith(b'RIFF') and raw_bytes[8:12] == b'WEBP':
             ext = 'webp'
 
+        if enhancer_used:
+            enhancer_status = f'used ({enhancer_used})'
+        elif enhance_mode == 'false' and not enhancer_model:
+            enhancer_status = 'not_used (enhance=false; prompt sent as-is)'
+        elif not installed_pe_ids:
+            enhancer_status = 'not_used (no prompt-enhancer model installed)'
+        else:
+            enhancer_status = (
+                'not_used (enhance=auto skipped because prompt was already detailed English >=120 chars; '
+                'pass enhance="true" to force PE-T2I/PE-I2I)'
+            )
+
         out_dir = resolve_hermes_home() / 'generated_images'
         out_dir.mkdir(parents=True, exist_ok=True)
         out_path = out_dir / f'tiiny_{time.strftime("%Y%m%d_%H%M%S")}_{secrets.token_hex(4)}.{ext}'
@@ -676,7 +692,9 @@ def generate_tiiny_image(
                 '(single colon MEDIA:/path, never MEDIA://path, never embedded mid-sentence).'
             ),
             'model': chosen_id,
+            'enhancer_used': bool(enhancer_used),
             'enhancer_model': enhancer_used,
+            'enhancer_status': enhancer_status,
             'effective_prompt': effective_prompt,
             'size': eff_size,
             'steps': eff_steps,
