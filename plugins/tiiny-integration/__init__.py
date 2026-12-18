@@ -86,9 +86,10 @@ _SYNC_SCHEMA: dict[str, Any] = {
 _PROFILE_SCHEMA: dict[str, Any] = {
     'name': 'tiiny_profile',
     'description': (
-        'Inspect, set, apply recommended preset, or reset per-model default parameters '
+        'Inspect, set, apply recommended preset, or reset per-model default parameters for CHAT/TEXT models '
         '(temperature, top_p, top_k, presence_penalty, repetition_penalty, default_thinking) '
-        'stored in ~/.hermes/tiiny-model-profiles.json and validated against live /catalog.'
+        'stored in ~/.hermes/tiiny-model-profiles.json and validated against live /catalog. '
+        'Not used for image generation models.'
     ),
     'parameters': {
         'type': 'object',

@@ -504,10 +504,11 @@ def generate_tiiny_image(
         elif isinstance(enhance, str) and enhance.strip().lower() in ('false', 'no', '0', 'off'):
             want_enhance = False
         else:
-            # In auto mode, run installed prompt enhancer for short (<120 chars) or non-English (non-ASCII)
-            # prompts so FLUX/HiDream/Qwen-Image receive rich English visual descriptions on the first try.
-            has_non_ascii = any(ord(ch) > 127 for ch in clean_prompt)
-            want_enhance = bool(installed_pe_ids) and (has_non_ascii or len(clean_prompt) < 120)
+            # In auto mode, run installed prompt enhancer for short (<120 chars) or non-Latin-script
+            # prompts (e.g. Cyrillic/CJK) so FLUX/HiDream/Qwen-Image receive rich English descriptions,
+            # while avoiding redundant rewrites on already-detailed English prompts with typographic dashes.
+            has_non_latin_letters = any(ch.isalpha() and not ch.isascii() for ch in clean_prompt)
+            want_enhance = bool(installed_pe_ids) and (has_non_latin_letters or len(clean_prompt) < 120)
 
         effective_prompt = clean_prompt
         enhancer_used: str | None = None
