@@ -276,6 +276,9 @@ class GatewayRuntime:
         """Auto-sync Hermes config.yaml per-model Thinking/Effort/Vision metadata whenever installed chat models change."""
         if not self.enable_auto_cap_sync or not oai_data:
             return
+        with self.state_lock:
+            if self.active or self.queued > 0:
+                return
         if not (self.hermes_home / 'config.yaml').is_file():
             return
         sig = self._compute_chat_caps_sig(cap_models, oai_data)
@@ -820,7 +823,7 @@ class GatewayRuntime:
             if not isinstance(mid, str) or not mid:
                 continue
             status = str(row.get('status') or 'downloaded').lower()
-            if status not in ('downloaded', 'running', 'loaded', 'ready'):
+            if status not in ('downloaded', 'running', 'loaded', 'ready', 'loading', 'starting', 'stopping', 'unloading'):
                 continue
             is_resident = mid in running_ids or status == 'running'
             npu_usage = row.get('npu_usage')
