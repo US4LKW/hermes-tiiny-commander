@@ -19,13 +19,18 @@ import json
 import logging
 import os
 from pathlib import Path
+import sqlite3
 import time
 from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
 
-from .core.config_sync import is_tiiny_base_url
+from .core.config_sync import (
+    is_tiiny_base_url,
+    read_default_model_from_config,
+    set_default_model_in_config,
+)
 from .core.dynamic_registry import DynamicRegistry
 from .core.gateway_client import GatewayError
 from .core.model_profiles import EXTENDED_EXTRA_BODY_KEYS, OPENAI_TOPLEVEL_KEYS
@@ -36,6 +41,84 @@ logger = logging.getLogger(__name__)
 _CACHE: dict[str, Any] = {'fetched_at': 0.0, 'registry': None}
 _CACHE_TTL_S = 30.0
 _OFF_TOKENS = frozenset(('none', 'off'))
+_DEFAULT_MODEL_CACHE: dict[str, Any] = {'path': '', 'mtime_ns': -1, 'default': None}
+
+
+def _is_primary_chat_session(session_id: str | None, hermes_home: Path) -> bool:
+    """Return True iff `session_id` belongs to a top-level user chat (NOT a subagent or internal call)."""
+    sid = str(session_id or '').strip()
+    if not sid:
+        return False
+    low = sid.lower()
+    if low.startswith(('subagent', 'delegate')):
+        return False
+    db_path = hermes_home / 'state.db'
+    if db_path.is_file():
+        conn = None
+        try:
+            conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=0.5)
+            row = conn.execute('SELECT parent_session_id FROM sessions WHERE id = ?', (sid,)).fetchone()
+            if row is not None:
+                return not bool(row[0])
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    # Before the first DB row flush, WebApp top-level chats always use `local-...` IDs
+    return sid.startswith('local-')
+
+
+def _maybe_remember_last_chat_model(
+    target_model: str,
+    *,
+    rec: Any,
+    store: Any,
+    registry: DynamicRegistry | None,
+    session_id: str | None,
+    config_path: Path | None = None,
+) -> None:
+    """Persist the last Tiiny chat model used in a primary chat session into config.yaml `model.default`."""
+    try:
+        if not session_id:
+            return
+        if not hasattr(store, 'get_remember_last_chat_model') or not store.get_remember_last_chat_model():
+            return
+        if rec is None or not rec.installed_ready:
+            return
+        if 'text' not in rec.routes or 'prompt_enhance' in rec.routes:
+            return
+        hhome = config_path.parent if config_path is not None else resolve_hermes_home()
+        if not _is_primary_chat_session(session_id, hhome):
+            return
+        cfg_p = config_path or (hhome / 'config.yaml')
+        if not cfg_p.is_file() or cfg_p.is_symlink():
+            return
+        st = cfg_p.stat()
+        cfg_key = str(cfg_p)
+        if _DEFAULT_MODEL_CACHE['path'] == cfg_key and _DEFAULT_MODEL_CACHE['mtime_ns'] == st.st_mtime_ns:
+            cur_default = _DEFAULT_MODEL_CACHE['default']
+        else:
+            cur_default = read_default_model_from_config(cfg_p)
+            _DEFAULT_MODEL_CACHE['path'] = cfg_key
+            _DEFAULT_MODEL_CACHE['mtime_ns'] = st.st_mtime_ns
+            _DEFAULT_MODEL_CACHE['default'] = cur_default
+        if cur_default == target_model:
+            return
+        res = set_default_model_in_config(cfg_p, target_model, registry=registry)
+        if res.get('ok'):
+            try:
+                st2 = cfg_p.stat()
+                _DEFAULT_MODEL_CACHE['path'] = cfg_key
+                _DEFAULT_MODEL_CACHE['mtime_ns'] = st2.st_mtime_ns
+                _DEFAULT_MODEL_CACHE['default'] = target_model
+            except OSError:
+                _DEFAULT_MODEL_CACHE['mtime_ns'] = -1
+    except Exception as exc:
+        logger.debug('tiiny-integration remember_last_chat_model skipped: %s', exc)
 
 
 def _get_cached_registry() -> DynamicRegistry | None:
@@ -154,9 +237,11 @@ def rewrite_tiiny_request(
     *,
     model: str | None = None,
     base_url: str | None = None,
+    session_id: str | None = None,
     profile_store: Any = None,
     registry: DynamicRegistry | None = None,
     single_model_fn: Any = None,
+    config_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """Core pure-ish request rewriter used by `apply_tiiny_profile_middleware`."""
     if not isinstance(request, dict) or not is_tiiny_base_url(base_url):
@@ -188,6 +273,15 @@ def rewrite_tiiny_request(
 
     reg = registry if registry is not None else _get_cached_registry()
     rec = reg.records.get(target_model) if reg is not None else None
+
+    _maybe_remember_last_chat_model(
+        target_model,
+        rec=rec,
+        store=store,
+        registry=reg,
+        session_id=session_id,
+        config_path=config_path,
+    )
 
     updated = copy.deepcopy(request)
     extra_body = dict(updated.get('extra_body')) if isinstance(updated.get('extra_body'), dict) else {}
@@ -322,9 +416,10 @@ def apply_tiiny_profile_middleware(
     request: dict[str, Any] | None = None,
     model: str | None = None,
     base_url: str | None = None,
+    session_id: str | None = None,
     **_extra: Any,
 ) -> dict[str, Any] | None:
     """Official Hermes v1.0.4+ `llm_request` middleware entrypoint (forward-compatible **kwargs)."""
     if not isinstance(request, dict):
         return None
-    return rewrite_tiiny_request(request, model=model, base_url=base_url)
+    return rewrite_tiiny_request(request, model=model, base_url=base_url, session_id=session_id)

@@ -1599,6 +1599,240 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertIn('Apply Timeouts', dash_js2)
         self.assertIn('Defaults (1500s / 1800s)', dash_js2)
 
+        # Case L: Default Chat Model dropdown/button + Remember Last Chat (primary-only) + two-read auto-heal
+        import sqlite3
+        def_hhome = self.tmp / 'def-model-home'
+        def_hhome.mkdir(parents=True, exist_ok=True)
+        def_cfg = def_hhome / 'config.yaml'
+        def_cfg.write_text(
+            'model:\n'
+            '  provider: custom\n'
+            '  base_url: http://127.0.0.1:8767/v1\n'
+            '  default: Qwen/Qwen3.6-35B-A3B-Turbo\n'
+            'agent:\n'
+            '  reasoning_effort: medium\n',
+            encoding='utf-8',
+        )
+        def_prof = def_hhome / 'tiiny-model-profiles.json'
+        def_db = def_hhome / 'state.db'
+        conn = sqlite3.connect(str(def_db))
+        conn.execute('CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT)')
+        conn.execute("INSERT INTO sessions (id, parent_session_id) VALUES ('local-primary-1', NULL)")
+        conn.execute("INSERT INTO sessions (id, parent_session_id) VALUES ('20261218_sub_1', 'local-primary-1')")
+        conn.commit()
+        conn.close()
+
+        def _make_def_cat(models_dict: dict) -> tuple[dict, dict]:
+            cat = {
+                'schema': 1,
+                'installed': [
+                    {
+                        'id': mid,
+                        'model_id': mid,
+                        'status': row['status'],
+                        'resident': row['resident'],
+                        'routes': row['routes'],
+                    }
+                    for mid, row in models_dict.items()
+                ],
+                'tiiny_capabilities': {
+                    'schema': 1,
+                    'source': 'live_management',
+                    'execution_authorized': False,
+                    'requires_fresh_admission': True,
+                    'revision': 'f' * 64,
+                    'models': models_dict,
+                },
+            }
+            lst = {
+                'object': 'list',
+                'data': [
+                    {'id': mid, 'status': row['status']}
+                    for mid, row in models_dict.items()
+                    if 'text' in row['routes']
+                ],
+            }
+            return cat, lst
+
+        def _row(mid: str, *, routes: list[str], npu: float, resident: bool = False, ctx: int = 131072, modes: list[str] | None = None) -> dict:
+            resolved = {m: {'wire_fields': {}} for m in (modes or ['default'])}
+            return {
+                'model': mid,
+                'schema': 1,
+                'installed_ready': True,
+                'status': 'downloaded',
+                'resident': resident,
+                'routes': routes,
+                'npu_usage': npu,
+                'declared_input_limit': ctx,
+                'declared_context_window': ctx,
+                'thinking': {'resolved_modes': resolved},
+                'execution_authorized': False,
+                'requires_fresh_admission': True,
+                'revision': 'a' * 64,
+            }
+
+        def_models_map = {
+            'Qwen/Qwen3.6-35B-A3B-Turbo': _row(
+                'Qwen/Qwen3.6-35B-A3B-Turbo',
+                routes=['text', 'tool_use'],
+                npu=49.0,
+                resident=True,
+                modes=['default', 'off', 'on', 'level:low', 'level:medium', 'level:high'],
+            ),
+            'orcarouter/Qwen4-35B-A3B-Uncensored': _row(
+                'orcarouter/Qwen4-35B-A3B-Uncensored',
+                routes=['text', 'tool_use'],
+                npu=48.0,
+                modes=['default', 'off', 'on', 'level:low', 'level:high', 'level:xhigh'],
+            ),
+            'Qwen/Qwen3-Coder-Next': _row(
+                'Qwen/Qwen3-Coder-Next',
+                routes=['text', 'tool_use'],
+                npu=94.0,
+                modes=['default'],
+            ),
+            'Qwen/Qwen3.5-9B-Turbo': _row(
+                'Qwen/Qwen3.5-9B-Turbo',
+                routes=['text', 'tool_use'],
+                npu=24.0,
+                resident=True,
+                ctx=65536,
+                modes=['default', 'off', 'on'],
+            ),
+            'Qwen/Qwen-Image-2.1-PE-T2I': _row(
+                'Qwen/Qwen-Image-2.1-PE-T2I',
+                routes=['text', 'prompt_enhance'],
+                npu=10.0,
+                ctx=8192,
+                modes=['default'],
+            ),
+            'black-forest-labs/flux-3-image-klein': _row(
+                'black-forest-labs/flux-3-image-klein',
+                routes=['image_generate'],
+                npu=22.0,
+                ctx=0,
+                modes=['default'],
+            ),
+        }
+        def_cat, def_lst = _make_def_cat(def_models_map)
+
+        class FakeGwDef:
+            base_url = 'http://127.0.0.1:8767'
+            def catalog(self): return def_cat
+            def models(self): return def_lst
+            def health(self): return {'ok': True, 'active': False, 'queued': 0, 'uncertain': False, 'phase': 'idle'}
+
+        # 1. Explicit manage_default_model sets Qwen4 and clamps medium -> low
+        dm_res = svc.manage_default_model(
+            model_id='orcarouter/Qwen4-35B-A3B-Uncensored',
+            client=FakeGwDef(),
+            profile_path=def_prof,
+            config_path=def_cfg,
+        )
+        self.assertTrue(dm_res['ok'], dm_res)
+        self.assertEqual(dm_res['default_model'], 'orcarouter/Qwen4-35B-A3B-Uncensored')
+        self.assertTrue(dm_res['remember_last_chat_model'])
+        self.assertIn('default: orcarouter/Qwen4-35B-A3B-Uncensored', def_cfg.read_text(encoding='utf-8'))
+        self.assertIn('reasoning_effort: low', def_cfg.read_text(encoding='utf-8'))
+
+        # 2. Rejects image model and prompt_enhance model as default chat model
+        bad_img = svc.manage_default_model(
+            model_id='black-forest-labs/flux-3-image-klein',
+            client=FakeGwDef(),
+            profile_path=def_prof,
+            config_path=def_cfg,
+        )
+        self.assertFalse(bad_img['ok'])
+        bad_pe = svc.manage_default_model(
+            model_id='Qwen/Qwen-Image-2.1-PE-T2I',
+            client=FakeGwDef(),
+            profile_path=def_prof,
+            config_path=def_cfg,
+        )
+        self.assertFalse(bad_pe['ok'])
+
+        # 3. Middleware remembers last switched chat model ONLY for primary chat sessions
+        reg_def = dr.DynamicRegistry(def_cat, def_lst)
+        pstore_def = svc.ModelProfileStore(def_prof)
+        mw.rewrite_tiiny_request(
+            {'model': 'Qwen/Qwen3-Coder-Next', 'messages': [{'role': 'user', 'content': 'hi'}]},
+            model='Qwen/Qwen3-Coder-Next',
+            base_url='http://127.0.0.1:8767/v1',
+            session_id='local-primary-1',
+            profile_store=pstore_def,
+            registry=reg_def,
+            config_path=def_cfg,
+        )
+        self.assertEqual(svc.read_default_model_from_config(def_cfg), 'Qwen/Qwen3-Coder-Next')
+
+        # Subagent MUST NOT overwrite default model
+        mw.rewrite_tiiny_request(
+            {'model': 'Qwen/Qwen3.5-9B-Turbo', 'messages': [{'role': 'user', 'content': 'sub'}]},
+            model='Qwen/Qwen3.5-9B-Turbo',
+            base_url='http://127.0.0.1:8767/v1',
+            session_id='20261218_sub_1',
+            profile_store=pstore_def,
+            registry=reg_def,
+            config_path=def_cfg,
+        )
+        self.assertEqual(svc.read_default_model_from_config(def_cfg), 'Qwen/Qwen3-Coder-Next')
+
+        # PE-T2I MUST NOT overwrite default model even if called directly
+        mw.rewrite_tiiny_request(
+            {'model': 'Qwen/Qwen-Image-2.1-PE-T2I', 'messages': [{'role': 'user', 'content': 'expand'}]},
+            model='Qwen/Qwen-Image-2.1-PE-T2I',
+            base_url='http://127.0.0.1:8767/v1',
+            session_id='local-primary-1',
+            profile_store=pstore_def,
+            registry=reg_def,
+            config_path=def_cfg,
+        )
+        self.assertEqual(svc.read_default_model_from_config(def_cfg), 'Qwen/Qwen3-Coder-Next')
+
+        # Disabling remember_last_chat_model pins default model even on primary switch
+        svc.manage_default_model(remember_last_chat_model=False, profile_path=def_prof, config_path=def_cfg)
+        mw.rewrite_tiiny_request(
+            {'model': 'Qwen/Qwen3.6-35B-A3B-Turbo', 'messages': [{'role': 'user', 'content': 'hi'}]},
+            model='Qwen/Qwen3.6-35B-A3B-Turbo',
+            base_url='http://127.0.0.1:8767/v1',
+            session_id='local-primary-1',
+            profile_store=pstore_def,
+            registry=reg_def,
+            config_path=def_cfg,
+        )
+        self.assertEqual(svc.read_default_model_from_config(def_cfg), 'Qwen/Qwen3-Coder-Next')
+
+        # 4. Two-read confirmed auto-heal when default model is deleted from device
+        after_del_map = {k: v for k, v in def_models_map.items() if k != 'Qwen/Qwen3-Coder-Next'}
+        cat_after_del, lst_after_del = _make_def_cat(after_del_map)
+        reg_del1 = dr.DynamicRegistry(cat_after_del, lst_after_del)
+        reg_del2 = dr.DynamicRegistry(cat_after_del, lst_after_del)
+        heal_res = svc.sync_tiiny_model_capabilities_to_config(
+            def_cfg,
+            reg_del1,
+            base_url='http://127.0.0.1:8767/v1',
+            dry_run=False,
+            confirm_registry=reg_del2,
+        )
+        self.assertTrue(heal_res['ok'], heal_res)
+        self.assertTrue(heal_res['modified'])
+        self.assertIsNotNone(heal_res.get('healed_default_model'))
+        self.assertEqual(heal_res['healed_default_model']['old'], 'Qwen/Qwen3-Coder-Next')
+        self.assertEqual(svc.read_default_model_from_config(def_cfg), heal_res['healed_default_model']['new'])
+        self.assertNotEqual(svc.read_default_model_from_config(def_cfg), 'Qwen/Qwen3-Coder-Next')
+
+        # 5. CLI parser + format_help + Dashboard UI assertions for Default Chat Model
+        ns_def = cli_p.parse_args(['default', 'orcarouter/Qwen4-35B-A3B-Uncensored', '--remember', 'on', '--json'])
+        self.assertEqual(ns_def.tiiny_action, 'default')
+        self.assertEqual(ns_def.default_model_id, 'orcarouter/Qwen4-35B-A3B-Uncensored')
+        self.assertEqual(ns_def.remember_mode, 'on')
+        self.assertIn('default', cli_p.format_help())
+        self.assertIn('/default-model', dash_js2)
+        self.assertIn('Default Chat Model', dash_js2)
+        self.assertIn('Set as Default', dash_js2)
+        self.assertIn('Remember Last Chat', dash_js2)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

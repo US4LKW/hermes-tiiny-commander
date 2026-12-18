@@ -602,8 +602,14 @@ def sync_tiiny_model_capabilities_to_config(
     base_url: str = 'http://127.0.0.1:8767/v1',
     lock_path: Path | None = None,
     dry_run: bool = False,
+    confirm_registry: DynamicRegistry | None = None,
 ) -> dict[str, Any]:
-    """Atomically sync live Tiiny per-model Thinking/Effort/Vision/Context metadata into Hermes config.yaml."""
+    """Atomically sync live Tiiny per-model Thinking/Effort/Vision/Context metadata into Hermes config.yaml.
+
+    When `confirm_registry` is also provided (two consecutive live reads), if the configured
+    Tiiny `model.default` is absent from BOTH registries (confirmed deleted from Tiiny Pocket Lab),
+    automatically heals `model.default` to the best remaining installed chat model.
+    """
     path = Path(config_path)
     if not path.is_file() or path.is_symlink():
         return {'ok': False, 'modified': False, 'reason': 'CONFIG_NOT_FOUND'}
@@ -640,11 +646,27 @@ def sync_tiiny_model_capabilities_to_config(
             or 'concurrent_batch' not in tools_to
         )
 
+        # Two-read confirmed auto-heal if the configured Tiiny default model was deleted from device
+        healed_default: dict[str, str] | None = None
+        model_sec = copy.deepcopy(cfg.get('model')) if isinstance(cfg.get('model'), dict) else {}
+        def_model = str(model_sec.get('default') or '').strip()
+        if (
+            confirm_registry is not None
+            and def_model
+            and is_tiiny_base_url(model_sec.get('base_url'))
+            and def_model not in registry.records
+            and def_model not in confirm_registry.records
+        ):
+            replacement = choose_replacement_model(confirm_registry, role_name='default')
+            if replacement and replacement.get('model_id') and replacement['model_id'] != def_model:
+                healed_default = {'old': def_model, 'new': str(replacement['model_id'])}
+
         needs_update = (
             existing_tiiny != provider_entry
             or existing_mo_t != overrides
             or existing_mo_c != overrides
             or needs_timeout_init
+            or healed_default is not None
         )
         if not needs_update or dry_run:
             return {
@@ -652,6 +674,7 @@ def sync_tiiny_model_capabilities_to_config(
                 'modified': False,
                 'would_modify': needs_update,
                 'models_synced': len(overrides),
+                'healed_default_model': healed_default,
             }
 
         provs['tiiny-pocket-lab'] = provider_entry
@@ -667,9 +690,12 @@ def sync_tiiny_model_capabilities_to_config(
             timeouts_sec['tools'] = tools_to
             cfg['timeouts'] = timeouts_sec
 
+        if healed_default is not None:
+            model_sec['default'] = healed_default['new']
+            cfg['model'] = model_sec
+            def_model = healed_default['new']
+
         # Ensure default agent.reasoning_effort is valid for the configured default Tiiny model
-        model_sec = cfg.get('model') if isinstance(cfg.get('model'), dict) else {}
-        def_model = str(model_sec.get('default') or '').strip()
         if def_model in provider_entry['models']:
             effs = provider_entry['models'][def_model].get('reasoning_efforts') or []
             non_none = [lv for lv in effs if lv != 'none']
@@ -694,6 +720,108 @@ def sync_tiiny_model_capabilities_to_config(
             'ok': True,
             'modified': True,
             'models_synced': len(overrides),
+            'healed_default_model': healed_default,
+        }
+    finally:
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        finally:
+            os.close(lfd)
+
+
+def read_default_model_from_config(config_path: Path) -> str | None:
+    """Read `model.default` from Hermes config.yaml (read-only, safe fallback)."""
+    path = Path(config_path)
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        cfg = _safe_load_yaml(path.read_text(encoding='utf-8'))
+        if not isinstance(cfg, dict):
+            return None
+        model_sec = cfg.get('model')
+        if not isinstance(model_sec, dict):
+            return None
+        val = str(model_sec.get('default') or '').strip()
+        return val or None
+    except (OSError, ValueError):
+        return None
+
+
+def set_default_model_in_config(
+    config_path: Path,
+    model_id: str,
+    *,
+    registry: DynamicRegistry | None = None,
+    lock_path: Path | None = None,
+) -> dict[str, Any]:
+    """Atomically update `model.default` in Hermes config.yaml under config.yaml.lock.
+
+    Also ensures `agent.reasoning_effort` remains valid for the newly selected model so
+    new WebApp/TUI sessions boot cleanly without unsupported effort levels.
+    """
+    target = str(model_id or '').strip()
+    if not target:
+        return {'ok': False, 'modified': False, 'reason': 'MODEL_ID_REQUIRED'}
+    path = Path(config_path)
+    if not path.is_file() or path.is_symlink():
+        return {'ok': False, 'modified': False, 'reason': 'CONFIG_MISSING'}
+    yaml = _get_yaml_module()
+    if yaml is None:
+        return {'ok': False, 'modified': False, 'reason': 'YAML_MODULE_UNAVAILABLE'}
+
+    lpath = Path(lock_path) if lock_path is not None else path.parent / f'{path.name}.lock'
+    lfd = os.open(lpath, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.fchmod(lfd, 0o600)
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+
+        st = path.lstat()
+        need(not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode), 'CONFIG_NOT_REGULAR_FILE')
+        cfg = yaml.safe_load(path.read_bytes().decode('utf-8'))
+        need(isinstance(cfg, dict), 'CONFIG_YAML_INVALID')
+
+        model_sec = copy.deepcopy(cfg.get('model')) if isinstance(cfg.get('model'), dict) else {}
+        prev_default = str(model_sec.get('default') or '').strip() or None
+
+        agent_sec = copy.deepcopy(cfg.get('agent')) if isinstance(cfg.get('agent'), dict) else {}
+        cur_eff = str(agent_sec.get('reasoning_effort') or '').strip().lower()
+        new_eff = cur_eff
+        if registry is not None and target in registry.records:
+            rec = registry.records[target]
+            declared_levels = [m[6:] for m in rec.thinking_modes if m.startswith('level:')]
+            if declared_levels and cur_eff and cur_eff != 'none' and cur_eff not in declared_levels:
+                new_eff = 'low' if 'low' in declared_levels else declared_levels[0]
+
+        if prev_default == target and new_eff == cur_eff:
+            return {
+                'ok': True,
+                'modified': False,
+                'previous_default': prev_default,
+                'default_model': target,
+            }
+
+        model_sec['default'] = target
+        cfg['model'] = model_sec
+        if new_eff != cur_eff:
+            agent_sec['reasoning_effort'] = new_eff
+            cfg['agent'] = agent_sec
+
+        after_bytes = yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True).encode('utf-8')
+        tmp_path = path.parent / f'.{path.name}.tiiny-def.{os.getpid()}.tmp'
+        tfd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.write(tfd, after_bytes)
+            os.fsync(tfd)
+        finally:
+            os.close(tfd)
+        os.chmod(tmp_path, stat.S_IMODE(st.st_mode))
+        os.replace(tmp_path, path)
+        _fsync_dir(path.parent)
+        return {
+            'ok': True,
+            'modified': True,
+            'previous_default': prev_default,
+            'default_model': target,
         }
     finally:
         try:

@@ -23,6 +23,7 @@ from .service import (
     get_tiiny_status,
     inspect_tiiny_model,
     list_tiiny_models,
+    manage_default_model,
     manage_npu_limits,
     manage_residency_mode,
     manage_tiiny_profile,
@@ -302,7 +303,16 @@ def handle_slash_command(raw_args: str = '') -> str:
         except ValueError:
             return 'Usage: /tiiny timeouts [<image_sec> [tool_sec] | reset]  (e.g. /tiiny timeouts 1500 1800)'
         return format_slash_output('timeouts', manage_timeouts(image_generation_timeout_seconds=img_s, hermes_tool_timeout_seconds=tool_s))
-    return 'Usage: /tiiny [status | models [modality] [--resident] | info <model_id> | sync [--apply] | mode [multi_fit|single_model] | limits [chat% [image%] | reset] | timeouts [image_s [tool_s] | reset] | profile [show|preset|reset]]'
+    if sub == 'default':
+        if not rest:
+            return format_slash_output('default', manage_default_model())
+        if rest[0].lower() == 'remember':
+            if len(rest) < 2 or rest[1].lower() not in ('on', 'off', 'true', 'false'):
+                return 'Usage: /tiiny default remember <on|off>'
+            flag = rest[1].lower() in ('on', 'true')
+            return format_slash_output('default', manage_default_model(remember_last_chat_model=flag))
+        return format_slash_output('default', manage_default_model(model_id=rest[0]))
+    return 'Usage: /tiiny [status | models [modality] [--resident] | info <model_id> | default [model_id | remember on|off] | sync [--apply] | mode [multi_fit|single_model] | limits [chat% [image%] | reset] | timeouts [image_s [tool_s] | reset] | profile [show|preset|reset]]'
 
 
 def _setup_cli(parser: Any) -> None:
@@ -358,6 +368,11 @@ def _setup_cli(parser: Any) -> None:
     tp.add_argument('--reset', action='store_true', help='Reset timeouts to defaults (1500s image / 1800s tool)')
     tp.add_argument('--json', action='store_true', dest='as_json', help='Print raw JSON output')
 
+    dp = sub.add_parser('default', help='Show or set default chat model for new chats and toggle auto-remember last switched chat model')
+    dp.add_argument('default_model_id', nargs='?', default=None, help='Installed Tiiny chat model ID to set as default')
+    dp.add_argument('--remember', choices=['on', 'off'], default=None, dest='remember_mode', help='Auto-remember last switched chat model in primary chats (on or off)')
+    dp.add_argument('--json', action='store_true', dest='as_json', help='Print raw JSON output')
+
 
 def _handle_cli(args: Any) -> int:
     action = getattr(args, 'tiiny_action', None) or 'status'
@@ -402,6 +417,13 @@ def _handle_cli(args: Any) -> int:
             image_generation_timeout_seconds=getattr(args, 'image_generation_timeout_seconds', None),
             hermes_tool_timeout_seconds=getattr(args, 'hermes_tool_timeout_seconds', None),
             reset=bool(getattr(args, 'reset', False)),
+        )
+    elif action == 'default':
+        rem_raw = getattr(args, 'remember_mode', None)
+        rem_flag = None if rem_raw is None else (rem_raw == 'on')
+        payload = manage_default_model(
+            model_id=getattr(args, 'default_model_id', None),
+            remember_last_chat_model=rem_flag,
         )
     else:
         action = 'status'

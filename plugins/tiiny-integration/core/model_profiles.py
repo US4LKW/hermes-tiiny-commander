@@ -46,6 +46,7 @@ DEFAULT_HERMES_TOOL_TIMEOUT_SECONDS = 1800
 MIN_IMAGE_TIMEOUT_SECONDS = 120
 MIN_HERMES_TOOL_TIMEOUT_SECONDS = 180
 MAX_TIMEOUT_SECONDS = 3600
+DEFAULT_REMEMBER_LAST_CHAT_MODEL = True
 
 
 def _validate_npu_limit(value: Any, *, code: str) -> float:
@@ -278,6 +279,7 @@ class ModelProfileStore:
             'npu_image_limit_percent': DEFAULT_NPU_IMAGE_LIMIT_PERCENT,
             'image_generation_timeout_seconds': DEFAULT_IMAGE_TIMEOUT_SECONDS,
             'hermes_tool_timeout_seconds': DEFAULT_HERMES_TOOL_TIMEOUT_SECONDS,
+            'remember_last_chat_model': DEFAULT_REMEMBER_LAST_CHAT_MODEL,
         }
         if not self.path.exists():
             return {'schema': 1, 'gateway_settings': dict(default_gw), 'models': {}}
@@ -323,6 +325,8 @@ class ModelProfileStore:
             tool_to = DEFAULT_HERMES_TOOL_TIMEOUT_SECONDS
         if tool_to < img_to:
             tool_to = min(MAX_TIMEOUT_SECONDS, img_to)
+        raw_rem = gw_set.get('remember_last_chat_model', DEFAULT_REMEMBER_LAST_CHAT_MODEL)
+        remember_last = raw_rem if isinstance(raw_rem, bool) else DEFAULT_REMEMBER_LAST_CHAT_MODEL
         return {
             'schema': 1,
             'gateway_settings': {
@@ -331,6 +335,7 @@ class ModelProfileStore:
                 'npu_image_limit_percent': img_lim,
                 'image_generation_timeout_seconds': img_to,
                 'hermes_tool_timeout_seconds': tool_to,
+                'remember_last_chat_model': remember_last,
             },
             'models': copy.deepcopy(raw['models']),
         }
@@ -357,6 +362,16 @@ class ModelProfileStore:
             'image_generation_timeout_seconds': int(gw['image_generation_timeout_seconds']),
             'hermes_tool_timeout_seconds': int(gw['hermes_tool_timeout_seconds']),
         }
+
+    def get_remember_last_chat_model(self) -> bool:
+        return bool(self._load_doc()['gateway_settings'].get('remember_last_chat_model', DEFAULT_REMEMBER_LAST_CHAT_MODEL))
+
+    def set_remember_last_chat_model(self, enabled: bool) -> bool:
+        need(isinstance(enabled, bool), 'INVALID_REMEMBER_LAST_CHAT_MODEL')
+        doc = self._load_doc()
+        doc['gateway_settings']['remember_last_chat_model'] = enabled
+        self._write_locked(doc)
+        return enabled
 
     def _write_locked(self, doc: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

@@ -78,6 +78,12 @@ class TimeoutsBody(BaseModel):
     reset: bool = False
 
 
+class DefaultModelBody(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    model_id: Optional[str] = None
+    remember_last_chat_model: Optional[bool] = None
+
+
 class ModelIdBody(BaseModel):
     model_config = ConfigDict(extra='forbid')
     model_id: str
@@ -171,6 +177,22 @@ def api_set_timeouts(body: TimeoutsBody) -> dict[str, Any]:
     )
     if not res.get('ok'):
         raise HTTPException(status_code=422, detail=res.get('error', 'Invalid timeout settings'))
+    return res
+
+
+@router.get('/default-model')
+def api_get_default_model() -> dict[str, Any]:
+    return _svc.manage_default_model()
+
+
+@router.post('/default-model')
+def api_set_default_model(body: DefaultModelBody) -> dict[str, Any]:
+    res = _svc.manage_default_model(
+        model_id=body.model_id,
+        remember_last_chat_model=body.remember_last_chat_model,
+    )
+    if not res.get('ok'):
+        raise HTTPException(status_code=422, detail=res.get('error', 'Failed to update default model'))
     return res
 
 

@@ -21,6 +21,8 @@ import urllib.request
 from .core import _CORE_DIR  # noqa: F401 - ensures core modules resolve cleanly
 from .core.config_sync import (
     build_tiiny_provider_capabilities,
+    read_default_model_from_config,
+    set_default_model_in_config,
     sync_config_if_needed,
     sync_hermes_tool_timeout_to_config,
     sync_tiiny_model_capabilities_to_config,
@@ -32,6 +34,7 @@ from .core.model_profiles import (
     DEFAULT_IMAGE_TIMEOUT_SECONDS,
     DEFAULT_NPU_CHAT_LIMIT_PERCENT,
     DEFAULT_NPU_IMAGE_LIMIT_PERCENT,
+    DEFAULT_REMEMBER_LAST_CHAT_MODEL,
     ModelProfileStore,
     recommended_preset_for_model,
 )
@@ -54,8 +57,8 @@ def _maybe_auto_sync_capabilities(
 ) -> None:
     """Non-destructively sync live Tiiny per-model capabilities into config.yaml whenever installed models change.
 
-    Never touches `model.default`, `delegation`, credentials, or other providers; confirms with a second
-    live read before writing so transient states never modify config.yaml.
+    Also auto-heals `model.default` if the configured Tiiny default model is confirmed deleted across two
+    consecutive live inventory reads. Never touches `delegation`, credentials, or other providers.
     """
     try:
         cfg = config_path or (resolve_hermes_home() / 'config.yaml')
@@ -63,7 +66,9 @@ def _maybe_auto_sync_capabilities(
             return
         base_v1 = f'{gw.base_url.rstrip("/")}/v1'
         dig1 = _capabilities_digest(registry, base_v1)
-        if dig1 == _AUTO_CAP_SYNC_CACHE.get('digest'):
+        cur_def = read_default_model_from_config(cfg)
+        def_missing = bool(cur_def and cur_def not in registry.records)
+        if dig1 == _AUTO_CAP_SYNC_CACHE.get('digest') and not def_missing:
             return
         health = gw.health()
         if not (isinstance(health, dict) and health.get('ok') is True and health.get('uncertain') is False):
@@ -71,7 +76,13 @@ def _maybe_auto_sync_capabilities(
         reg2 = DynamicRegistry(gw.catalog(), gw.models())
         if not reg2.chat_models() or _capabilities_digest(reg2, base_v1) != dig1:
             return
-        res = sync_tiiny_model_capabilities_to_config(cfg, reg2, base_url=base_v1, dry_run=False)
+        res = sync_tiiny_model_capabilities_to_config(
+            cfg,
+            registry,
+            base_url=base_v1,
+            dry_run=False,
+            confirm_registry=reg2,
+        )
         if res.get('ok'):
             _AUTO_CAP_SYNC_CACHE['digest'] = dig1
     except Exception:
@@ -176,6 +187,8 @@ def get_tiiny_status(
         residency_mode = store.get_residency_mode()
         npu_limits = store.get_npu_limits()
         timeouts_cfg = store.get_timeouts()
+        remember_last_chat = store.get_remember_last_chat_model()
+        default_model = read_default_model_from_config(cfg) if cfg.is_file() else None
         image_npu_limit = float(
             health.get('image_npu_limit_percent')
             or health.get('heavy_image_npu_limit_percent')
@@ -184,6 +197,8 @@ def get_tiiny_status(
         return {
             'ok': True,
             'gateway_url': gw.base_url,
+            'default_model': default_model,
+            'remember_last_chat_model': remember_last_chat,
             'residency_mode': residency_mode,
             'npu_limits': {
                 'chat_limit_percent': npu_limits['chat_limit_percent'],
@@ -989,15 +1004,85 @@ def manage_timeouts(
         }
 
 
+def manage_default_model(
+    *,
+    model_id: str | None = None,
+    remember_last_chat_model: bool | None = None,
+    client: GatewayClient | None = None,
+    profile_path: Path | None = None,
+    config_path: Path | None = None,
+) -> dict[str, Any]:
+    """Get or update Hermes `model.default` (for new chats) and `remember_last_chat_model` preference."""
+    try:
+        store = resolve_profile_store(profile_path)
+        cfg = config_path or (resolve_hermes_home() / 'config.yaml')
+        updated = False
+        prev_default = read_default_model_from_config(cfg)
+
+        if remember_last_chat_model is not None:
+            store.set_remember_last_chat_model(bool(remember_last_chat_model))
+            updated = True
+
+        if model_id is not None:
+            mid = str(model_id).strip()
+            if not mid:
+                return {'ok': False, 'error_code': 'MODEL_ID_REQUIRED', 'error': 'model_id cannot be empty.'}
+            gw = client or resolve_client()
+            reg = DynamicRegistry(gw.catalog(), gw.models())
+            rec = reg.records.get(mid)
+            if rec is None or not rec.installed_ready:
+                return {
+                    'ok': False,
+                    'error_code': 'MODEL_NOT_INSTALLED',
+                    'error': f'Model {mid!r} is not installed and ready on Tiiny Pocket Lab.',
+                    'available_chat_models': [
+                        m for m in reg.chat_models()
+                        if 'prompt_enhance' not in reg.records[m].routes
+                    ],
+                }
+            if 'text' not in rec.routes or 'prompt_enhance' in rec.routes:
+                return {
+                    'ok': False,
+                    'error_code': 'NOT_A_CHAT_MODEL',
+                    'error': f'Model {mid!r} is not a primary chat/text model (routes={list(rec.routes)}).',
+                }
+            cfg_res = set_default_model_in_config(cfg, mid, registry=reg)
+            if not cfg_res.get('ok'):
+                return {
+                    'ok': False,
+                    'error_code': str(cfg_res.get('reason') or 'CONFIG_WRITE_FAILED'),
+                    'error': f'Failed to update model.default in {cfg}: {cfg_res.get("reason")}',
+                }
+            updated = True
+
+        return {
+            'ok': True,
+            'updated': updated,
+            'default_model': read_default_model_from_config(cfg),
+            'previous_default': prev_default,
+            'remember_last_chat_model': store.get_remember_last_chat_model(),
+            'default_remember_last_chat_model': DEFAULT_REMEMBER_LAST_CHAT_MODEL,
+            'config_path': str(cfg),
+            'store_path': str(store.path),
+        }
+    except (GatewayError, OSError, ValueError) as exc:
+        return {
+            'ok': False,
+            'error_code': getattr(exc, 'code', type(exc).__name__),
+            'error': str(exc),
+        }
+
+
 def sync_tiiny_capabilities_only(
     *,
     client: GatewayClient | None = None,
     config_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Two-read confirmed, non-destructive sync of Tiiny per-model capabilities into config.yaml only.
+    """Two-read confirmed, non-destructive sync of Tiiny per-model capabilities into config.yaml.
 
-    Used by automatic background detection when models are added/removed on TiinyOS; never mutates
-    `model.default`, `delegation`, credentials, or other providers.
+    Used by automatic background detection when models are added/removed on TiinyOS; also heals
+    `model.default` if the configured default model is confirmed deleted across both live reads.
+    Never mutates `delegation`, credentials, or other providers.
     """
     try:
         gw = client or resolve_client()
@@ -1010,24 +1095,37 @@ def sync_tiiny_capabilities_only(
         if not reg1.chat_models() or _capabilities_digest(reg1, base_v1) != _capabilities_digest(reg2, base_v1):
             return {'ok': True, 'status': 'DEFERRED_TRANSIENT_INVENTORY', 'modified': False, 'capabilities_synced': 0}
         cfg = config_path or (resolve_hermes_home() / 'config.yaml')
-        cap_sync = sync_tiiny_model_capabilities_to_config(cfg, reg2, base_url=base_v1, dry_run=False)
+        cap_sync = sync_tiiny_model_capabilities_to_config(
+            cfg,
+            reg1,
+            base_url=base_v1,
+            dry_run=False,
+            confirm_registry=reg2,
+        )
         if cap_sync.get('ok'):
             _AUTO_CAP_SYNC_CACHE['digest'] = _capabilities_digest(reg2, base_v1)
+        notices: list[str] = []
+        if cap_sync.get('modified'):
+            notices.append(
+                f"Auto-synced per-model Thinking, Effort, Vision & Context capabilities for {cap_sync.get('models_synced', 0)} Tiiny chat model(s)."
+            )
+        healed = cap_sync.get('healed_default_model')
+        if isinstance(healed, dict) and healed.get('new'):
+            notices.append(
+                f"Auto-healed deleted default model: {healed.get('old')} -> {healed.get('new')}."
+            )
         return {
             'ok': bool(cap_sync.get('ok')),
             'status': 'CAPABILITIES_SYNCED' if cap_sync.get('modified') else 'CAPABILITIES_UP_TO_DATE',
             'modified': bool(cap_sync.get('modified')),
             'dry_run': False,
             'targets_checked': 0,
-            'confirmed_dead_count': 0,
+            'confirmed_dead_count': 1 if healed else 0,
             'unready_hold_count': 0,
             'capabilities_synced': cap_sync.get('models_synced', 0),
+            'healed_default_model': healed,
             'changes': [],
-            'notices': (
-                [f"Auto-synced per-model Thinking, Effort, Vision & Context capabilities for {cap_sync.get('models_synced', 0)} Tiiny chat model(s)."]
-                if cap_sync.get('modified')
-                else []
-            ),
+            'notices': notices,
         }
     except (GatewayError, OSError, ValueError) as exc:
         return {
@@ -1101,6 +1199,7 @@ def format_slash_output(subcmd: str, payload: dict[str, Any]) -> str:
         lines = [
             f"Tiiny Gateway v{h.get('version')} ({payload['gateway_url']}): ok={h.get('ok')} phase={h.get('phase')} active={h.get('active')} queued={h.get('queued')}",
             f"NPU: {h.get('resident_allocated_percent', 0)}% allocated / {h.get('npu_limit_percent', 95)}% chat limit (image limit {h.get('image_npu_limit_percent', 85)}%, headroom {h.get('available_headroom_percent', 0)}%) | mode={payload.get('residency_mode', 'multi_fit')}",
+            f"Default chat model: {payload.get('default_model') or 'unset'} (auto-remember last chat: {'ON' if payload.get('remember_last_chat_model', True) else 'OFF'})",
             f"Models: {payload['installed_count']} installed ({payload['chat_count']} chat), resident: {res_models}, saved profiles: {payload.get('saved_profiles_count', 0)}",
         ]
         if ch.get('checked'):
@@ -1177,5 +1276,11 @@ def format_slash_output(subcmd: str, payload: dict[str, Any]) -> str:
         tool_s = payload.get('hermes_tool_timeout_seconds', DEFAULT_HERMES_TOOL_TIMEOUT_SECONDS)
         tag = ' (updated — active immediately in Tiiny Gateway and Hermes)' if payload.get('updated') else ''
         return f"Tiiny timeouts: image={img_s}s / hermes_tool={tool_s}s (defaults: 1500s / 1800s){tag}"
+
+    if subcmd == 'default':
+        dm = payload.get('default_model') or 'unset'
+        rem = 'ON' if payload.get('remember_last_chat_model', True) else 'OFF'
+        tag = ' (updated — active immediately for new chats)' if payload.get('updated') else ''
+        return f"Tiiny default chat model: {dm} | auto-remember last chat: {rem}{tag}"
 
     return json.dumps(payload, indent=2, sort_keys=True)

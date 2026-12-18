@@ -243,6 +243,38 @@
         });
     }
 
+    function setDefaultModel(modelId) {
+      if (!modelId) return;
+      setBusy(true);
+      setError(null);
+      postJSON("/default-model", { model_id: modelId })
+        .then(function (res) {
+          setNotice("Default chat model set to " + res.default_model + " — new WebApp & TUI chats will open with this model.");
+          setBusy(false);
+          reload();
+        })
+        .catch(function (err) {
+          setError(String((err && err.message) || err));
+          setBusy(false);
+        });
+    }
+
+    function toggleRememberLastChat(nextVal) {
+      setBusy(true);
+      setError(null);
+      postJSON("/default-model", { remember_last_chat_model: !!nextVal })
+        .then(function (res) {
+          var stateLbl = res.remember_last_chat_model ? "ON (primary chat switches automatically update Default)" : "OFF (Default stays pinned unless changed here)";
+          setNotice("Remember Last Chat Model: " + stateLbl);
+          setBusy(false);
+          reload();
+        })
+        .catch(function (err) {
+          setError(String((err && err.message) || err));
+          setBusy(false);
+        });
+    }
+
     function runSync(applyFlag) {
       setBusy(true);
       setError(null);
@@ -266,6 +298,13 @@
     var gw = (status && status.gateway_health) || {};
     var ch = (status && status.config_health) || {};
     var residencyMode = (status && status.residency_mode) || "multi_fit";
+    var defaultModel = (status && status.default_model) || "";
+    var rememberLastChat = status && status.remember_last_chat_model !== undefined ? !!status.remember_last_chat_model : true;
+    var chatModels = models.filter(function (m) {
+      var r = m.routes || [];
+      return m.installed_ready && r.indexOf("text") !== -1 && r.indexOf("prompt_enhance") === -1;
+    });
+    var hasDefaultInList = chatModels.some(function (m) { return m.model_id === defaultModel; });
 
     return h("div", { className: "space-y-4 p-4 max-w-6xl mx-auto" },
       h("div", { className: "flex items-center justify-between gap-2 flex-wrap" },
@@ -325,6 +364,30 @@
               h("div", { className: "text-xs text-muted-foreground" }, "Config Health"),
               h("div", { className: "font-medium" }, (ch.status || "unchecked") + " (dead=" + (ch.confirmed_dead_count || 0) + ", profiles=" + (status.saved_profiles_count || 0) + ")")
             )
+          ),
+          h("div", { className: "border-t pt-3 flex flex-wrap items-end gap-3" },
+            h("div", { className: "min-w-[260px] flex-1 max-w-md" },
+              h(Label, { className: "text-xs" }, "Default Chat Model (new chats)"),
+              h("select", {
+                className: "w-full mt-1 rounded-md border bg-background px-2.5 py-1.5 text-sm font-mono",
+                disabled: busy || chatModels.length === 0,
+                value: defaultModel,
+                onChange: function (e) { setDefaultModel(e.target.value); },
+              },
+                !defaultModel && h("option", { value: "" }, "(Select default chat model)"),
+                defaultModel && !hasDefaultInList && h("option", { value: defaultModel }, defaultModel + " (not installed)"),
+                chatModels.map(function (cm) {
+                  return h("option", { key: cm.model_id, value: cm.model_id }, cm.model_id + (cm.resident ? " [RUNNING]" : ""));
+                })
+              )
+            ),
+            h(Button, {
+              size: "sm",
+              variant: rememberLastChat ? "default" : "outline",
+              disabled: busy,
+              onClick: function () { toggleRememberLastChat(!rememberLastChat); },
+            }, rememberLastChat ? "Remember Last Chat: ON" : "Remember Last Chat: OFF"),
+            h("span", { className: "text-xs text-muted-foreground" }, "Applies immediately. When ON, switching models in any primary chat updates Default automatically (subagents ignored; auto-heals if deleted).")
           ),
           h("div", { className: "border-t pt-3 flex flex-wrap items-end gap-3" },
             h("div", { className: "w-44" },
@@ -402,7 +465,10 @@
       h("div", { className: "space-y-3" },
         filtered.map(function (m) {
           var isEditing = editing === m.model_id;
-          var isChat = (m.routes || []).indexOf("text") !== -1;
+          var routesArr = m.routes || [];
+          var isChat = routesArr.indexOf("text") !== -1;
+          var isPrimaryChat = isChat && routesArr.indexOf("prompt_enhance") === -1;
+          var isDefault = isPrimaryChat && defaultModel && m.model_id === defaultModel;
           var ctxStr = m.declared_input_limit ? Math.round(m.declared_input_limit / 1024) + "K" : "-";
           var npuStr = m.npu_usage !== null && m.npu_usage !== undefined ? m.npu_usage + "% NPU" : "-";
           return h(Card, { key: m.model_id },
@@ -411,17 +477,19 @@
                 h("div", { className: "space-y-1" },
                   h("div", { className: "font-mono text-sm font-semibold flex items-center gap-2 flex-wrap" },
                     m.model_id,
+                    isDefault && h(Badge, { variant: "default" }, "DEFAULT"),
                     m.resident && h(Badge, { variant: "default" }, "RUNNING"),
                     !m.resident && h(Badge, { variant: "secondary" }, m.status),
                     m.profile && h(Badge, { variant: "outline" }, "Custom Profile")
                   ),
                   h("div", { className: "text-xs text-muted-foreground" },
-                    npuStr + " · Context: " + ctxStr + " · Routes: " + ((m.routes || []).join(", ") || "none") +
+                    npuStr + " · Context: " + ctxStr + " · Routes: " + (routesArr.join(", ") || "none") +
                     (m.thinking_modes && m.thinking_modes.length ? " · Thinking: " + m.thinking_modes.join(", ") : "")
                   ),
                   m.profile && h("div", { className: "text-xs font-mono bg-muted/40 rounded px-2 py-1 mt-1" }, JSON.stringify(m.profile))
                 ),
-                isChat && h("div", { className: "flex gap-2" },
+                isChat && h("div", { className: "flex gap-2 flex-wrap" },
+                  isPrimaryChat && !isDefault && m.installed_ready && h(Button, { size: "sm", variant: "outline", disabled: busy, onClick: function () { setDefaultModel(m.model_id); } }, "Set as Default"),
                   m.recommended_preset && h(Button, { size: "sm", variant: "outline", disabled: busy, onClick: function () { applyPreset(m.model_id); } }, "Recommended Preset"),
                   h(Button, { size: "sm", variant: isEditing ? "secondary" : "outline", onClick: function () { isEditing ? setEditing(null) : openEditor(m); } }, isEditing ? "Close" : "Configure")
                 )
