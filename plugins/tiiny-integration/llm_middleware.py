@@ -180,9 +180,11 @@ def rewrite_tiiny_request(
         k.lower() == 'x-tiiny-placement-policy' and str(v) == 'no-eviction-v1'
         for k, v in extra_headers.items()
     )
-    if residency_mode == 'single_model' and not has_no_eviction:
-        fn = single_model_fn or enforce_single_model_residency
-        fn(target_model)
+    # Note: Tiiny Portable Gateway enforces `single_model` authoritatively under npu_lock with full
+    # TiinyOS authentication (for parent chats, subagents, enhancers, and image models alike).
+    # Keep explicit `single_model_fn` hook for unit tests / custom callers.
+    if residency_mode == 'single_model' and not has_no_eviction and single_model_fn is not None:
+        single_model_fn(target_model)
 
     reg = registry if registry is not None else _get_cached_registry()
     rec = reg.records.get(target_model) if reg is not None else None

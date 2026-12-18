@@ -240,6 +240,7 @@ class GatewayRuntime:
         self._limits_lock = threading.Lock()
         self._limits_stat: tuple[int, int] | None = None
         self._cached_limits: tuple[float, float] = (self.npu_limit, self.image_npu_limit)
+        self._cached_residency_mode: str = 'multi_fit'
         self.journal = ReceiptJournal(state_dir)
         self.npu_lock = threading.Lock()
         self.state_lock = threading.Lock()
@@ -339,18 +340,19 @@ class GatewayRuntime:
 
         threading.Thread(target=_loop, daemon=True, name='tiiny-model-watcher').start()
 
-    def get_effective_npu_limits(self) -> tuple[float, float]:
-        """Return live `(chat_limit_percent, image_limit_percent)`, auto-reloading from profile store with zero restart."""
+    def get_effective_gateway_settings(self) -> tuple[float, float, str]:
+        """Return live `(chat_limit_percent, image_limit_percent, residency_mode)`, hot-reloading with zero restart."""
         with self._limits_lock:
             try:
                 st = self.profile_path.stat()
                 sig = (st.st_mtime_ns, st.st_size)
                 if sig == self._limits_stat:
-                    return self._cached_limits
+                    return self._cached_limits[0], self._cached_limits[1], self._cached_residency_mode
                 raw = json.loads(self.profile_path.read_text(encoding='utf-8'))
                 gw = raw.get('gateway_settings') if isinstance(raw, dict) else None
                 chat_lim = self.npu_limit
                 img_lim = self.image_npu_limit
+                res_mode = 'multi_fit'
                 if isinstance(gw, dict):
                     c = gw.get('npu_chat_limit_percent')
                     if isinstance(c, (int, float)) and not isinstance(c, bool) and 50.0 <= float(c) <= 100.0:
@@ -358,17 +360,29 @@ class GatewayRuntime:
                     i = gw.get('npu_image_limit_percent')
                     if isinstance(i, (int, float)) and not isinstance(i, bool) and 50.0 <= float(i) <= 100.0:
                         img_lim = round(float(i), 1)
+                    rm = str(gw.get('residency_mode') or '').strip().lower()
+                    if rm in ('multi_fit', 'single_model'):
+                        res_mode = rm
                 if (chat_lim, img_lim) != self._cached_limits:
                     LOG.info('Applied live NPU limits: chat=%.1f%% image=%.1f%%', chat_lim, img_lim)
+                if res_mode != self._cached_residency_mode:
+                    LOG.info('Applied live NPU residency mode: %s', res_mode)
                 self._cached_limits = (chat_lim, img_lim)
+                self._cached_residency_mode = res_mode
                 self._limits_stat = sig
-                return self._cached_limits
+                return chat_lim, img_lim, res_mode
             except FileNotFoundError:
                 self._limits_stat = None
                 self._cached_limits = (self.npu_limit, self.image_npu_limit)
-                return self._cached_limits
+                self._cached_residency_mode = 'multi_fit'
+                return self.npu_limit, self.image_npu_limit, 'multi_fit'
             except Exception:
-                return self._cached_limits
+                return self._cached_limits[0], self._cached_limits[1], self._cached_residency_mode
+
+    def get_effective_npu_limits(self) -> tuple[float, float]:
+        """Return live `(chat_limit_percent, image_limit_percent)`, auto-reloading from profile store with zero restart."""
+        chat_lim, img_lim, _ = self.get_effective_gateway_settings()
+        return chat_lim, img_lim
 
     def _find_tiiny_cli(self) -> str | None:
         found = shutil.which('tiiny')
@@ -417,12 +431,13 @@ class GatewayRuntime:
         return any(hmac.compare_digest(token, k) for k in self.client_keys)
 
     def health_dict(self) -> dict[str, Any]:
-        chat_lim, img_lim = self.get_effective_npu_limits()
+        chat_lim, img_lim, res_mode = self.get_effective_gateway_settings()
         with self.state_lock:
             return {
                 'ok': True,
                 'version': VERSION,
                 'portable_version': PORTABLE_TAG,
+                'residency_mode': res_mode,
                 'phase': self.phase,
                 'active': self.active,
                 'queued': self.queued,
@@ -600,8 +615,9 @@ class GatewayRuntime:
         target_model: str,
         target_npu: float,
         budget_limit: float,
+        residency_mode: str = 'multi_fit',
     ) -> list[str]:
-        """Select minimal LRU idle resident models to evict so (remaining_npu + target_npu) <= budget_limit."""
+        """Select resident models to evict: ALL others in single_model mode, or minimal LRU in multi_fit."""
         entries: list[tuple[float, float, str]] = []
         total_used = 0.0
         for row in running_rows:
@@ -615,6 +631,10 @@ class GatewayRuntime:
             total_used += npu_val
             last_ts = float(row.get('last_inference_time') or 0.0)
             entries.append((last_ts, -npu_val, mid))
+
+        if residency_mode == 'single_model':
+            entries.sort()
+            return [mid for _, _, mid in entries]
 
         if (total_used + target_npu) <= budget_limit:
             return []
@@ -630,6 +650,17 @@ class GatewayRuntime:
                 break
         return victims
 
+    def _evict_models_sync(self, victims: list[str], *, wait_s: float = 20.0) -> None:
+        if not victims:
+            return
+        for v in victims:
+            self.stop_model_quiet(v, wait_s=0.0)
+        evict_deadline = time.monotonic() + float(wait_s)
+        while time.monotonic() < evict_deadline:
+            if not (self._running_model_ids() & set(victims)):
+                break
+            time.sleep(0.4)
+
     def ensure_model_loaded(
         self,
         model_id: str,
@@ -637,14 +668,16 @@ class GatewayRuntime:
         is_image: bool = False,
         no_eviction: bool = False,
     ) -> tuple[bool, bool, int, str]:
-        """Ensure an installed Tiiny model is loaded on NPU while strictly enforcing 95% (85% heavy image) ceiling.
+        """Ensure an installed Tiiny model is loaded on NPU while enforcing residency_mode and NPU ceilings.
 
         Returns `(ok, launched_by_us, error_http_status, error_message)`.
         """
         if not model_id or model_id == 'default':
             return True, False, 200, ''
 
-        # Fast path: already running in NPU (0 extra load overhead)
+        chat_lim, img_lim, residency_mode = self.get_effective_gateway_settings()
+
+        # Fast path: already running in NPU (still evict other models if single_model mode is active!)
         running_rows = self._running_instances()
         running_ids = {
             (r.get('model_id') or r.get('id'))
@@ -652,6 +685,15 @@ class GatewayRuntime:
             if isinstance(r.get('model_id') or r.get('id'), str)
         }
         if model_id in running_ids:
+            if residency_mode == 'single_model' and not no_eviction:
+                others = sorted(m for m in running_ids if m != model_id)
+                if others:
+                    LOG.info(
+                        'Evicting other resident model(s) %s (single_model mode) while keeping %s active...',
+                        others,
+                        model_id,
+                    )
+                    self._evict_models_sync(others, wait_s=20.0)
             return True, False, 200, ''
 
         # Check whether the model is actually installed on this Tiiny device and collect NPU footprints
@@ -676,17 +718,17 @@ class GatewayRuntime:
             return False, False, 409, f'Model "{model_id}" is not ready (status={st}).'
 
         target_npu = float(npu_by_id.get(model_id, 0.0))
-        chat_lim, img_lim = self.get_effective_npu_limits()
         # Use live user-configurable NPU ceilings (defaults: 95% chat, 85% image for VAE/activation headroom)
         budget_limit = img_lim if is_image else chat_lim
 
-        # 1. Enforce our strict Gateway NPU ceiling (95% chat / 85% heavy image), even when TiinyOS allows up to 100%!
+        # 1. Enforce residency_mode (`single_model` evicts ALL others) and strict Gateway NPU ceilings
         victims = self._select_npu_eviction_victims(
             running_rows=running_rows,
             npu_by_id=npu_by_id,
             target_model=model_id,
             target_npu=target_npu,
             budget_limit=budget_limit,
+            residency_mode=residency_mode,
         )
 
         # 2. Also union with TiinyOS's own unload_candidate recommendation if any
@@ -699,15 +741,12 @@ class GatewayRuntime:
 
         if victims:
             if no_eviction:
-                return False, False, 409, f'Model "{model_id}" requires evicting {victims} (limit {budget_limit}%), blocked by no-eviction-v1.'
-            LOG.info('Evicting resident model(s) %s to stay within %.1f%% NPU ceiling for %s (%.1f%%)...', victims, budget_limit, model_id, target_npu)
-            for v in victims:
-                self.stop_model_quiet(v, wait_s=0.0)
-            evict_deadline = time.monotonic() + 20.0
-            while time.monotonic() < evict_deadline:
-                if not (self._running_model_ids() & set(victims)):
-                    break
-                time.sleep(0.4)
+                return False, False, 409, f'Model "{model_id}" requires evicting {victims} (mode={residency_mode}, limit {budget_limit}%), blocked by no-eviction-v1.'
+            if residency_mode == 'single_model':
+                LOG.info('Evicting resident model(s) %s (single_model mode) for %s (%.1f%%)...', victims, model_id, target_npu)
+            else:
+                LOG.info('Evicting resident model(s) %s to stay within %.1f%% NPU ceiling for %s (%.1f%%)...', victims, budget_limit, model_id, target_npu)
+            self._evict_models_sync(victims, wait_s=20.0)
 
         LOG.info('Loading installed Tiiny model into NPU: %s (%.1f%%, ceiling %.1f%%)...', model_id, target_npu, budget_limit)
         lcode, lresp = self.upstream_json(f'/api/v1/models/{enc}/launch', payload={'model_id': model_id}, timeout_s=180.0)

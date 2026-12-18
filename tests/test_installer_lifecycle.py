@@ -1505,6 +1505,58 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertTrue(gen_url.endswith('/v1/images/generations'))
         self.assertTrue(gen_payload['image'].startswith('data:image/png;base64,'))
 
+        # Case J: Gateway authoritative `single_model` residency enforcement (both cold-load and fast-path!)
+        sm_prof = self.tmp / 'single-model-profiles.json'
+        sm_prof.write_text(
+            json.dumps({'schema': 1, 'gateway_settings': {'residency_mode': 'multi_fit', 'npu_chat_limit_percent': 95.0, 'npu_image_limit_percent': 85.0}, 'models': {}}),
+            encoding='utf-8',
+        )
+        rt_sm = pgw.GatewayRuntime(
+            device_url='http://127.0.0.1:9',
+            api_key='k',
+            client_keys=set(),
+            state_dir=self.tmp / 'gw-sm-state',
+            profile_path=sm_prof,
+        )
+        self.assertEqual(rt_sm.health_dict()['residency_mode'], 'multi_fit')
+        running_1 = [{'model_id': 'Qwen/Qwen3.6-35B-A3B-Turbo', 'npu_usage': 49.0, 'last_inference_time': 100.0}]
+        npu_map = {'Qwen/Qwen3.6-35B-A3B-Turbo': 49.0, 'Qwen/Qwen3.5-9B-Turbo': 24.0}
+        # In multi_fit, 49% + 24% = 73% <= 95% -> keep both resident
+        self.assertEqual(
+            rt_sm._select_npu_eviction_victims(
+                running_rows=running_1, npu_by_id=npu_map,
+                target_model='Qwen/Qwen3.5-9B-Turbo', target_npu=24.0, budget_limit=95.0, residency_mode='multi_fit',
+            ),
+            [],
+        )
+        # Switch to single_model via profiles file -> hot-reloads immediately without restart!
+        sm_prof.write_text(
+            json.dumps({'schema': 1, 'gateway_settings': {'residency_mode': 'single_model', 'npu_chat_limit_percent': 95.0, 'npu_image_limit_percent': 85.0}, 'models': {}}),
+            encoding='utf-8',
+        )
+        self.assertEqual(rt_sm.health_dict()['residency_mode'], 'single_model')
+        # In single_model, even 49% + 24% <= 95% MUST evict Qwen3.6 so only 1 model sits on NPU
+        self.assertEqual(
+            rt_sm._select_npu_eviction_victims(
+                running_rows=running_1, npu_by_id=npu_map,
+                target_model='Qwen/Qwen3.5-9B-Turbo', target_npu=24.0, budget_limit=95.0, residency_mode='single_model',
+            ),
+            ['Qwen/Qwen3.6-35B-A3B-Turbo'],
+        )
+        # Fast-path when 2 models were ALREADY resident before switching to single_model: evicts the other one!
+        evicted_fast: list[list[str]] = []
+        running_2 = [
+            {'model_id': 'Qwen/Qwen3.6-35B-A3B-Turbo', 'npu_usage': 49.0},
+            {'model_id': 'Qwen/Qwen3.5-9B-Turbo', 'npu_usage': 24.0},
+        ]
+        with mock.patch.object(rt_sm, '_running_instances', return_value=running_2), \
+             mock.patch.object(rt_sm, '_evict_models_sync', side_effect=lambda v, **_kw: evicted_fast.append(list(v))):
+            ok_ld, launched, code, _msg = rt_sm.ensure_model_loaded('Qwen/Qwen3.6-35B-A3B-Turbo')
+        self.assertTrue(ok_ld)
+        self.assertFalse(launched)
+        self.assertEqual(code, 200)
+        self.assertEqual(evicted_fast, [['Qwen/Qwen3.5-9B-Turbo']])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
