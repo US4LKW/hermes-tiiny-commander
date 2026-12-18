@@ -27,8 +27,10 @@ import logging
 import os
 from pathlib import Path
 import secrets
+import select
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -55,6 +57,22 @@ LOG = logging.getLogger('tiiny-gateway')
 def _sha256_json(obj: Any) -> str:
     raw = json.dumps(obj, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('utf-8')
     return hashlib.sha256(raw).hexdigest()
+
+
+def _client_disconnected(sock: Any) -> bool:
+    """Non-blocking check whether a connected HTTP client socket has been closed (user hit Stop/Cancel)."""
+    if sock is None:
+        return False
+    try:
+        readable, _, errored = select.select([sock], [], [sock], 0.0)
+        if errored:
+            return True
+        if readable:
+            data = sock.recv(1, socket.MSG_PEEK)
+            return data == b''
+        return False
+    except OSError:
+        return True
 
 
 class ReceiptJournal:
@@ -445,6 +463,89 @@ class GatewayRuntime:
             except Exception:
                 body = {'error': {'message': raw.decode('utf-8', errors='replace')}}
             return exc.code, body
+
+    def upstream_json_cancellable(
+        self,
+        path: str,
+        *,
+        payload: dict[str, Any],
+        timeout_s: float = 240.0,
+        client_sock: Any = None,
+        model_id: str = '',
+        _retried_unlock: bool = False,
+    ) -> tuple[int, Any, bool]:
+        """POST JSON upstream while polling `client_sock` for disconnects so cancelled chats free NPU immediately.
+
+        Returns `(http_status, body_obj, aborted_or_timed_out)`.
+        """
+        u = urllib.parse.urlsplit(self.device_url)
+        conn_cls = http.client.HTTPSConnection if u.scheme == 'https' else http.client.HTTPConnection
+        conn = conn_cls(u.hostname, u.port or (443 if u.scheme == 'https' else 80), timeout=timeout_s)
+        raw_req = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        hdrs = {'Content-Type': 'application/json', 'Accept': 'application/json'}
+        if self.api_key:
+            hdrs['Authorization'] = f'Bearer {self.api_key}'
+
+        done = threading.Event()
+        result: dict[str, Any] = {}
+
+        def _worker() -> None:
+            try:
+                conn.request('POST', path, body=raw_req, headers=hdrs)
+                resp = conn.getresponse()
+                raw = resp.read(MAX_REQ_BYTES + 1)
+                try:
+                    parsed = json.loads(raw.decode('utf-8', errors='replace')) if raw else {}
+                except Exception:
+                    parsed = {'error': {'message': raw.decode('utf-8', errors='replace')[:500]}}
+                result['status'] = resp.status
+                result['body'] = parsed
+            except Exception as exc:
+                result['exc'] = exc
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                done.set()
+
+        t = threading.Thread(target=_worker, daemon=True, name='tiiny-upstream-req')
+        t.start()
+
+        deadline = time.monotonic() + float(timeout_s)
+        while not done.wait(0.4):
+            if _client_disconnected(client_sock):
+                LOG.warning('Client disconnected during %s (%s); aborting upstream request to free NPU!', path, model_id or '?')
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                return 499, {'error': {'message': 'Client cancelled request'}}, True
+            if time.monotonic() >= deadline:
+                LOG.warning('Upstream %s (%s) timed out after %.0fs; aborting to free NPU!', path, model_id or '?', timeout_s)
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                return 504, {'error': {'message': f'Upstream Tiiny request timed out after {int(timeout_s)}s'}}, True
+
+        if 'exc' in result:
+            exc = result['exc']
+            if isinstance(exc, TimeoutError):
+                return 504, {'error': {'message': f'Upstream Tiiny request timed out after {int(timeout_s)}s'}}, True
+            raise exc
+        status = int(result.get('status') or 502)
+        body = result.get('body')
+        if status == 502 and not _retried_unlock and self.maybe_unlock_device_on_502():
+            return self.upstream_json_cancellable(
+                path,
+                payload=payload,
+                timeout_s=timeout_s,
+                client_sock=client_sock,
+                model_id=model_id,
+                _retried_unlock=True,
+            )
+        return status, body, False
 
     def _running_instances(self) -> list[dict[str, Any]]:
         code, resp = self.upstream_json('/api/v1/models/running', timeout_s=10.0)
@@ -959,6 +1060,7 @@ def make_handler(rt: GatewayRuntime) -> type[BaseHTTPRequestHandler]:
                     launched_by_us = False
                     ephemeral_media = rt.is_ephemeral_media_model(model_id, path)
                     ephemeral_released = False
+                    aborted_upstream = False
                     try:
                         no_evict = self.headers.get('X-Tiiny-Placement-Policy', '').strip() == 'no-eviction-v1'
                         ok_load, launched_by_us, err_code, err_msg = rt.ensure_model_loaded(
@@ -977,9 +1079,17 @@ def make_handler(rt: GatewayRuntime) -> type[BaseHTTPRequestHandler]:
                             if track_receipt:
                                 rt.journal.settle(op_token, status='settled', http_status=200)
                         else:
-                            code, resp_obj = rt.upstream_json(path, payload=body, timeout_s=600.0)
+                            req_timeout = 240.0 if path == '/v1/images/generations' else 300.0
+                            code, resp_obj, aborted_upstream = rt.upstream_json_cancellable(
+                                path,
+                                payload=body,
+                                timeout_s=req_timeout,
+                                client_sock=self.connection,
+                                model_id=model_id,
+                            )
                             if (
-                                path == '/v1/images/generations'
+                                not aborted_upstream
+                                and path == '/v1/images/generations'
                                 and launched_by_us
                                 and code in (500, 502, 503)
                             ):
@@ -989,17 +1099,28 @@ def make_handler(rt: GatewayRuntime) -> type[BaseHTTPRequestHandler]:
                                     code,
                                 )
                                 time.sleep(2.5)
-                                code, resp_obj = rt.upstream_json(path, payload=body, timeout_s=600.0)
+                                code, resp_obj, aborted_upstream = rt.upstream_json_cancellable(
+                                    path,
+                                    payload=body,
+                                    timeout_s=req_timeout,
+                                    client_sock=self.connection,
+                                    model_id=model_id,
+                                )
                             # Release ephemeral image / prompt-enhancer models BEFORE returning HTTP 200
-                            # so NPU headroom is already freed when the caller immediately continues.
-                            if ephemeral_media and launched_by_us:
+                            # (or force-stop them immediately if the client cancelled or upstream timed out!)
+                            if ephemeral_media and (launched_by_us or aborted_upstream):
                                 rt.stop_model_quiet(model_id, wait_s=12.0)
                                 ephemeral_released = True
                             if track_receipt:
-                                rt.journal.settle(op_token, status='settled', http_status=code)
-                            self._send_json(code, resp_obj)
+                                rt.journal.settle(
+                                    op_token,
+                                    status=('cancelled' if aborted_upstream else 'settled'),
+                                    http_status=code,
+                                )
+                            if code != 499:
+                                self._send_json(code, resp_obj)
                     finally:
-                        if ephemeral_media and launched_by_us and not ephemeral_released:
+                        if ephemeral_media and (launched_by_us or aborted_upstream) and not ephemeral_released:
                             rt.stop_model_quiet(model_id, wait_s=10.0)
                         with rt.state_lock:
                             rt.active = False

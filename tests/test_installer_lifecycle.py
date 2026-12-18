@@ -1107,10 +1107,20 @@ class UniversalInstallerTests(unittest.TestCase):
         ps_mod = importlib.import_module(f'{svc.__package__}.prompt_section')
         fake_st = {'ok': True, 'gateway_health': {'version': '0.8.4', 'phase': 'idle', 'npu_limit_percent': 95, 'resident_allocated_percent': 24, 'available_headroom_percent': 71}, 'resident_models': ['m/0'], 'residency_mode': 'multi_fit'}
         fake_ml = {'ok': True, 'models': [{'model_id': f'org/Very-Long-Model-Name-{i:02d}-Turbo', 'routes': ['text'], 'npu_usage': 25, 'declared_input_limit': 131072, 'thinking_modes': ['off', 'on'], 'resident': False} for i in range(40)]}
-        rendered = ps_mod.build_tiiny_prompt_section(status_fn=lambda: fake_st, models_fn=lambda: fake_ml, docker_ready=True, max_chars=2800)
+        rendered = ps_mod.build_tiiny_prompt_section(status_fn=lambda: fake_st, models_fn=lambda: fake_ml, docker_ready=True)
+        self.assertLessEqual(len(rendered), 3150)  # Strictly under Hermes core's 3200-char hard skip limit!
         self.assertIn('ALWAYS pass `--rm`', rendered)
         self.assertIn('4. For images, prefer `tiiny_image_generate`', rendered)
-        self.assertIn('exact parameters and purpose.', rendered)
+        self.assertIn('MEDIA:<path>', rendered)
+        # Client-disconnect detector cleanly detects peer close so cancelled chats immediately free NPU
+        import socket as _sock
+        s1, s2 = _sock.socketpair()
+        try:
+            self.assertFalse(pgw._client_disconnected(s1))
+            s2.close()
+            self.assertTrue(pgw._client_disconnected(s1))
+        finally:
+            s1.close()
 
         # Case G: Dynamic per-model Thinking/Effort/Vision capability sync into config.yaml + middleware guards
         cs_mod = importlib.import_module(f'{svc.__package__}.core.config_sync')

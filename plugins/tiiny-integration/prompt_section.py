@@ -62,9 +62,9 @@ def build_tiiny_prompt_section(
     status_fn: Any = None,
     models_fn: Any = None,
     docker_ready: bool | None = None,
-    max_chars: int = 4800,
+    max_chars: int = 3100,
 ) -> str:
-    """Build live dynamic Markdown summary for Hermes's system prompt (never raises)."""
+    """Build compact live Markdown summary strictly <= 3100 chars (Hermes core hard cap is 3200)."""
     try:
         st = (status_fn or get_tiiny_status)()
         ml = (models_fn or list_tiiny_models)()
@@ -102,51 +102,45 @@ def build_tiiny_prompt_section(
     ]
 
     if chat_models:
-        lines.append('- Installed chat models (dynamic; call `tiiny_model_info` to learn any model\'s full capabilities):')
+        lines.append('- Chat models (use `tiiny_model_info` for full details):')
         for m in chat_models:
             mid = m.get('model_id', '')
             npu = m.get('npu_usage')
             npu_s = f'{int(npu)}%' if isinstance(npu, (int, float)) else '?'
             ctx = m.get('declared_input_limit')
             ctx_s = f'{round(ctx / 1024)}K' if isinstance(ctx, int) and ctx > 0 else '?'
-            th = ','.join(m.get('thinking_modes') or []) or 'default'
             hint = _infer_role_hint(mid, npu, m.get('routes') or [], bool(m.get('resident')))
-            prof = ' [custom-profile]' if m.get('profile') else ''
-            lines.append(f'  * `{mid}` ({npu_s} NPU, {ctx_s}, thinking: {th}; {hint}){prof}')
+            prof = ' [prof]' if m.get('profile') else ''
+            lines.append(f'  * `{mid}` ({npu_s},{ctx_s}; {hint}){prof}')
 
     if img_models:
         img_str = ', '.join(
             f'`{m["model_id"]}` ({int(m["npu_usage"])}%)' if isinstance(m.get('npu_usage'), (int, float)) else f'`{m["model_id"]}`'
             for m in img_models
         )
-        lines.append(f'- Installed image models (use `tiiny_image_generate` to pick model & enhancer): {img_str}.')
+        lines.append(f'- Image models (`tiiny_image_generate`): {img_str}.')
     if pe_models:
         pe_str = ', '.join(f'`{m["model_id"]}`' for m in pe_models)
-        lines.append(f'- Installed prompt enhancers (`tiiny_image_generate` `enhance=true/auto`): {pe_str}.')
+        lines.append(f'- Prompt enhancers (`enhance=auto|true`): {pe_str}.')
     if other_models:
-        oth_str = ', '.join(
-            f'`{m["model_id"]}` ({m.get("model_type") or "specialized"})' for m in other_models[:8]
-        )
-        lines.append(f'- Other specialized models installed (inspect via `tiiny_model_info`): {oth_str}.')
+        oth_str = ', '.join(f'`{m["model_id"]}`' for m in other_models[:6])
+        more = f' (+{len(other_models) - 6} more)' if len(other_models) > 6 else ''
+        lines.append(f'- Other specialized (`tiiny_model_info`): {oth_str}{more}.')
 
     sandbox_ok = is_docker_sandbox_ready() if docker_ready is None else bool(docker_ready)
     sandbox_rule = (
-        '  3. Code Sandbox: `terminal` runs locally on this host, AND Isolated Docker sandbox is AVAILABLE '
-        '(`docker` daemon accessible). When testing untrusted or generated code safely, run it inside an '
-        'isolated container (`docker run --rm --network none -v <dir>:/work -w /work python:3.12-slim ...`), '
-        'ALWAYS pass `--rm` so exited containers are never left behind, and verify tests independently before claiming success.'
+        '  3. Code Sandbox: Isolated Docker sandbox is AVAILABLE. For untrusted/generated code tests, run inside '
+        '`docker run --rm --network none -v <dir>:/work -w /work python:3.12-slim ...` (ALWAYS pass `--rm`).'
         if sandbox_ok
-        else '  3. Code Sandbox: Docker sandbox is NOT installed or not accessible on this host. '
-        'Do NOT assume or claim Docker container sandboxing is available; use standard local tools only '
-        'and confirm with the user before executing untrusted scripts.'
+        else '  3. Code Sandbox: Docker sandbox is NOT installed or accessible on this host. Do NOT assume or claim Docker container sandboxing is available; confirm before running untrusted scripts locally.'
     )
 
     rules_block = '\n'.join([
         '- Orchestration & Safety Rules:',
-        '  1. Respect the user\'s explicit model/Thinking choice; never silently substitute it. If a user asks for a task without specifying a model (e.g. image creation, deep coding, quick summary), inspect installed models via `tiiny_models` / `tiiny_model_info` and choose the best fit.',
-        '  2. Single NPU hardware: serialize heavy delegations (`delegate_task` with `option`: `fast`, `general`, `coding`, `deep_coding`, `uncensored`) — avoid launching multiple heavy models simultaneously. If a task stalls, escalate cleanly to a stronger specialist and return verified results.',
+        '  1. Respect explicit user model/Thinking choices; if unspecified, pick best installed fit via `tiiny_models`/`tiiny_model_info`.',
+        '  2. Single NPU: serialize heavy `delegate_task` roles (`fast`, `general`, `coding`, `deep_coding`, `uncensored`).',
         sandbox_rule,
-        '  4. For images, prefer `tiiny_image_generate` when selecting a specific model or deciding whether to run a prompt enhancer (`PE-T2I` / `PE-I2I`), and ALWAYS include the returned `MEDIA:<path>` on its own standalone line in your final reply so the chat displays the image inline. Use `tiiny_model_info` whenever a new/unfamiliar model appears so you understand its exact parameters and purpose.',
+        '  4. For images, prefer `tiiny_image_generate` (supports model & `PE-T2I`/`PE-I2I` choice) and ALWAYS include the returned `MEDIA:<path>` on its own standalone line in your final reply so chat renders the image inline.',
     ])
 
     inventory_block = '\n'.join(lines)
@@ -154,10 +148,11 @@ def build_tiiny_prompt_section(
     if len(full_text) <= max_chars:
         return full_text
 
-    # Never truncate Orchestration & Safety Rules: trim only the verbose inventory list if many models are installed
-    budget_inv = max(256, max_chars - len(rules_block) - 48)
-    trimmed_inv = inventory_block[:budget_inv].rstrip() + '\n  ... (use `tiiny_models` for full list)'
-    return trimmed_inv + '\n' + rules_block
+    # Never exceed Hermes core's 3200-char limit and never truncate Rules 1-4
+    suffix = '\n  ... (call `tiiny_models` for full list)'
+    budget_inv = max(180, max_chars - len(rules_block) - len(suffix) - 2)
+    trimmed_inv = inventory_block[:budget_inv].rstrip() + suffix
+    return (trimmed_inv + '\n' + rules_block)[:max_chars]
 
 
 def render_tiiny_prompt_section(_context: Any = None) -> str:
