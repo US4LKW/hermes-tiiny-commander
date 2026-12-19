@@ -726,9 +726,10 @@ def install_plugins_atomic(release_root: Path, binary: str, log: LogFn) -> dict[
             log((vout + '\n' + verr).strip())
             raise RuntimeError(f'Plugin `{label}` failed `hermes plugins validate`.')
 
-    # Publish native WebApp/Desktop plugin UI (`desktop/plugin.js`) into ~/.hermes/desktop-plugins/tiiny-integration/
-    # (without `.hermes-package.json` marker so Hermes WebApp & Desktop activate Tiiny Lab immediately on first load).
-    desktop_src = release_root / 'plugins/tiiny-integration/desktop/plugin.js'
+    # Publish native WebApp/Desktop plugin UI into ~/.hermes/desktop-plugins/tiiny-integration/plugin.js
+    # as a standalone desktop plugin (NO `.hermes-package.json` marker so Hermes WebApp & Desktop honor
+    # `defaultEnabled: true` and activate Tiiny Lab automatically on first load without manual opt-in).
+    desktop_src = release_root / 'webapp_plugin/tiiny-integration/plugin.js'
     if desktop_src.is_file():
         dp_dir = hermes_home() / 'desktop-plugins/tiiny-integration'
         dp_dir.mkdir(parents=True, exist_ok=True)
@@ -737,7 +738,7 @@ def install_plugins_atomic(release_root: Path, binary: str, log: LogFn) -> dict[
         shutil.copy2(desktop_src, tmp_js)
         os.replace(tmp_js, dp_dir / 'plugin.js')
         results['desktop_plugin'] = {'path': str(dp_dir / 'plugin.js'), 'installed': True}
-        log(f'Installed native WebApp/Desktop UI plugin -> {dp_dir / "plugin.js"}')
+        log(f'Installed auto-enabled native WebApp/Desktop UI plugin -> {dp_dir / "plugin.js"}')
 
     # Ensure official `advanced-delegation` plugin is installed so role-based model_map delegation works out of the box
     adv_dir = plugins_dir / 'advanced-delegation'

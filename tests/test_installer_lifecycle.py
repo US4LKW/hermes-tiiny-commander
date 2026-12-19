@@ -1834,8 +1834,9 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertIn('Remember Last Chat', dash_js2)
 
     def test_18_v2_native_webapp_desktop_plugin_and_dashboard_retirement(self) -> None:
-        # 1. Native WebApp/Desktop plugin.js exists, uses only official @hermes/plugin-sdk + React, zero forbidden APIs
-        dp_src = (RELEASE_ROOT / 'plugins' / 'tiiny-integration' / 'desktop' / 'plugin.js').read_text(encoding='utf-8')
+        # 1. Native WebApp/Desktop plugin.js lives in standalone webapp_plugin/ (never triggers opt-in marker!)
+        dp_src = (RELEASE_ROOT / 'webapp_plugin' / 'tiiny-integration' / 'plugin.js').read_text(encoding='utf-8')
+        self.assertFalse((RELEASE_ROOT / 'plugins' / 'tiiny-integration' / 'desktop').exists())
         for token in (
             "from '@hermes/plugin-sdk'",
             "from 'react'",
@@ -1876,7 +1877,7 @@ class UniversalInstallerTests(unittest.TestCase):
         readme = (RELEASE_ROOT / 'README.md').read_text(encoding='utf-8')
         self.assertIn('v2.0.0', readme)
         self.assertIn('releases/download/v1.0.0/hermes-tiiny-commander-v1.0.0.tar.gz', readme)
-        self.assertIn('desktop/plugin.js', readme)
+        self.assertIn('desktop-plugins/tiiny-integration/plugin.js', readme)
 
 
 if __name__ == '__main__':
