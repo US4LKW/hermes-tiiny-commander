@@ -213,7 +213,7 @@ class UniversalInstallerTests(unittest.TestCase):
         # Reference card MUST include WebApp URL, Tiiny Lab URL, and `hermes update` warning!
         card_txt = res['reference_card']['text']
         self.assertIn(':9120', card_txt)
-        self.assertIn(':9119/tiiny', card_txt)
+        self.assertIn(':9120/tiiny', card_txt)
         self.assertIn('hermes update', card_txt)
         self.assertIn('Do NOT click "Try again"', card_txt)
 
@@ -770,7 +770,7 @@ class UniversalInstallerTests(unittest.TestCase):
         card_local = engine.build_reference_card(linger_enabled=True, docker_info={'status': 'ready'}, web_access_mode='local_no_password')
         self.assertTrue(card_local['local_only'])
         self.assertEqual(card_local['webapp']['hostname_url'], 'http://127.0.0.1:9120')
-        self.assertEqual(card_local['tiiny_lab']['hostname_url'], 'http://127.0.0.1:9119/tiiny')
+        self.assertEqual(card_local['tiiny_lab']['hostname_url'], 'http://127.0.0.1:9120/tiiny')
         self.assertIn('ssh -L 9120:127.0.0.1:9120', card_local['text'])
 
         card_lan = engine.build_reference_card(linger_enabled=True, docker_info={'status': 'ready'}, web_access_mode='lan_with_password')
@@ -1832,6 +1832,51 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertIn('Default Chat Model', dash_js2)
         self.assertIn('Set as Default', dash_js2)
         self.assertIn('Remember Last Chat', dash_js2)
+
+    def test_18_v2_native_webapp_desktop_plugin_and_dashboard_retirement(self) -> None:
+        # 1. Native WebApp/Desktop plugin.js exists, uses only official @hermes/plugin-sdk + React, zero forbidden APIs
+        dp_src = (RELEASE_ROOT / 'plugins' / 'tiiny-integration' / 'desktop' / 'plugin.js').read_text(encoding='utf-8')
+        for token in (
+            "from '@hermes/plugin-sdk'",
+            "from 'react'",
+            "from 'react/jsx-runtime'",
+            'ROUTES_AREA',
+            'SIDEBAR_NAV_AREA',
+            'STATUSBAR_AREAS',
+            'PALETTE_AREA',
+            'Switch',
+            'Default Chat Model',
+            'Set as Default',
+            'Remember Last Chat',
+            '/default-model',
+            '/limits',
+            '/timeouts',
+            'defaultEnabled: true',
+        ):
+            self.assertIn(token, dp_src)
+        for forbidden in ('eval(', 'new Function(', '<script', 'window.hermesDesktop', '[data-slot', '[data-sidebar'):
+            self.assertNotIn(forbidden, dp_src)
+
+        # 2. _disable_deprecated_dashboard_unit retires leftover v1.0.0 hermes-dashboard.service cleanly
+        fake_home = self.tmp / 'v2-retire-home'
+        unit_dir = fake_home / '.config' / 'systemd' / 'user'
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        old_unit = unit_dir / 'hermes-dashboard.service'
+        old_unit.write_text('[Unit]\nDescription=Hermes Agent Web Dashboard (Tiiny Lab UI)\n[Service]\nExecStart=/bin/hermes dashboard\n', encoding='utf-8')
+        calls: list[list[str]] = []
+        with mock.patch.object(Path, 'home', return_value=fake_home), \
+             mock.patch.object(hermes_mgr, 'service_is_active', return_value=True), \
+             mock.patch.object(hermes_mgr, '_systemctl_user', side_effect=lambda args: (calls.append(list(args)), (0, '', ''))[1]):
+            retired = hermes_mgr._disable_deprecated_dashboard_unit(lambda _m: None)
+        self.assertTrue(retired)
+        self.assertFalse(old_unit.exists())
+        self.assertIn(['disable', '--now', 'hermes-dashboard.service'], calls)
+
+        # 3. README documents v2.0.0 unified WebApp AND frozen legacy v1.0.0 tarball install
+        readme = (RELEASE_ROOT / 'README.md').read_text(encoding='utf-8')
+        self.assertIn('v2.0.0', readme)
+        self.assertIn('releases/download/v1.0.0/hermes-tiiny-commander-v1.0.0.tar.gz', readme)
+        self.assertIn('desktop/plugin.js', readme)
 
 
 if __name__ == '__main__':

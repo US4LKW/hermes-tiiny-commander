@@ -325,7 +325,7 @@ tiiny status   # confirm Connected: True and Activated: True</pre>
   <!-- SCREEN 2.6: Hermes WebApp & Tiiny Lab Access Mode (only when Hermes has no browser auth yet) -->
   <div id="scr-access" class="card hidden">
     <h2>2.6. How Will You Access Hermes WebApp &amp; Tiiny Lab?</h2>
-    <p class="sub" style="margin-bottom:10px">Choose where you plan to open Hermes WebApp (<code>:9120</code>) and Tiiny Lab (<code>:9119/tiiny</code>) in your browser:</p>
+    <p class="sub" style="margin-bottom:10px">Choose where you plan to open Hermes WebApp &amp; native Tiiny Lab (<code>:9120</code>) in your browser:</p>
 
     <label class="access-opt">
       <input type="radio" name="web-access-mode" value="lan_with_password" checked />

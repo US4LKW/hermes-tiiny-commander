@@ -1,13 +1,14 @@
 name: tiiny-integration
 label: Tiiny Pocket Lab Integration
-version: 1.3.0
+version: 2.0.0
 description: >
   Live Tiiny Pocket Lab Gateway integration for Hermes Agent: live model
   registry, active llm_request middleware applying per-model sampling/Thinking
   profiles (temperature, top_p, min_p, top_k, presence_penalty, frequency_penalty,
-  repetition_penalty, max_tokens, seed, Thinking) to every Hermes chat, switchable
-  NPU residency mode (multi_fit vs single_model), safe two-read config.yaml sync,
-  G07 error classification, /tiiny + CLI controls, and native Hermes Dashboard tab.
+  repetition_penalty, max_tokens, seed, Thinking) and auto-remembering last chat
+  model, switchable NPU residency mode (multi_fit vs single_model), live NPU
+  limits and timeouts, safe two-read config.yaml sync, G07 error classification,
+  /tiiny + CLI controls, and native Tiiny Lab UI inside Hermes WebApp & Desktop.
 author: Hermes-Tiiny Integration
 kind: standalone
 requires_hermes: ">=1.0.0"

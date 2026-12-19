@@ -10,9 +10,9 @@ Zero hardcoded models. Zero patches to Hermes core. Survives `hermes update` cle
 
 ---
 
-## Quick Install (Linux)
+## Quick Install (Linux — Latest Release `v2.0.0`)
 
-### One-Line Remote Install
+### One-Line Remote Install (`v2.0.0` — Unified Hermes WebApp & Desktop)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/US4LKW/hermes-tiiny-commander/main/install.sh | bash
 ```
@@ -25,6 +25,20 @@ cd hermes-tiiny-commander
 ```
 
 > At startup, choose between **Console Mode** (`./install.sh --console`) or **Remote-Safe Web Installer Mode** (`./install.sh --web`, which prints both `http://<hostname>.local:8787/?token=...` and `http://<lan-ip>:8787/?token=...` without ever trying to open a browser on a headless server).
+
+### Release History: `v2.0.0` vs Legacy `v1.0.0`
+
+- **Latest (`v2.0.0`, default above — Recommended for Hermes `v1.0.7+`):**
+  - **Native Tiiny Lab inside Hermes WebApp (`:9120`) & Hermes Desktop:** Tiiny Lab is now a first-class native WebApp/Desktop plugin (`desktop/plugin.js`) accessible directly from the WebApp sidebar, Command Palette, live NPU status-bar pill, or `http://<host>:9120/tiiny` — **one single web URL** for everything.
+  - **Retires Deprecated Web Dashboard (`:9119`):** Following Hermes Agent's deprecation of the standalone Web Dashboard, `v2.0.0` no longer installs `hermes-dashboard.service` (and cleanly retires it on upgrade). Only **2 background services** run: `tiiny-gateway.service` and `hermes-gateway.service`.
+  - **What keeps working identically:** Interactive terminal **TUI (`hermes`)**, all CLI commands (`hermes tiiny status|models|default|mode|limits|timeouts|sync|profile`), in-chat `/tiiny ...` commands, `llm_request` middleware, dynamic image generation, and zero-core-patch upgrades.
+  - **Control Panel features:** Top **Default Chat Model** dropdown + per-card **`Set as Default`** button, visual **Remember Last Chat** toggle switch (with two-read auto-heal if a default model is deleted), switchable **Multi-Model Fit / Single-Model Only** NPU mode, live **NPU limits** (`95% / 85%`), live **Image & Hermes Tool timeouts** (`1500s / 1800s`), and per-model sampling/Thinking profiles.
+- **Legacy (`v1.0.0`, frozen — Deprecated Standalone Web Dashboard `:9119/tiiny`):**
+  - Preserved untouched in [Release v1.0.0](https://github.com/US4LKW/hermes-tiiny-commander/releases/tag/v1.0.0) for users who still want the legacy standalone `hermes-dashboard.service` on `:9119/tiiny`:
+  ```bash
+  curl -fsSL https://github.com/US4LKW/hermes-tiiny-commander/releases/download/v1.0.0/hermes-tiiny-commander-v1.0.0.tar.gz | tar -xzf -
+  cd hermes-tiiny-commander-v1.0.0 && ./install.sh
+  ```
 
 ---
 
@@ -44,7 +58,7 @@ Tiiny Commander is a lightweight, zero-core-patch add-on suite that gives **Herm
   - **Multi-Model Fit (Default):** Keeps multiple models co-resident while NPU headroom permits (`<= 95%`), automatically evicting idle models only when a heavier specialist is needed.
   - **Single-Model Only:** Safely unloads idle other models before running the target model for maximum single-model inference speed.
 - **Dynamic Local Image & Prompt-Enhancer Provider (`image_gen/tiiny`):** Translates non-English prompts on the already-resident chat model (zero extra swap), supports explicit prompt enhancers (such as `Qwen-Image-2.1-PE-T2I`), and generates images on any installed Tiiny image model.
-- **Native Tiiny Lab Web Control Panel + CLI + Slash Commands:** Manage models, profiles, NPU residency mode, and safe dead-model `config.yaml` sync from Hermes Web Dashboard (`/tiiny`), CLI (`hermes tiiny ...`), or in-chat (`/tiiny ...`).
+- **Native Tiiny Lab WebApp/Desktop Control Panel + CLI + Slash Commands:** Manage models, Default Chat Model, Remember Last Chat toggle, NPU residency mode, live NPU limits, live image/tool timeouts, profiles, and safe dead-model `config.yaml` sync natively inside **Hermes WebApp (`:9120/tiiny`) & Hermes Desktop**, CLI (`hermes tiiny ...`), or in-chat (`/tiiny ...`).
 - **Safe Single-NPU Queue & Optional Docker Code Sandbox:** Local Tiiny Gateway (`127.0.0.1:8767`) serializes NPU calls via FIFO with durable SQLite v4 receipts. If Docker is installed, Hermes uses an isolated container sandbox for autonomous coding & tests without exposing host credentials; if Docker is skipped, Hermes dynamically adapts and never assumes a Docker sandbox exists.
 
 ---
@@ -102,19 +116,20 @@ Unavailable actions are automatically disabled/hidden based on your host's real 
 4. **Downloaded Models Preview & Confirmation (Stage 2.5):**
    - Displays all models currently downloaded on your Tiiny device (Chat + NPU % + auto-optimization badges, Image models, Prompt Enhancers, and Other models).
    - Recommends downloading all models you plan to use in TiinyOS beforehand so optimal defaults & anti-loop profiles apply automatically, and lets you **Continue** or **Exit & Download More Models First**.
-5. **Official Hermes Agent + WebApp + Dashboard + TUI:** Installs Hermes if missing or updates it via `hermes update`, and ensures WebApp (`:9120`), Web Dashboard / Tiiny Lab (`:9119`), and TUI services are active.
-6. **Local Tiiny Gateway & Plugins:** Preserves an existing healthy `tiiny-gateway.service` (or installs the clean portable gateway), atomically installs `tiiny-integration` and `image_gen/tiiny`, and verifies both with `hermes plugins validate` and `hermes plugins doctor`.
+5. **Official Hermes Agent + Unified WebApp + TUI:** Installs Hermes if missing or updates it via `hermes update`, ensures `hermes-gateway.service` (serving both Hermes WebApp and native Tiiny Lab on `:9120`) and TUI are ready, and retires any deprecated `hermes-dashboard.service` (`:9119`).
+6. **Local Tiiny Gateway & Plugins:** Preserves an existing healthy `tiiny-gateway.service` (or installs the clean portable gateway), atomically installs `tiiny-integration` (including its native `desktop/plugin.js` WebApp/Desktop UI) and `image_gen/tiiny`, and verifies both with `hermes plugins validate` and `hermes plugins doctor`.
 7. **Dynamic Configuration & Live Verification:** Safely updates `config.yaml` under `config.yaml.lock` (with `0600` backup), selects the optimal live default Tiiny model on fresh setups, syncs live models, auto-applies Qwen4 anti-loop settings if Qwen4 is installed, verifies all services & zero core patches, and atomically commits `COMMITTED_COMPLETE`.
-8. **Copyable Reference Card & `Ctrl+C` Safety:** Displays both your **Hermes WebApp** and **Tiiny Lab** URLs (`.local` and LAN IP), a 1-click Copy button in Web UI (and `[c]` clipboard copy in Console Mode), and waits for explicit confirmation (**Finish & Stop Installer**). Pressing `Ctrl+C` after commit safely stops only the installer without affecting the running system; pressing `Ctrl+C` mid-install records the exact step for automatic `--mode repair` recovery.
+8. **Copyable Reference Card & `Ctrl+C` Safety:** Displays your unified **Hermes WebApp & Tiiny Lab** URL (`.local` and LAN IP), a 1-click Copy button in Web UI (and `[c]` clipboard copy in Console Mode), and waits for explicit confirmation (**Finish & Stop Installer**). Pressing `Ctrl+C` after commit safely stops only the installer without affecting the running system; pressing `Ctrl+C` mid-install records the exact step for automatic `--mode repair` recovery.
 
 ---
 
-## Web Interfaces After Installation
+## Web & Terminal Interfaces After Installation
 
-- **Hermes WebApp (Chat, Agents & Delegation):**
+- **Hermes WebApp & Native Tiiny Lab (Single Unified URL):**
   - `http://<hostname>.local:9120` or `http://<lan-ip>:9120`
-- **Tiiny Lab Control Panel (Per-Model Sampling/Thinking & NPU Mode):**
-  - `http://<hostname>.local:9119/tiiny` or `http://<lan-ip>:9119/tiiny`
+  - Open **Tiiny Lab** directly from the WebApp sidebar, status bar (`Tiiny NPU ...%`), Command Palette, or `http://<hostname>.local:9120/tiiny`
+- **Hermes TUI (Terminal UI):**
+  - Run `hermes` directly in your terminal (unaffected by Web Dashboard deprecation)
 
 ---
 
@@ -135,9 +150,12 @@ hermes update
 ```bash
 hermes tiiny status                          # Live Gateway health, NPU headroom & config audit
 hermes tiiny models                          # List live installed models, NPU %, Thinking modes
-hermes tiiny sync --apply                    # Safely replace confirmed-deleted models in config.yaml
+hermes tiiny default [MODEL_ID]              # Show or set default chat model (--remember on|off)
 hermes tiiny mode multi_fit                  # Default: co-reside models while NPU headroom permits
 hermes tiiny mode single_model               # Keep only 1 model in NPU for maximum speed
+hermes tiiny limits --chat 95 --image 85     # Live NPU memory limits (applied immediately)
+hermes tiiny timeouts --image 1500 --tool 1800  # Live image & Hermes tool timeouts (applied immediately)
+hermes tiiny sync --apply                    # Safely replace confirmed-deleted models in config.yaml
 hermes tiiny profile show                    # View saved per-model sampling/Thinking profiles
 hermes tiiny profile preset <MODEL_ID>       # Apply recommended preset (e.g. Qwen4 anti-loop)
 ./install.sh --mode update                   # Update all components safely

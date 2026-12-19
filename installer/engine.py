@@ -1,4 +1,4 @@
-"""Core idempotent state-machine engine for Hermes-Tiiny Universal Installer (v1.0.0).
+"""Core idempotent state-machine engine for Hermes-Tiiny Universal Installer (v2.0.0).
 
 Shared by BOTH Console UI and Web UI:
   - Durable state journal (`~/.local/state/hermes-tiiny-installer/state.json`)
@@ -267,7 +267,7 @@ def inspect_host(journal: StateJournal) -> dict[str, Any]:
             'plugin_image_gen_tiiny': plugin_img,
         },
         'webapp_urls': build_service_urls(9120),
-        'tiiny_lab_urls': build_service_urls(9119, path='/tiiny'),
+        'tiiny_lab_urls': build_service_urls(9120, path='/tiiny'),
     }
 
 
@@ -277,7 +277,7 @@ def build_reference_card(
     docker_info: dict[str, Any] | None = None,
     web_access_mode: str = 'lan_with_password',
 ) -> dict[str, Any]:
-    """Build the final copyable English reference card with URLs and the Hermes update memo."""
+    """Build the final copyable English reference card with unified WebApp + Tiiny Lab URLs."""
     local_only = web_access_mode in ('local_no_password', 'local_with_password') or (
         web_access_mode == 'preserve' and not hermes_mgr.is_hermes_browser_auth_configured()
     )
@@ -289,20 +289,20 @@ def build_reference_card(
             'lan_ip': '127.0.0.1',
         }
         tiiny_lab = {
-            'hostname_url': 'http://127.0.0.1:9119/tiiny',
-            'ip_url': 'http://127.0.0.1:9119/tiiny',
+            'hostname_url': 'http://127.0.0.1:9120/tiiny',
+            'ip_url': 'http://127.0.0.1:9120/tiiny',
             'host': '127.0.0.1',
             'lan_ip': '127.0.0.1',
         }
     else:
         webapp = build_service_urls(9120)
-        tiiny_lab = build_service_urls(9119, path='/tiiny')
+        tiiny_lab = build_service_urls(9120, path='/tiiny')
     user = os.environ.get('USER') or Path.home().name
     lan_sample = build_service_urls(9120)
 
     lines = [
         '====================================================================',
-        '  HERMES + TIINY POCKET LAB — QUICK REFERENCE & UPDATE GUIDE',
+        '  HERMES + TIINY POCKET LAB (v2.0.0) — QUICK REFERENCE & GUIDE',
         '====================================================================',
         '',
     ]
@@ -315,47 +315,42 @@ def build_reference_card(
         lines.extend([
             f'ACCESS MODE: {auth_desc}',
             '',
-            '1. HERMES WEBAPP (Chat, Agents & Workflows — open on THIS computer):',
-            f'   - Local URL    : {webapp["hostname_url"]}',
-            '',
-            '2. TIINY LAB CONTROL PANEL (Per-Model Parameters & NPU Residency Mode):',
-            f'   - Local URL    : {tiiny_lab["hostname_url"]}',
-            '   Use this page to tune sampling/Thinking profiles (e.g., Qwen4 anti-loop),',
-            '   switch between Multi-Model Fit (default) and Single-Model Only mode,',
-            '   and sync models after adding/removing models on TiinyOS.',
+            '1. HERMES WEBAPP & TIINY LAB (Unified Single-Port Interface — THIS computer):',
+            f'   - WebApp Chat  : {webapp["hostname_url"]}',
+            f'   - Tiiny Lab    : {tiiny_lab["hostname_url"]}  (also in the WebApp sidebar)',
+            '   Use Tiiny Lab inside WebApp to set Default Chat Model, toggle Auto-Remember,',
+            '   switch Multi-Model Fit / Single-Model Only, adjust NPU limits & timeouts,',
+            '   and tune per-model sampling/Thinking profiles.',
             '',
             '   REMOTE ACCESS TIP (from another computer via SSH tunnel, no password needed):',
-            f'     ssh -L 9120:127.0.0.1:9120 -L 9119:127.0.0.1:9119 {user}@{lan_sample["lan_ip"]}',
+            f'     ssh -L 9120:127.0.0.1:9120 {user}@{lan_sample["lan_ip"]}',
             '   Or to enable direct LAN access with password later, re-run `./install.sh` (Repair).',
         ])
     else:
         lines.extend([
             'ACCESS MODE: Local network / LAN enabled (0.0.0.0 — sign in with your Hermes username & password)',
             '',
-            '1. HERMES WEBAPP (Chat, Agents & Workflows):',
+            '1. HERMES WEBAPP & TIINY LAB (Unified Single-Port Interface):',
             f'   - Hostname URL : {webapp["hostname_url"]}',
             f'   - LAN IP URL   : {webapp["ip_url"]}',
-            '',
-            '2. TIINY LAB CONTROL PANEL (Per-Model Parameters & NPU Residency Mode):',
-            f'   - Hostname URL : {tiiny_lab["hostname_url"]}',
-            f'   - LAN IP URL   : {tiiny_lab["ip_url"]}',
-            '   Use this page to tune sampling/Thinking profiles (e.g., Qwen4 anti-loop),',
-            '   switch between Multi-Model Fit (default) and Single-Model Only mode,',
-            '   and sync models after adding/removing models on TiinyOS.',
+            f'   - Tiiny Lab    : {tiiny_lab["hostname_url"]}  (also in the WebApp sidebar)',
+            '   Use Tiiny Lab inside WebApp to set Default Chat Model, toggle Auto-Remember,',
+            '   switch Multi-Model Fit / Single-Model Only, adjust NPU limits & timeouts,',
+            '   and tune per-model sampling/Thinking profiles.',
             '',
             '   WEB SIGN-IN:',
             '   Sign in with the Hermes username & password configured during setup.',
             '   To change or reset your password anytime in terminal:',
             '     hermes dashboard password',
-            '     systemctl --user restart hermes-gateway.service hermes-dashboard.service',
+            '     systemctl --user restart hermes-gateway.service',
         ])
 
     lines.extend([
         '',
-        '3. HERMES TUI (Terminal UI):',
+        '2. HERMES TUI (Terminal UI):',
         '   Run `hermes` directly in your terminal to open the interactive TUI.',
         '',
-        '4. IMPORTANT — HOW TO UPDATE HERMES IN THE FUTURE:',
+        '3. IMPORTANT — HOW TO UPDATE HERMES IN THE FUTURE:',
         '   Always prefer updating Hermes from the terminal:',
         '     hermes update',
         '',
@@ -366,11 +361,14 @@ def build_reference_card(
         '   -> Do NOT click "Try again"!',
         '   -> Wait 1-2 minutes and hard-refresh your browser (Ctrl+F5).',
         '',
-        '5. USEFUL CLI COMMANDS:',
+        '4. USEFUL CLI COMMANDS:',
         '   - Live status & NPU headroom : hermes tiiny status',
         '   - List installed Tiiny models: hermes tiiny models',
-        '   - Sync deleted/added models  : hermes tiiny sync --apply',
+        '   - Default model & remember   : hermes tiiny default [model_id] [--remember on|off]',
         '   - Switch NPU residency mode  : hermes tiiny mode multi_fit | single_model',
+        '   - Live NPU memory limits     : hermes tiiny limits [--chat 95 --image 85]',
+        '   - Live image/tool timeouts   : hermes tiiny timeouts [--image 1500 --tool 1800]',
+        '   - Sync deleted/added models  : hermes tiiny sync --apply',
         '   - Re-run installer/updater   : ./install.sh',
     ])
     if linger_enabled is False:
@@ -534,20 +532,20 @@ def execute_install_pipeline(
                 on_terminal_prompt=on_terminal_prompt,
             )
             summary['web_auth'] = auth_res
-            on_step('web_auth', 'running', 'Starting Hermes WebApp (:9120) & Dashboard (:9119) services...')
+            on_step('web_auth', 'running', 'Starting Hermes WebApp & native Tiiny Lab (:9120) service...')
             svc_res = hermes_mgr.ensure_hermes_webapp_and_dashboard(hermes_bin, log, web_access_mode=web_access_mode)
             summary['hermes_services'] = svc_res
             if 'web_auth' not in state.completed_steps:
                 state.completed_steps.append('web_auth')
             journal.save(state)
-            on_step('web_auth', 'done', f'Hermes web login configured ({auth_res.get("username") or auth_res.get("action")}) & WebApp/Dashboard ready')
+            on_step('web_auth', 'done', f'Hermes web login configured ({auth_res.get("username") or auth_res.get("action")}) & WebApp ready')
         else:
             svc_res = hermes_mgr.ensure_hermes_webapp_and_dashboard(hermes_bin, log, web_access_mode=web_access_mode)
             summary['hermes_services'] = svc_res
             if 'hermes' not in state.completed_steps:
                 state.completed_steps.append('hermes')
             journal.save(state)
-            on_step('hermes', 'done', f'Hermes v{h_res.get("version") or "ok"} + WebApp/Dashboard/TUI ready')
+            on_step('hermes', 'done', f'Hermes v{h_res.get("version") or "ok"} + WebApp/TUI ready')
 
         # Stage 4: Local Tiiny Gateway
         state.current_step = 'gateway'

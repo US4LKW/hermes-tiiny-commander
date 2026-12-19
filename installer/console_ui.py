@@ -245,7 +245,7 @@ def _stage2_5_model_preview_gate(binary: str | None, device_ip: str | None, *, n
     _hdr('Stage 2.5 — Installed Tiiny Models Preview & Confirmation')
     api_key = tiiny_cli.fetch_tiiny_api_key(binary)
     inv = tiiny_cli.fetch_device_models(device_ip=device_ip, api_key=api_key)
-    tiiny_lab_urls = build_service_urls(9119, path='/tiiny')
+    tiiny_lab_urls = build_service_urls(9120, path='/tiiny')
 
     if not inv.get('ok'):
         _warn(f'Could not query live model list yet ({inv.get("error")}). Setup can still continue safely.')
@@ -297,7 +297,7 @@ def _stage2_5_model_preview_gate(binary: str | None, device_ip: str | None, *, n
 
 
 def _stage2_6_web_access_gate(snapshot: dict[str, Any], *, non_interactive: bool = False) -> str | None:
-    """Stage 2.6 — Choose how Hermes WebApp (:9120) & Tiiny Lab (:9119/tiiny) will be accessed.
+    """Stage 2.6 — Choose how Hermes WebApp & native Tiiny Lab (:9120) will be accessed.
 
     Returns one of: 'preserve', 'lan_with_password', 'local_no_password', 'local_with_password',
     or None if the user chose to quit.
@@ -309,7 +309,7 @@ def _stage2_6_web_access_gate(snapshot: dict[str, Any], *, non_interactive: bool
     if non_interactive:
         return 'local_no_password'
 
-    _hdr('Stage 2.6 — Hermes WebApp (:9120) & Tiiny Lab (:9119/tiiny) Access Mode')
+    _hdr('Stage 2.6 — Hermes WebApp & Tiiny Lab (:9120) Access Mode')
     print('Choose how you plan to open Hermes WebApp and Tiiny Lab in your browser:')
     print(f'  {C_BOLD}[1]{C_RESET} Over local network / LAN from another computer (0.0.0.0) — {C_YELLOW}password REQUIRED{C_RESET} by Hermes')
     print(f'      {C_DIM}During setup, this terminal will ask you to create a username & password for browser sign-in.{C_RESET}')
@@ -410,7 +410,7 @@ def run_console_wizard(
                 mode = next(m for k, m, _ in numbered if k == picked)
 
         if systemd_ready is False and mode != 'uninstall' and not non_interactive:
-            print('\nBackground services (tiiny-gateway, hermes-gateway, hermes-dashboard) require `systemctl --user`.')
+            print('\nBackground services (tiiny-gateway, hermes-gateway) require `systemctl --user`.')
             print('Tip: SSH directly as this user (or enable linger with `sudo loginctl enable-linger $USER`).')
             print(f'  {C_BOLD}[1]{C_RESET} Exit now and fix systemd user session first {C_GREEN}(Recommended){C_RESET}')
             print(f'  {C_BOLD}[2]{C_RESET} Continue anyway (advanced)')

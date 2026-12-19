@@ -350,7 +350,7 @@ def configure_hermes_web_password_in_tty(
     """Run official `hermes dashboard password` interactively in `/dev/tty` (never over HTTP).
 
     Sets ONE shared browser username/password (scrypt hash in config.yaml -> dashboard.basic_auth)
-    for BOTH Hermes WebApp (:9120) and Tiiny Lab (:9119/tiiny), and removes any leftover
+    for Hermes WebApp & native Tiiny Lab (:9120), and removes any leftover
     HERMES_DASHBOARD_SESSION_TOKEN so normal browser sign-in works cleanly.
     """
     hhome = hermes_home()
@@ -366,8 +366,8 @@ def configure_hermes_web_password_in_tty(
         )
 
     notice = (
-        'ACTION REQUIRED IN YOUR TERMINAL: Please enter your new Hermes WebApp (:9120) & '
-        'Tiiny Lab (:9119/tiiny) username and password in the launching terminal now, '
+        'ACTION REQUIRED IN YOUR TERMINAL: Please enter your new Hermes WebApp & '
+        'Tiiny Lab (:9120) username and password in the launching terminal now, '
         'then press Enter to continue installation.'
     )
     if on_terminal_prompt:
@@ -379,8 +379,8 @@ def configure_hermes_web_password_in_tty(
         with open('/dev/tty', 'r', encoding='utf-8') as tty_in_txt, open('/dev/tty', 'w', encoding='utf-8') as tty_out_txt:
             tty_out_txt.write('\n====================================================================\n')
             tty_out_txt.write('  TERMINAL ACTION REQUIRED: Set Hermes WebApp & Tiiny Lab Login\n')
-            tty_out_txt.write('  This username & password unlocks BOTH WebApp (:9120) and\n')
-            tty_out_txt.write('  Tiiny Lab (:9119/tiiny) in your browser.\n')
+            tty_out_txt.write('  This username & password unlocks Hermes WebApp & native\n')
+            tty_out_txt.write('  Tiiny Lab (:9120) in your browser.\n')
             tty_out_txt.write('  (Stored only as an scrypt hash — never sent over HTTP.)\n')
             tty_out_txt.write('====================================================================\n')
             tty_out_txt.write('Enter Hermes web login username [admin]: ')
@@ -410,7 +410,7 @@ def configure_hermes_web_password_in_tty(
             on_terminal_prompt(None)
 
     _remove_env_keys(hhome / '.env', {'HERMES_DASHBOARD_SESSION_TOKEN'})
-    log(f'Hermes browser login configured for user `{username}` (applies to both WebApp :9120 and Tiiny Lab :9119/tiiny).')
+    log(f'Hermes browser login configured for user `{username}` (applies to Hermes WebApp & Tiiny Lab on :9120).')
     return {'action': 'configured', 'username': username}
 
 
@@ -475,13 +475,32 @@ WantedBy=default.target
     log(f'Configured user systemd unit `hermes-dashboard.service` ({exec_cmd}) for Tiiny Lab (:9119/tiiny).')
 
 
+def _disable_deprecated_dashboard_unit(log: LogFn) -> bool:
+    """Stop & disable deprecated `hermes-dashboard.service` (:9119) when upgrading from v1.0.0.
+
+    In v2.0.0+, Tiiny Lab runs natively inside Hermes WebApp (:9120) via `desktop/plugin.js`,
+    eliminating the deprecated standalone Web Dashboard service.
+    """
+    unit_path = Path.home() / '.config/systemd/user/hermes-dashboard.service'
+    was_active = service_is_active('hermes-dashboard.service')
+    if was_active or unit_path.is_file():
+        log('Retiring deprecated `hermes-dashboard.service` (:9119) — Tiiny Lab now runs natively inside Hermes WebApp (:9120)...')
+        _systemctl_user(['disable', '--now', 'hermes-dashboard.service'])
+        if unit_path.is_file():
+            txt = unit_path.read_text(encoding='utf-8', errors='ignore')
+            if 'Hermes Agent Web Dashboard (Tiiny Lab UI)' in txt or 'hermes dashboard' in txt:
+                unit_path.unlink(missing_ok=True)
+                _systemctl_user(['daemon-reload'])
+        return True
+    return False
+
+
 def ensure_hermes_webapp_and_dashboard(binary: str, log: LogFn, *, web_access_mode: str = 'preserve') -> dict[str, Any]:
-    """Ensure Hermes Gateway (WebApp :9120), Web Dashboard (:9119), and TUI are ready (strictly non-interactive)."""
+    """Ensure Hermes Gateway (unified WebApp + native Tiiny Lab on :9120) and TUI are ready."""
     results: dict[str, Any] = {}
     hhome = hermes_home()
-    # Ensure no leftover deployment session token forces TOKEN-GATED DASHBOARD mode
+    # Ensure no leftover deployment session token forces TOKEN-GATED mode
     _remove_env_keys(hhome / '.env', {'HERMES_DASHBOARD_SESSION_TOKEN'})
-    bind_host = _resolve_bind_host(web_access_mode, hhome)
 
     # 0. Build Hermes WebApp bundle (:9120) if missing so `hermes-gateway.service` can serve WebApp immediately
     webapp_dist = hhome / 'hermes-agent/apps/desktop/dist-webapp'
@@ -491,9 +510,9 @@ def ensure_hermes_webapp_and_dashboard(binary: str, log: LogFn, *, web_access_mo
         if wrc != 0:
             log(f'  Note: `hermes webapp --build-only` exited with code {wrc}; you can run `hermes webapp` later if needed.')
 
-    # 1. Hermes Gateway (WebApp :9120) — pass --start-now --start-on-login so it NEVER prompts interactively!
+    # 1. Hermes Gateway (unified WebApp + native Tiiny Lab on :9120)
     if not service_is_active('hermes-gateway.service'):
-        log('Enabling/starting `hermes-gateway.service`...')
+        log('Enabling/starting `hermes-gateway.service` (WebApp + Tiiny Lab on :9120)...')
         rc, _, _ = _systemctl_user(['enable', '--now', 'hermes-gateway.service'])
         if rc != 0:
             log('  Installing `hermes-gateway.service` via `hermes gateway install --start-now --start-on-login`...')
@@ -512,18 +531,9 @@ def ensure_hermes_webapp_and_dashboard(binary: str, log: LogFn, *, web_access_mo
     results['hermes-gateway.service'] = 'active' if service_is_active('hermes-gateway.service') else 'inactive'
     log(f'  hermes-gateway.service: {results["hermes-gateway.service"]}')
 
-    # 2. Hermes Web Dashboard (:9119, hosts Tiiny Lab UI)
-    overwrite_dash = web_access_mode in ('lan_with_password', 'local_no_password', 'local_with_password')
-    if overwrite_dash or not service_is_active('hermes-dashboard.service'):
-        log(f'Configuring `hermes-dashboard.service` on {bind_host}:9119 (Tiiny Lab control panel)...')
-        _ensure_fallback_dashboard_unit(binary, log, bind_host=bind_host, overwrite_existing=overwrite_dash)
-        _systemctl_user(['daemon-reload'])
-        _systemctl_user(['enable', '--now', 'hermes-dashboard.service'])
-        if overwrite_dash:
-            _systemctl_user(['restart', 'hermes-dashboard.service'])
-        time.sleep(2.0)
-    results['hermes-dashboard.service'] = 'active' if service_is_active('hermes-dashboard.service') else 'inactive'
-    log(f'  hermes-dashboard.service: {results["hermes-dashboard.service"]}')
+    # 2. Cleanly retire deprecated `hermes-dashboard.service` (:9119) if present from v1.0.0
+    retired = _disable_deprecated_dashboard_unit(log)
+    results['hermes-dashboard.service'] = 'retired' if retired else 'not_installed'
     return results
 
 
@@ -715,6 +725,19 @@ def install_plugins_atomic(release_root: Path, binary: str, log: LogFn) -> dict[
         if vrc != 0:
             log((vout + '\n' + verr).strip())
             raise RuntimeError(f'Plugin `{label}` failed `hermes plugins validate`.')
+
+    # Publish native WebApp/Desktop plugin UI (`desktop/plugin.js`) into ~/.hermes/desktop-plugins/tiiny-integration/
+    # (without `.hermes-package.json` marker so Hermes WebApp & Desktop activate Tiiny Lab immediately on first load).
+    desktop_src = release_root / 'plugins/tiiny-integration/desktop/plugin.js'
+    if desktop_src.is_file():
+        dp_dir = hermes_home() / 'desktop-plugins/tiiny-integration'
+        dp_dir.mkdir(parents=True, exist_ok=True)
+        (dp_dir / '.hermes-package.json').unlink(missing_ok=True)
+        tmp_js = dp_dir / f'.plugin.js.{os.getpid()}.tmp'
+        shutil.copy2(desktop_src, tmp_js)
+        os.replace(tmp_js, dp_dir / 'plugin.js')
+        results['desktop_plugin'] = {'path': str(dp_dir / 'plugin.js'), 'installed': True}
+        log(f'Installed native WebApp/Desktop UI plugin -> {dp_dir / "plugin.js"}')
 
     # Ensure official `advanced-delegation` plugin is installed so role-based model_map delegation works out of the box
     adv_dir = plugins_dir / 'advanced-delegation'
@@ -1082,14 +1105,14 @@ finally:
 
 
 def restart_and_verify_stack(binary: str, log: LogFn) -> dict[str, Any]:
-    """Restart Hermes Gateway + Dashboard (preserving tiiny-gateway) and verify clean live health."""
-    log('Restarting `hermes-gateway.service` and `hermes-dashboard.service`...')
-    _systemctl_user(['restart', 'hermes-gateway.service', 'hermes-dashboard.service'])
+    """Restart Hermes Gateway (preserving tiiny-gateway) and verify clean live health."""
+    log('Restarting `hermes-gateway.service` (unified WebApp + Tiiny Lab on :9120)...')
+    _systemctl_user(['restart', 'hermes-gateway.service'])
     time.sleep(3.0)
 
     services = {
         svc: ('active' if service_is_active(svc) else 'inactive')
-        for svc in ('tiiny-gateway.service', 'hermes-gateway.service', 'hermes-dashboard.service')
+        for svc in ('tiiny-gateway.service', 'hermes-gateway.service')
     }
     for svc, st in services.items():
         log(f'  {svc}: {st}')
@@ -1124,8 +1147,8 @@ def uninstall_integration_only(log: LogFn, *, remove_profiles: bool = False) -> 
     hhome = hermes_home()
     removed: list[str] = []
 
-    # Remove plugins
-    for rel in ('plugins/tiiny-integration', 'plugins/image_gen/tiiny'):
+    # Remove plugins (agent + native WebApp/Desktop UI half)
+    for rel in ('plugins/tiiny-integration', 'plugins/image_gen/tiiny', 'desktop-plugins/tiiny-integration'):
         p = hhome / rel
         if p.exists():
             shutil.rmtree(p)
