@@ -26,7 +26,15 @@ cd hermes-tiiny-commander
 
 > At startup, choose between **Console Mode** (`./install.sh --console`) or **Remote-Safe Web Installer Mode** (`./install.sh --web`, which prints both `http://<hostname>.local:8787/?token=...` and `http://<lan-ip>:8787/?token=...` without ever trying to open a browser on a headless server).
 
-### Release History: `v2.0.0` vs Legacy `v1.0.0`
+---
+
+<p align="center">
+  <img src="assets/poster.jpg" alt="Tiiny Commander for Hermes Agent" width="100%" />
+</p>
+
+---
+
+## Release History: `v2.0.0` vs Legacy `v1.0.0`
 
 - **Latest (`v2.0.0`, default above — Recommended for Hermes `v1.0.7+`):**
   - **Native Tiiny Lab inside Hermes WebApp (`:9120`) & Hermes Desktop:** Tiiny Lab is now a first-class native WebApp/Desktop plugin (`~/.hermes/desktop-plugins/tiiny-integration/plugin.js`, auto-enabled out of the box) accessible directly from the WebApp sidebar, Command Palette, live NPU status-bar pill, or `http://<host>:9120/tiiny` — **one single web URL** for everything.
@@ -39,12 +47,6 @@ cd hermes-tiiny-commander
   curl -fsSL https://github.com/US4LKW/hermes-tiiny-commander/releases/download/v1.0.0/hermes-tiiny-commander-v1.0.0.tar.gz | tar -xzf -
   cd hermes-tiiny-commander-v1.0.0 && ./install.sh
   ```
-
----
-
-<p align="center">
-  <img src="assets/poster.jpg" alt="Tiiny Commander for Hermes Agent" width="100%" />
-</p>
 
 ---
 
