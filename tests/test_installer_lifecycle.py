@@ -2115,6 +2115,25 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertEqual(ns_def.default_reasoning_effort, 'high')
         self.assertEqual(ns_def.remember_reasoning_mode, 'off')
         self.assertIn('auxiliary', ap.format_help())
+        # Smart Delegation: explicit role descriptions + prompt rule (length stays within Hermes cap)
+        from installer import hermes_mgr as _hm
+        rows = [
+            {'id': 'Qwen/Qwen3.5-9B-Turbo', 'npu': 24.0, 'resident': False},
+            {'id': 'Qwen/Qwen3.6-35B-A3B-Turbo', 'npu': 49.0, 'resident': False},
+            {'id': 'Qwen/Qwen3-Coder-Next', 'npu': 94.0, 'resident': False},
+            {'id': 'RecursiveSI/flint', 'npu': 52.0, 'resident': False},
+        ]
+        dopts = {o['name']: o for o in _hm._build_dynamic_delegation_options(rows)}
+        self.assertIn('Never use for code review', dopts['fast']['description'])
+        self.assertIn('independent code audit', dopts['deep_coding']['description'])
+        self.assertIn('wait for its result', dopts['coding']['description'])
+        full_prompt = ps.build_tiiny_prompt_section(
+            status_fn=lambda: {'ok': True, 'residency_mode': 'multi_fit', 'resident_models': [], 'gateway_health': {'version': '0.8.4'}},
+            models_fn=lambda: {'ok': True, 'models': []},
+            docker_ready=True,
+        )
+        self.assertIn('ALWAYS set `option` explicitly', full_prompt)
+        self.assertLessEqual(len(full_prompt), 3200)
         for tok in ('TooltipContent', 'Auxiliary Service Model', 'Keep Auxiliary Resident', 'Auxiliary Reasoning', 'Default Reasoning', 'Remember Reasoning', '/auxiliary', 'NPU Load:', 'NPU RAM:'):
             self.assertIn(tok, dp_src)
 

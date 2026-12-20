@@ -792,6 +792,15 @@ def _fetch_live_chat_rows(hhome: Path) -> list[dict[str, Any]]:
     return chat_rows
 
 
+DELEGATION_ROLE_DESCRIPTIONS: dict[str, str] = {
+    'fast': 'ONLY quick one-step lookups, summaries and trivial edits. Never use for code review, debugging or complex work (lightest model; also serves background service calls).',
+    'general': 'Strong balanced model for planning, everyday coding and an independent second opinion.',
+    'coding': 'Heavy code specialist for stubborn bugs, complex algorithms and large refactors (very high NPU use: wait for its result instead of working in parallel).',
+    'deep_coding': 'Preferred for independent code audit, deep debugging and architecture review by a different strong model.',
+    'uncensored': 'Long autonomous tasks and analysis without content restrictions (verified anti-loop profile applied).',
+}
+
+
 def _build_dynamic_delegation_options(chat_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Build zero-hardcode `advanced-delegation` model_map routes from actually installed Tiiny chat models."""
     if not chat_rows:
@@ -831,8 +840,8 @@ def _build_dynamic_delegation_options(chat_rows: list[dict[str, Any]]) -> list[d
         general_id = gen_pool[0]['id']
 
     options: list[dict[str, Any]] = [
-        _route('fast', 'Fast lightweight local Tiiny model for quick lookups, summaries, and simple edits.', fast_id),
-        _route('general', 'Strong balanced local Tiiny model for general reasoning, planning, and everyday coding.', general_id),
+        _route('fast', DELEGATION_ROLE_DESCRIPTIONS['fast'], fast_id),
+        _route('general', DELEGATION_ROLE_DESCRIPTIONS['general'], general_id),
     ]
 
     # 3. coding: dedicated coder specialist if installed
@@ -840,7 +849,7 @@ def _build_dynamic_delegation_options(chat_rows: list[dict[str, Any]]) -> list[d
     if coders:
         coders.sort(key=lambda r: (-(r['npu'] or 0), r['id']))
         options.append(
-            _route('coding', 'Dedicated coding specialist on Tiiny (run solo — high NPU usage).', coders[0]['id'])
+            _route('coding', DELEGATION_ROLE_DESCRIPTIONS['coding'], coders[0]['id'])
         )
 
     # 4. deep_coding: deep reasoning / architecture specialist (flint or strong distinct model)
@@ -850,7 +859,7 @@ def _build_dynamic_delegation_options(chat_rows: list[dict[str, Any]]) -> list[d
     if deep_pool:
         deep_pool.sort(key=lambda r: (not ('flint' in r['id'].lower()), -(r['npu'] or 0), r['id']))
         options.append(
-            _route('deep_coding', 'Deep reasoning, complex debugging, and architecture review specialist.', deep_pool[0]['id'])
+            _route('deep_coding', DELEGATION_ROLE_DESCRIPTIONS['deep_coding'], deep_pool[0]['id'])
         )
 
     # 5. uncensored: uncensored / abliterated long-horizon model if installed
@@ -861,7 +870,7 @@ def _build_dynamic_delegation_options(chat_rows: list[dict[str, Any]]) -> list[d
     if unc_pool:
         unc_pool.sort(key=lambda r: (not ('qwen4' in r['id'].lower()), -(r['npu'] or 0), r['id']))
         options.append(
-            _route('uncensored', 'Uncensored long-horizon local model (verified anti-loop profile applied).', unc_pool[0]['id'])
+            _route('uncensored', DELEGATION_ROLE_DESCRIPTIONS['uncensored'], unc_pool[0]['id'])
         )
 
     return options
@@ -1002,6 +1011,28 @@ try:
             deleg['backends'] = backends
             if not deleg.get('backend') or deleg.get('backend') == 'default':
                 deleg['backend'] = 'model_map'
+            data['delegation'] = deleg
+        else:
+            # Upgrade path: refresh ONLY untouched legacy default role descriptions (user-edited text is preserved)
+            legacy_desc = {
+                'Fast lightweight local Tiiny model for quick lookups, summaries, and simple edits.',
+                'Strong balanced local Tiiny model for general reasoning, planning, and everyday coding.',
+                'Dedicated coding specialist on Tiiny (run solo - high NPU usage).',
+                'Dedicated coding specialist on Tiiny (run solo \u2014 high NPU usage).',
+                'Deep reasoning, complex debugging, and architecture review specialist.',
+                'Uncensored long-horizon local model (verified anti-loop profile applied).',
+            }
+            new_desc = {o['name']: o['description'] for o in delegation_options}
+            for opt in existing_opts:
+                if not isinstance(opt, dict):
+                    continue
+                nm = opt.get('name')
+                cur = ' '.join(str(opt.get('description') or '').split())
+                if nm in new_desc and cur in legacy_desc:
+                    opt['description'] = new_desc[nm]
+            mmap['options'] = existing_opts
+            backends['model_map'] = mmap
+            deleg['backends'] = backends
             data['delegation'] = deleg
 
     plugins = data.get('plugins') if isinstance(data.get('plugins'), dict) else {}

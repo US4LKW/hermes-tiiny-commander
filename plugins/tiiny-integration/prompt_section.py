@@ -139,7 +139,7 @@ def build_tiiny_prompt_section(
     rules_block = '\n'.join([
         '- Orchestration & Safety Rules:',
         '  1. Respect explicit user model/Thinking choices; if unspecified, pick best installed fit via `tiiny_models`/`tiiny_model_info`.',
-        '  2. Single NPU: serialize heavy `delegate_task` roles (`fast`, `general`, `coding`, `deep_coding`, `uncensored`).',
+        '  2. Single NPU: serialize heavy `delegate_task` roles (`fast`, `general`, `coding`, `deep_coding`, `uncensored`). Smart Delegation: ALWAYS set `option` explicitly (empty = you delegate to yourself). Independent code audit/review -> `deep_coding` or `general`; stubborn bugs/hard algorithms -> `coding` (wait for result). Never send audits or debugging to `fast` (weakest, shared with background service calls).',
         sandbox_rule,
         '  4. For images, prefer `tiiny_image_generate` (supports model & `PE-T2I`/`PE-I2I` choice) and ALWAYS include the returned `MEDIA:<path>` on its own standalone line in your final reply so chat renders the image inline.',
         '  5. KV-Cache Hygiene: For multi-line debug/test scripts, prefer writing a temporary file in `/tmp/` with `write_file` and running it (`node /tmp/...`, `python3 /tmp/...`) rather than inline `node -e` / `python3 -c` to avoid unnecessary approval round-trips and keep NPU KV-cache warm.',
