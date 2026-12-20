@@ -82,6 +82,8 @@ class DefaultModelBody(BaseModel):
     model_config = ConfigDict(extra='forbid')
     model_id: Optional[str] = None
     remember_last_chat_model: Optional[bool] = None
+    reasoning_effort: Optional[str] = None
+    remember_reasoning_effort: Optional[bool] = None
 
 
 class AuxiliaryModelBody(BaseModel):
@@ -89,6 +91,7 @@ class AuxiliaryModelBody(BaseModel):
     enabled: Optional[bool] = None
     model_id: Optional[str] = None
     keep_resident: Optional[bool] = None
+    reasoning_effort: Optional[str] = None
 
 
 class ModelIdBody(BaseModel):
@@ -197,6 +200,8 @@ def api_set_default_model(body: DefaultModelBody) -> dict[str, Any]:
     res = _svc.manage_default_model(
         model_id=body.model_id,
         remember_last_chat_model=body.remember_last_chat_model,
+        reasoning_effort=body.reasoning_effort,
+        remember_reasoning_effort=body.remember_reasoning_effort,
     )
     if not res.get('ok'):
         raise HTTPException(status_code=422, detail=res.get('error', 'Failed to update default model'))
@@ -214,6 +219,7 @@ def api_set_auxiliary(body: AuxiliaryModelBody) -> dict[str, Any]:
         enabled=body.enabled,
         model_id=body.model_id,
         keep_resident=body.keep_resident,
+        reasoning_effort=body.reasoning_effort,
     )
     if not res.get('ok'):
         raise HTTPException(status_code=422, detail=res.get('error', 'Failed to update auxiliary model'))

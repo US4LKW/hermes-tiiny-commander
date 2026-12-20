@@ -380,9 +380,11 @@ def _setup_cli(parser: Any) -> None:
     tp.add_argument('--reset', action='store_true', help='Reset timeouts to defaults (1500s image / 1800s tool)')
     tp.add_argument('--json', action='store_true', dest='as_json', help='Print raw JSON output')
 
-    dp = sub.add_parser('default', help='Show or set default chat model for new chats and toggle auto-remember last switched chat model')
+    dp = sub.add_parser('default', help='Show or set default chat model, default reasoning effort, and auto-remember preferences')
     dp.add_argument('default_model_id', nargs='?', default=None, help='Installed Tiiny chat model ID to set as default')
     dp.add_argument('--remember', choices=['on', 'off'], default=None, dest='remember_mode', help='Auto-remember last switched chat model in primary chats (on or off)')
+    dp.add_argument('--reasoning', default=None, dest='default_reasoning_effort', help='Default reasoning effort for new chats (off/none, on, low, medium, high, xhigh)')
+    dp.add_argument('--remember-reasoning', choices=['on', 'off'], default=None, dest='remember_reasoning_mode', help='Auto-remember last switched reasoning effort in primary chats (on or off)')
     dp.add_argument('--json', action='store_true', dest='as_json', help='Print raw JSON output')
 
     ap = sub.add_parser('auxiliary', help='Configure dedicated lightweight auxiliary model for Hermes service tasks (KV-cache protection)')
@@ -390,6 +392,7 @@ def _setup_cli(parser: Any) -> None:
     ap.add_argument('--enable', action='store_true', dest='aux_enable', help='Enable dedicated auxiliary model in Multi-Model Fit mode')
     ap.add_argument('--disable', action='store_true', dest='aux_disable', help='Disable dedicated auxiliary model')
     ap.add_argument('--keep-resident', choices=['on', 'off'], default=None, dest='aux_keep_resident', help='Keep auxiliary model resident in RAM-NPU (on) or unload after each service call (off)')
+    ap.add_argument('--reasoning', default=None, dest='aux_reasoning_effort', help='Reasoning effort for auxiliary model (off/none, on, low, medium, high, xhigh)')
     ap.add_argument('--json', action='store_true', dest='as_json', help='Print raw JSON output')
 
 
@@ -440,9 +443,13 @@ def _handle_cli(args: Any) -> int:
     elif action == 'default':
         rem_raw = getattr(args, 'remember_mode', None)
         rem_flag = None if rem_raw is None else (rem_raw == 'on')
+        rem_re_raw = getattr(args, 'remember_reasoning_mode', None)
+        rem_re_flag = None if rem_re_raw is None else (rem_re_raw == 'on')
         payload = manage_default_model(
             model_id=getattr(args, 'default_model_id', None),
             remember_last_chat_model=rem_flag,
+            reasoning_effort=getattr(args, 'default_reasoning_effort', None),
+            remember_reasoning_effort=rem_re_flag,
         )
     elif action == 'auxiliary':
         en_flag: bool | None = None
@@ -456,6 +463,7 @@ def _handle_cli(args: Any) -> int:
             enabled=en_flag,
             model_id=getattr(args, 'aux_model_id', None),
             keep_resident=keep_flag,
+            reasoning_effort=getattr(args, 'aux_reasoning_effort', None),
         )
     else:
         action = 'status'

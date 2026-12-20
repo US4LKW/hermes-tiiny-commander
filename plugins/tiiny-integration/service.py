@@ -22,8 +22,12 @@ from .core import _CORE_DIR  # noqa: F401 - ensures core modules resolve cleanly
 from .core.config_sync import (
     build_tiiny_provider_capabilities,
     choose_lightest_auxiliary_model,
+    normalize_reasoning_effort_for_model,
     read_default_model_from_config,
+    read_default_reasoning_effort_from_config,
+    resolve_model_reasoning_options,
     set_default_model_in_config,
+    set_default_reasoning_effort_in_config,
     sync_auxiliary_model_to_config,
     sync_config_if_needed,
     sync_hermes_tool_timeout_to_config,
@@ -39,6 +43,7 @@ from .core.model_profiles import (
     DEFAULT_NPU_CHAT_LIMIT_PERCENT,
     DEFAULT_NPU_IMAGE_LIMIT_PERCENT,
     DEFAULT_REMEMBER_LAST_CHAT_MODEL,
+    DEFAULT_REMEMBER_REASONING_EFFORT,
     ModelProfileStore,
     recommended_preset_for_model,
 )
@@ -192,23 +197,44 @@ def get_tiiny_status(
         npu_limits = store.get_npu_limits()
         timeouts_cfg = store.get_timeouts()
         remember_last_chat = store.get_remember_last_chat_model()
+        remember_reasoning = store.get_remember_reasoning_effort()
         default_model = read_default_model_from_config(cfg) if cfg.is_file() else None
+        default_reasoning_effort = read_default_reasoning_effort_from_config(cfg) if cfg.is_file() else None
+        default_rec = reg1.records.get(default_model) if default_model else None
+        default_reasoning_options = resolve_model_reasoning_options(default_rec)
+        if default_reasoning_options['supported'] and default_reasoning_effort:
+            default_reasoning_effort = normalize_reasoning_effort_for_model(default_reasoning_effort, default_rec)
         aux_cfg = store.get_auxiliary_settings()
         rec_aux = choose_lightest_auxiliary_model(reg1, exclude_model=default_model)
         eff_aux_model = aux_cfg['model']
-        if eff_aux_model and eff_aux_model not in reg1.records:
+        eff_aux_rec = reg1.records.get(eff_aux_model) if eff_aux_model else None
+        if eff_aux_model and eff_aux_rec is None:
             # Auto-heal deleted auxiliary model if confirmed missing
             eff_aux_model = rec_aux
+            eff_aux_rec = reg1.records.get(eff_aux_model) if eff_aux_model else None
             if cfg.is_file() and aux_cfg['enabled'] and residency_mode == 'multi_fit' and rec_aux:
-                store.set_auxiliary_settings(model=rec_aux)
+                healed_re = resolve_model_reasoning_options(eff_aux_rec)['default_lowest']
+                store.set_auxiliary_settings(model=rec_aux, reasoning_effort=healed_re, clear_reasoning_effort=healed_re is None)
                 sync_auxiliary_model_to_config(
                     cfg,
                     enabled=True,
                     model_id=rec_aux,
+                    reasoning_effort=healed_re,
                     base_url=f'{gw.base_url.rstrip("/")}/v1',
                 )
         elif eff_aux_model is None and aux_cfg['enabled'] and rec_aux:
             eff_aux_model = rec_aux
+            eff_aux_rec = reg1.records.get(eff_aux_model)
+        aux_reasoning_options = resolve_model_reasoning_options(eff_aux_rec)
+        if aux_reasoning_options['supported']:
+            raw_aux_re = aux_cfg.get('reasoning_effort')
+            eff_aux_reasoning = (
+                normalize_reasoning_effort_for_model(raw_aux_re, eff_aux_rec)
+                if raw_aux_re
+                else aux_reasoning_options['default_lowest']
+            )
+        else:
+            eff_aux_reasoning = None
         aux_effective_active = bool(residency_mode == 'multi_fit' and aux_cfg['enabled'] and eff_aux_model)
         image_npu_limit = float(
             health.get('image_npu_limit_percent')
@@ -220,7 +246,10 @@ def get_tiiny_status(
             'ok': True,
             'gateway_url': gw.base_url,
             'default_model': default_model,
+            'default_reasoning_effort': default_reasoning_effort,
+            'default_reasoning_options': default_reasoning_options,
             'remember_last_chat_model': remember_last_chat,
+            'remember_reasoning_effort': remember_reasoning,
             'residency_mode': residency_mode,
             'auxiliary': {
                 'enabled': aux_cfg['enabled'],
@@ -229,6 +258,8 @@ def get_tiiny_status(
                 'model': eff_aux_model,
                 'recommended_model': rec_aux,
                 'keep_resident': aux_cfg['keep_resident'],
+                'reasoning_effort': eff_aux_reasoning,
+                'reasoning_options': aux_reasoning_options,
             },
             'hardware': hw_telemetry,
             'npu_limits': {
@@ -308,6 +339,7 @@ def list_tiiny_models(
                 'model_type': rec.model_type,
                 'params': rec.params,
                 'supported': list(rec.supported),
+                'reasoning_options': resolve_model_reasoning_options(rec),
                 'summary': first_sent,
                 'npu_usage': rec.npu_usage,
                 'declared_context_window': rec.declared_context_window,
@@ -919,7 +951,13 @@ def manage_residency_mode(
                         aux_mid = None
                 if aux_mid:
                     base_v1 = f'{(client.base_url if client else resolve_gateway_url()).rstrip("/")}/v1'
-                    sync_auxiliary_model_to_config(cfg, enabled=True, model_id=aux_mid, base_url=base_v1)
+                    sync_auxiliary_model_to_config(
+                        cfg,
+                        enabled=True,
+                        model_id=aux_mid,
+                        reasoning_effort=aux_cfg.get('reasoning_effort'),
+                        base_url=base_v1,
+                    )
         return {
             'ok': True,
             'residency_mode': saved,
@@ -939,6 +977,7 @@ def manage_auxiliary_model(
     enabled: bool | None = None,
     model_id: str | None = None,
     keep_resident: bool | None = None,
+    reasoning_effort: str | None = None,
     client: GatewayClient | None = None,
     profile_path: Path | None = None,
     config_path: Path | None = None,
@@ -953,12 +992,18 @@ def manage_auxiliary_model(
 
         reg: DynamicRegistry | None = None
         gw_url = resolve_gateway_url()
-        if model_id is not None or (enabled is True and not cur['model']):
+        need_reg = (
+            model_id is not None
+            or reasoning_effort is not None
+            or (enabled is True and (not cur['model'] or cur.get('reasoning_effort') is None))
+        )
+        if need_reg:
             gw = client or resolve_client()
             gw_url = gw.base_url
             reg = DynamicRegistry(gw.catalog(), gw.models())
 
         chosen_model = cur['model']
+        model_changed = False
         if model_id is not None:
             mid = str(model_id).strip()
             if not mid:
@@ -977,6 +1022,7 @@ def manage_auxiliary_model(
                     'error_code': 'NOT_A_CHAT_MODEL',
                     'error': f'Model {mid!r} is not a primary chat/text model (routes={list(rec.routes)}).',
                 }
+            model_changed = (mid != chosen_model)
             chosen_model = mid
             updated = True
 
@@ -989,10 +1035,38 @@ def manage_auxiliary_model(
         if new_enabled and not chosen_model and reg is not None:
             chosen_model = choose_lightest_auxiliary_model(reg, exclude_model=read_default_model_from_config(cfg))
 
+        chosen_rec = reg.records.get(chosen_model) if (reg is not None and chosen_model) else None
+        opts = resolve_model_reasoning_options(chosen_rec) if chosen_rec is not None else None
+
+        new_reasoning: str | None = cur.get('reasoning_effort')
+        clear_reasoning = False
+        if reasoning_effort is not None:
+            if opts is not None:
+                if not opts['supported']:
+                    new_reasoning = None
+                    clear_reasoning = True
+                else:
+                    new_reasoning = normalize_reasoning_effort_for_model(reasoning_effort, chosen_rec)
+            else:
+                r = str(reasoning_effort).strip().lower()
+                new_reasoning = 'none' if r in ('off', 'false', '0', 'disabled') else ('low' if r in ('on', 'true', '1', 'enabled') else r)
+            updated = True
+        elif opts is not None:
+            if not opts['supported']:
+                new_reasoning = None
+                clear_reasoning = True
+            elif model_changed or not new_reasoning:
+                # Default to lowest available reasoning effort (Off if toggleable, else lowest level)
+                new_reasoning = opts['default_lowest']
+            else:
+                new_reasoning = normalize_reasoning_effort_for_model(new_reasoning, chosen_rec)
+
         saved = store.set_auxiliary_settings(
             enabled=new_enabled,
             model=chosen_model,
             keep_resident=keep_resident,
+            reasoning_effort=new_reasoning if not clear_reasoning else None,
+            clear_reasoning_effort=clear_reasoning,
         )
 
         effective_active = bool(residency_mode == 'multi_fit' and saved['enabled'] and saved['model'])
@@ -1002,6 +1076,7 @@ def manage_auxiliary_model(
                 cfg,
                 enabled=effective_active,
                 model_id=saved['model'] if effective_active else None,
+                reasoning_effort=saved.get('reasoning_effort') if effective_active else None,
                 base_url=f'{gw_url.rstrip("/")}/v1',
             )
             cfg_synced = bool(cfg_res.get('ok'))
@@ -1014,6 +1089,8 @@ def manage_auxiliary_model(
             'paused_by_single_model': residency_mode == 'single_model',
             'model': saved['model'],
             'keep_resident': saved['keep_resident'],
+            'reasoning_effort': saved.get('reasoning_effort'),
+            'reasoning_options': opts,
             'defaults': {
                 'enabled': DEFAULT_AUXILIARY_ENABLED,
                 'keep_resident': DEFAULT_AUXILIARY_KEEP_RESIDENT,
@@ -1155,27 +1232,38 @@ def manage_default_model(
     *,
     model_id: str | None = None,
     remember_last_chat_model: bool | None = None,
+    reasoning_effort: str | None = None,
+    remember_reasoning_effort: bool | None = None,
     client: GatewayClient | None = None,
     profile_path: Path | None = None,
     config_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Get or update Hermes `model.default` (for new chats) and `remember_last_chat_model` preference."""
+    """Get or update Hermes `model.default`, `agent.reasoning_effort`, and auto-remember preferences."""
     try:
         store = resolve_profile_store(profile_path)
         cfg = config_path or (resolve_hermes_home() / 'config.yaml')
         updated = False
         prev_default = read_default_model_from_config(cfg)
+        prev_reasoning = read_default_reasoning_effort_from_config(cfg)
 
         if remember_last_chat_model is not None:
             store.set_remember_last_chat_model(bool(remember_last_chat_model))
             updated = True
 
+        if remember_reasoning_effort is not None:
+            store.set_remember_reasoning_effort(bool(remember_reasoning_effort))
+            updated = True
+
+        reg: DynamicRegistry | None = None
+        if model_id is not None or reasoning_effort is not None:
+            gw = client or resolve_client()
+            reg = DynamicRegistry(gw.catalog(), gw.models())
+
         if model_id is not None:
             mid = str(model_id).strip()
             if not mid:
                 return {'ok': False, 'error_code': 'MODEL_ID_REQUIRED', 'error': 'model_id cannot be empty.'}
-            gw = client or resolve_client()
-            reg = DynamicRegistry(gw.catalog(), gw.models())
+            assert reg is not None
             rec = reg.records.get(mid)
             if rec is None or not rec.installed_ready:
                 return {
@@ -1202,13 +1290,39 @@ def manage_default_model(
                 }
             updated = True
 
+        cur_default = read_default_model_from_config(cfg)
+        if reasoning_effort is not None:
+            re_res = set_default_reasoning_effort_in_config(
+                cfg,
+                reasoning_effort,
+                registry=reg,
+                model_id=cur_default,
+            )
+            if not re_res.get('ok'):
+                return {
+                    'ok': False,
+                    'error_code': str(re_res.get('reason') or 'REASONING_UPDATE_FAILED'),
+                    'error': f'Failed to update agent.reasoning_effort in {cfg}: {re_res.get("reason")}',
+                }
+            updated = True
+
+        eff_opts = (
+            resolve_model_reasoning_options(reg.records.get(cur_default))
+            if (reg is not None and cur_default)
+            else None
+        )
         return {
             'ok': True,
             'updated': updated,
-            'default_model': read_default_model_from_config(cfg),
+            'default_model': cur_default,
             'previous_default': prev_default,
+            'default_reasoning_effort': read_default_reasoning_effort_from_config(cfg),
+            'previous_reasoning_effort': prev_reasoning,
+            'default_reasoning_options': eff_opts,
             'remember_last_chat_model': store.get_remember_last_chat_model(),
             'default_remember_last_chat_model': DEFAULT_REMEMBER_LAST_CHAT_MODEL,
+            'remember_reasoning_effort': store.get_remember_reasoning_effort(),
+            'default_remember_reasoning_effort': DEFAULT_REMEMBER_REASONING_EFFORT,
             'config_path': str(cfg),
             'store_path': str(store.path),
         }
@@ -1426,16 +1540,19 @@ def format_slash_output(subcmd: str, payload: dict[str, Any]) -> str:
 
     if subcmd == 'default':
         dm = payload.get('default_model') or 'unset'
+        dre = payload.get('default_reasoning_effort') or 'unset'
         rem = 'ON' if payload.get('remember_last_chat_model', True) else 'OFF'
+        rem_r = 'ON' if payload.get('remember_reasoning_effort', True) else 'OFF'
         tag = ' (updated — active immediately for new chats)' if payload.get('updated') else ''
-        return f"Tiiny default chat model: {dm} | auto-remember last chat: {rem}{tag}"
+        return f"Tiiny default chat model: {dm} (reasoning={dre}) | remember model: {rem} | remember reasoning: {rem_r}{tag}"
 
     if subcmd == 'auxiliary':
         en = 'ON' if payload.get('enabled', True) else 'OFF'
         keep = 'keep_resident' if payload.get('keep_resident', True) else 'unload_after_use'
         mdl = payload.get('model') or 'auto'
+        re_eff = payload.get('reasoning_effort') or 'none'
         paused = ' [PAUSED in single_model mode]' if payload.get('paused_by_single_model') else ''
         tag = ' (updated — active immediately)' if payload.get('updated') else ''
-        return f"Tiiny auxiliary model (KV-cache protection): {en} | model={mdl} | policy={keep}{paused}{tag}"
+        return f"Tiiny auxiliary model (KV-cache protection): {en} | model={mdl} (reasoning={re_eff}) | policy={keep}{paused}{tag}"
 
     return json.dumps(payload, indent=2, sort_keys=True)

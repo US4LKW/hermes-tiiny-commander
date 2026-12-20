@@ -28,8 +28,12 @@ import urllib.request
 
 from .core.config_sync import (
     is_tiiny_base_url,
+    normalize_reasoning_effort_for_model,
     read_default_model_from_config,
+    read_default_reasoning_effort_from_config,
+    resolve_model_reasoning_options,
     set_default_model_in_config,
+    set_default_reasoning_effort_in_config,
 )
 from .core.dynamic_registry import DynamicRegistry
 from .core.gateway_client import GatewayError
@@ -42,6 +46,7 @@ _CACHE: dict[str, Any] = {'fetched_at': 0.0, 'registry': None}
 _CACHE_TTL_S = 30.0
 _OFF_TOKENS = frozenset(('none', 'off'))
 _DEFAULT_MODEL_CACHE: dict[str, Any] = {'path': '', 'mtime_ns': -1, 'default': None}
+_DEFAULT_REASONING_CACHE: dict[str, Any] = {'path': '', 'mtime_ns': -1, 'effort': None}
 
 
 def _is_primary_chat_session(session_id: str | None, hermes_home: Path) -> bool:
@@ -119,6 +124,81 @@ def _maybe_remember_last_chat_model(
                 _DEFAULT_MODEL_CACHE['mtime_ns'] = -1
     except Exception as exc:
         logger.debug('tiiny-integration remember_last_chat_model skipped: %s', exc)
+
+
+def _maybe_remember_reasoning_effort(
+    request: dict[str, Any],
+    target_model: str,
+    *,
+    rec: Any,
+    store: Any,
+    registry: DynamicRegistry | None,
+    session_id: str | None,
+    config_path: Path | None = None,
+) -> None:
+    """Persist the last reasoning_effort used in a primary chat session into config.yaml `agent.reasoning_effort`.
+
+    Only runs for top-level user chats on models that support reasoning (so switching to a non-reasoning
+    model like Qwen3-Coder-Next or running auxiliary calls never overwrites the user's saved effort).
+    """
+    try:
+        if not session_id:
+            return
+        if not hasattr(store, 'get_remember_reasoning_effort') or not store.get_remember_reasoning_effort():
+            return
+        if rec is None or not rec.installed_ready:
+            return
+        if 'text' not in rec.routes or 'prompt_enhance' in rec.routes:
+            return
+        info = resolve_model_reasoning_options(rec)
+        if not info['supported']:
+            return
+        hhome = config_path.parent if config_path is not None else resolve_hermes_home()
+        if not _is_primary_chat_session(session_id, hhome):
+            return
+
+        extra_body = request.get('extra_body') if isinstance(request.get('extra_body'), dict) else {}
+        raw_eff = request.get('reasoning_effort')
+        if raw_eff is None:
+            raw_eff = extra_body.get('reasoning_effort')
+        if raw_eff is None:
+            ctk = extra_body.get('chat_template_kwargs')
+            if isinstance(ctk, dict) and isinstance(ctk.get('enable_thinking'), bool):
+                raw_eff = 'on' if ctk['enable_thinking'] else 'none'
+        if raw_eff is None:
+            return
+        raw_str = str(raw_eff).strip().lower()
+        if not raw_str or raw_str in ('auto', 'default'):
+            return
+        norm_eff = normalize_reasoning_effort_for_model(raw_str, rec)
+        if not norm_eff:
+            return
+
+        cfg_p = config_path or (hhome / 'config.yaml')
+        if not cfg_p.is_file() or cfg_p.is_symlink():
+            return
+        st = cfg_p.stat()
+        cfg_key = str(cfg_p)
+        if _DEFAULT_REASONING_CACHE['path'] == cfg_key and _DEFAULT_REASONING_CACHE['mtime_ns'] == st.st_mtime_ns:
+            cur_eff = _DEFAULT_REASONING_CACHE['effort']
+        else:
+            cur_eff = read_default_reasoning_effort_from_config(cfg_p)
+            _DEFAULT_REASONING_CACHE['path'] = cfg_key
+            _DEFAULT_REASONING_CACHE['mtime_ns'] = st.st_mtime_ns
+            _DEFAULT_REASONING_CACHE['effort'] = cur_eff
+        if cur_eff == norm_eff:
+            return
+        res = set_default_reasoning_effort_in_config(cfg_p, norm_eff, registry=registry, model_id=target_model)
+        if res.get('ok'):
+            try:
+                st2 = cfg_p.stat()
+                _DEFAULT_REASONING_CACHE['path'] = cfg_key
+                _DEFAULT_REASONING_CACHE['mtime_ns'] = st2.st_mtime_ns
+                _DEFAULT_REASONING_CACHE['effort'] = norm_eff
+            except OSError:
+                _DEFAULT_REASONING_CACHE['mtime_ns'] = -1
+    except Exception as exc:
+        logger.debug('tiiny-integration remember_reasoning_effort skipped: %s', exc)
 
 
 def _get_cached_registry() -> DynamicRegistry | None:
@@ -275,6 +355,15 @@ def rewrite_tiiny_request(
     rec = reg.records.get(target_model) if reg is not None else None
 
     _maybe_remember_last_chat_model(
+        target_model,
+        rec=rec,
+        store=store,
+        registry=reg,
+        session_id=session_id,
+        config_path=config_path,
+    )
+    _maybe_remember_reasoning_effort(
+        request,
         target_model,
         rec=rec,
         store=store,

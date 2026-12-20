@@ -384,12 +384,29 @@ function TiinyLabPage({ rest }) {
     })
   }
 
+  function setDefaultReasoning(effort) {
+    if (!effort) return
+    postAction('/default-model', { reasoning_effort: effort }, res => {
+      setNotice(`Default reasoning effort set to ${res.default_reasoning_effort} — new WebApp & TUI chats will start with this level.`)
+    })
+  }
+
+  function toggleRememberReasoning(nextVal) {
+    postAction('/default-model', { remember_reasoning_effort: Boolean(nextVal) }, res => {
+      const msg = res.remember_reasoning_effort
+        ? 'ON — switching reasoning effort in a primary chat automatically updates Default.'
+        : 'OFF — Default reasoning stays pinned to the level selected here for every new chat.'
+      setNotice(`Auto-remember reasoning effort: ${msg}`)
+    })
+  }
+
   function updateAuxiliary(patch) {
     postAction('/auxiliary', patch, res => {
+      const reTag = res.reasoning_effort ? `, reasoning=${res.reasoning_effort}` : ''
       const st = res.paused_by_single_model
         ? 'saved (paused while Single-Model Only mode is active)'
         : (res.enabled
-            ? `ON (${res.model || 'auto'}, ${res.keep_resident ? 'keep resident' : 'unload after each call'})`
+            ? `ON (${res.model || 'auto'}${reTag}, ${res.keep_resident ? 'keep resident' : 'unload after each call'})`
             : 'OFF (using KV-cache prompt stabilization only)')
       setNotice(`Auxiliary Model (KV-Cache Protection): ${st}`)
     })
@@ -407,10 +424,15 @@ function TiinyLabPage({ rest }) {
   const aux = (status && status.auxiliary) || {}
   const residencyMode = (status && status.residency_mode) || 'multi_fit'
   const defaultModel = (status && status.default_model) || ''
+  const defaultReasoning = (status && status.default_reasoning_effort) || ''
+  const defaultReasoningOpts = (status && status.default_reasoning_options) || { supported: false, options: [] }
   const rememberLastChat = status && status.remember_last_chat_model !== undefined ? Boolean(status.remember_last_chat_model) : true
+  const rememberReasoning = status && status.remember_reasoning_effort !== undefined ? Boolean(status.remember_reasoning_effort) : true
   const auxEnabled = aux.enabled !== undefined ? Boolean(aux.enabled) : true
   const auxKeepResident = aux.keep_resident !== undefined ? Boolean(aux.keep_resident) : true
   const auxModel = aux.model || ''
+  const auxReasoning = aux.reasoning_effort || ''
+  const auxReasoningOpts = aux.reasoning_options || { supported: false, options: [] }
   const auxPaused = Boolean(aux.paused_by_single_model || residencyMode === 'single_model')
 
   const chatModels = models.filter(m => {
@@ -574,51 +596,105 @@ function TiinyLabPage({ rest }) {
               ]
             }),
 
-            // Default Chat Model + Remember Last Chat Switch
+            // Default Chat Model + Default Reasoning + Remember Switches
             jsxs('div', {
-              className: 'border-t border-(--ui-border) pt-3 flex flex-wrap items-end justify-between gap-4',
+              className: 'border-t border-(--ui-border) pt-3 space-y-2.5',
               children: [
                 jsxs('div', {
-                  className: 'min-w-[260px] flex-1 max-w-md',
+                  className: 'flex flex-wrap items-end gap-3',
                   children: [
-                    jsx(FieldLabel, { children: 'Default Chat Model (new chats)' }),
-                    jsxs('select', {
-                      className: 'w-full rounded-md border border-(--ui-border) bg-background px-2.5 py-1.5 text-sm font-mono text-foreground focus:outline-none focus:ring-2 focus:ring-ring',
-                      disabled: busy || chatModels.length === 0,
-                      value: defaultModel,
-                      onChange: e => setDefaultModel(e.target.value),
+                    jsxs('div', {
+                      className: 'min-w-[260px] flex-1 max-w-md',
                       children: [
-                        !defaultModel ? jsx('option', { value: '', children: '(Select default chat model)' }) : null,
-                        defaultModel && !hasDefaultInList ? jsx('option', { value: defaultModel, children: `${defaultModel} (not installed)` }) : null,
-                        chatModels.map(cm => jsx('option', {
-                          key: cm.model_id,
-                          value: cm.model_id,
-                          children: cm.model_id + (cm.resident ? ' [RUNNING]' : '')
-                        }))
+                        jsx(FieldLabel, { children: 'Default Chat Model (new chats)' }),
+                        jsxs('select', {
+                          className: 'w-full rounded-md border border-(--ui-border) bg-background px-2.5 py-1.5 text-sm font-mono text-foreground focus:outline-none focus:ring-2 focus:ring-ring',
+                          disabled: busy || chatModels.length === 0,
+                          value: defaultModel,
+                          onChange: e => setDefaultModel(e.target.value),
+                          children: [
+                            !defaultModel ? jsx('option', { value: '', children: '(Select default chat model)' }) : null,
+                            defaultModel && !hasDefaultInList ? jsx('option', { value: defaultModel, children: `${defaultModel} (not installed)` }) : null,
+                            chatModels.map(cm => jsx('option', {
+                              key: cm.model_id,
+                              value: cm.model_id,
+                              children: cm.model_id + (cm.resident ? ' [RUNNING]' : '')
+                            }))
+                          ]
+                        })
+                      ]
+                    }),
+                    jsxs('div', {
+                      className: 'min-w-[170px] w-48',
+                      children: [
+                        jsx(FieldLabel, { children: 'Default Reasoning' }),
+                        jsxs('select', {
+                          className: 'w-full rounded-md border border-(--ui-border) bg-background px-2.5 py-1.5 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50',
+                          disabled: busy || !defaultReasoningOpts.supported,
+                          value: defaultReasoningOpts.supported ? (defaultReasoning || defaultReasoningOpts.default_lowest || '') : '',
+                          onChange: e => setDefaultReasoning(e.target.value),
+                          children: !defaultReasoningOpts.supported
+                            ? [jsx('option', { value: '', children: 'Not supported' })]
+                            : (defaultReasoningOpts.options || []).map(opt => jsx('option', {
+                                key: opt.value,
+                                value: opt.value,
+                                children: opt.label
+                              }))
+                        })
                       ]
                     })
                   ]
                 }),
                 jsxs('div', {
-                  className: 'flex items-center gap-3 rounded-lg border border-(--ui-border) px-3 py-2',
+                  className: 'flex flex-wrap items-center gap-3',
                   children: [
-                    jsx(Switch, {
-                      checked: rememberLastChat,
-                      disabled: busy,
-                      onCheckedChange: val => toggleRememberLastChat(val)
+                    jsxs('div', {
+                      className: 'flex items-center gap-2.5 rounded-lg border border-(--ui-border) px-3 py-2',
+                      children: [
+                        jsx(Switch, {
+                          checked: rememberLastChat,
+                          disabled: busy,
+                          onCheckedChange: val => toggleRememberLastChat(val)
+                        }),
+                        jsxs('div', {
+                          className: 'text-xs',
+                          children: [
+                            jsx('div', {
+                              className: 'font-medium',
+                              children: rememberLastChat ? 'Remember Last Chat: ON' : 'Remember Last Chat: OFF'
+                            }),
+                            jsx('div', {
+                              className: 'text-(--ui-text-secondary)',
+                              children: rememberLastChat
+                                ? 'Primary chat model switches update Default automatically.'
+                                : 'Pinned — new chats always open with the Default model selected here.'
+                            })
+                          ]
+                        })
+                      ]
                     }),
                     jsxs('div', {
-                      className: 'text-xs',
+                      className: 'flex items-center gap-2.5 rounded-lg border border-(--ui-border) px-3 py-2',
                       children: [
-                        jsx('div', {
-                          className: 'font-medium',
-                          children: rememberLastChat ? 'Remember Last Chat: ON' : 'Remember Last Chat: OFF'
+                        jsx(Switch, {
+                          checked: rememberReasoning,
+                          disabled: busy,
+                          onCheckedChange: val => toggleRememberReasoning(val)
                         }),
-                        jsx('div', {
-                          className: 'text-(--ui-text-secondary)',
-                          children: rememberLastChat
-                            ? 'Primary chat model switches update Default automatically (subagents ignored).'
-                            : 'Pinned — new chats always open with the Default model selected here.'
+                        jsxs('div', {
+                          className: 'text-xs',
+                          children: [
+                            jsx('div', {
+                              className: 'font-medium',
+                              children: rememberReasoning ? 'Remember Reasoning: ON' : 'Remember Reasoning: OFF'
+                            }),
+                            jsx('div', {
+                              className: 'text-(--ui-text-secondary)',
+                              children: rememberReasoning
+                                ? 'Primary chat effort switches update Default Reasoning automatically.'
+                                : 'Pinned — new chats always start with the Default Reasoning level selected here.'
+                            })
+                          ]
                         })
                       ]
                     })
@@ -632,7 +708,7 @@ function TiinyLabPage({ rest }) {
               className: 'border-t border-(--ui-border) pt-3 space-y-2.5',
               children: [
                 jsxs('div', {
-                  className: 'flex flex-wrap items-end justify-between gap-4',
+                  className: 'flex flex-wrap items-end gap-3',
                   children: [
                     jsxs('div', {
                       className: 'min-w-[260px] flex-1 max-w-md',
@@ -660,57 +736,76 @@ function TiinyLabPage({ rest }) {
                       ]
                     }),
                     jsxs('div', {
-                      className: 'flex flex-wrap items-center gap-3',
+                      className: 'min-w-[170px] w-48',
                       children: [
-                        jsxs('div', {
-                          className: 'flex items-center gap-2.5 rounded-lg border border-(--ui-border) px-3 py-2',
-                          children: [
-                            jsx(Switch, {
-                              checked: auxEnabled && !auxPaused,
-                              disabled: busy || auxPaused,
-                              onCheckedChange: val => updateAuxiliary({ enabled: val })
-                            }),
-                            jsxs('div', {
-                              className: 'text-xs',
-                              children: [
-                                jsx('div', {
-                                  className: 'font-medium',
-                                  children: auxPaused
-                                    ? 'Auxiliary: Paused (Single-Model)'
-                                    : (auxEnabled ? 'Auxiliary Model: ON' : 'Auxiliary Model: OFF')
-                                }),
-                                jsx('div', {
-                                  className: 'text-(--ui-text-secondary)',
-                                  children: auxPaused
-                                    ? 'Disabled in Single-Model Only mode.'
-                                    : (auxEnabled ? 'Routes approval, compression & review off main KV-cache.' : 'Uses main model + prompt stabilization only.')
-                                })
-                              ]
-                            })
-                          ]
+                        jsx(FieldLabel, { children: 'Auxiliary Reasoning' }),
+                        jsxs('select', {
+                          className: 'w-full rounded-md border border-(--ui-border) bg-background px-2.5 py-1.5 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50',
+                          disabled: busy || auxPaused || !auxEnabled || !auxReasoningOpts.supported,
+                          value: auxReasoningOpts.supported ? (auxReasoning || auxReasoningOpts.default_lowest || '') : '',
+                          onChange: e => updateAuxiliary({ reasoning_effort: e.target.value }),
+                          children: !auxReasoningOpts.supported
+                            ? [jsx('option', { value: '', children: 'Not supported' })]
+                            : (auxReasoningOpts.options || []).map(opt => jsx('option', {
+                                key: opt.value,
+                                value: opt.value,
+                                children: opt.label
+                              }))
+                        })
+                      ]
+                    })
+                  ]
+                }),
+                jsxs('div', {
+                  className: 'flex flex-wrap items-center gap-3',
+                  children: [
+                    jsxs('div', {
+                      className: 'flex items-center gap-2.5 rounded-lg border border-(--ui-border) px-3 py-2',
+                      children: [
+                        jsx(Switch, {
+                          checked: auxEnabled && !auxPaused,
+                          disabled: busy || auxPaused,
+                          onCheckedChange: val => updateAuxiliary({ enabled: val })
                         }),
                         jsxs('div', {
-                          className: 'flex items-center gap-2.5 rounded-lg border border-(--ui-border) px-3 py-2',
+                          className: 'text-xs',
                           children: [
-                            jsx(Switch, {
-                              checked: auxKeepResident,
-                              disabled: busy || auxPaused || !auxEnabled,
-                              onCheckedChange: val => updateAuxiliary({ keep_resident: val })
+                            jsx('div', {
+                              className: 'font-medium',
+                              children: auxPaused
+                                ? 'Auxiliary: Paused (Single-Model)'
+                                : (auxEnabled ? 'Auxiliary Model: ON' : 'Auxiliary Model: OFF')
                             }),
-                            jsxs('div', {
-                              className: 'text-xs',
-                              children: [
-                                jsx('div', {
-                                  className: 'font-medium',
-                                  children: auxKeepResident ? 'Keep Auxiliary Resident: ON' : 'Keep Auxiliary Resident: OFF'
-                                }),
-                                jsx('div', {
-                                  className: 'text-(--ui-text-secondary)',
-                                  children: auxKeepResident
-                                    ? 'Instant ~0.3s service calls; LRU auto-evicts if RAM needed.'
-                                    : 'Unloads right after each service call to free NPU RAM.'
-                                })
-                              ]
+                            jsx('div', {
+                              className: 'text-(--ui-text-secondary)',
+                              children: auxPaused
+                                ? 'Disabled in Single-Model Only mode.'
+                                : (auxEnabled ? 'Routes approval, compression & review off main KV-cache.' : 'Uses main model + prompt stabilization only.')
+                            })
+                          ]
+                        })
+                      ]
+                    }),
+                    jsxs('div', {
+                      className: 'flex items-center gap-2.5 rounded-lg border border-(--ui-border) px-3 py-2',
+                      children: [
+                        jsx(Switch, {
+                          checked: auxKeepResident,
+                          disabled: busy || auxPaused || !auxEnabled,
+                          onCheckedChange: val => updateAuxiliary({ keep_resident: val })
+                        }),
+                        jsxs('div', {
+                          className: 'text-xs',
+                          children: [
+                            jsx('div', {
+                              className: 'font-medium',
+                              children: auxKeepResident ? 'Keep Auxiliary Resident: ON' : 'Keep Auxiliary Resident: OFF'
+                            }),
+                            jsx('div', {
+                              className: 'text-(--ui-text-secondary)',
+                              children: auxKeepResident
+                                ? 'Instant ~0.3s service calls; LRU auto-evicts if RAM needed.'
+                                : 'Unloads right after each service call to free NPU RAM.'
                             })
                           ]
                         })

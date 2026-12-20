@@ -47,8 +47,10 @@ MIN_IMAGE_TIMEOUT_SECONDS = 120
 MIN_HERMES_TOOL_TIMEOUT_SECONDS = 180
 MAX_TIMEOUT_SECONDS = 3600
 DEFAULT_REMEMBER_LAST_CHAT_MODEL = True
+DEFAULT_REMEMBER_REASONING_EFFORT = True
 DEFAULT_AUXILIARY_ENABLED = True
 DEFAULT_AUXILIARY_KEEP_RESIDENT = True
+VALID_REASONING_EFFORT_VALUES = frozenset(('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'))
 
 
 def _validate_npu_limit(value: Any, *, code: str) -> float:
@@ -282,6 +284,11 @@ class ModelProfileStore:
             'image_generation_timeout_seconds': DEFAULT_IMAGE_TIMEOUT_SECONDS,
             'hermes_tool_timeout_seconds': DEFAULT_HERMES_TOOL_TIMEOUT_SECONDS,
             'remember_last_chat_model': DEFAULT_REMEMBER_LAST_CHAT_MODEL,
+            'remember_reasoning_effort': DEFAULT_REMEMBER_REASONING_EFFORT,
+            'auxiliary_enabled': DEFAULT_AUXILIARY_ENABLED,
+            'auxiliary_model': None,
+            'auxiliary_keep_resident': DEFAULT_AUXILIARY_KEEP_RESIDENT,
+            'auxiliary_reasoning_effort': None,
         }
         if not self.path.exists():
             return {'schema': 1, 'gateway_settings': dict(default_gw), 'models': {}}
@@ -329,12 +336,18 @@ class ModelProfileStore:
             tool_to = min(MAX_TIMEOUT_SECONDS, img_to)
         raw_rem = gw_set.get('remember_last_chat_model', DEFAULT_REMEMBER_LAST_CHAT_MODEL)
         remember_last = raw_rem if isinstance(raw_rem, bool) else DEFAULT_REMEMBER_LAST_CHAT_MODEL
+        raw_rem_reason = gw_set.get('remember_reasoning_effort', DEFAULT_REMEMBER_REASONING_EFFORT)
+        remember_reasoning = raw_rem_reason if isinstance(raw_rem_reason, bool) else DEFAULT_REMEMBER_REASONING_EFFORT
         raw_aux_en = gw_set.get('auxiliary_enabled', DEFAULT_AUXILIARY_ENABLED)
         aux_enabled = raw_aux_en if isinstance(raw_aux_en, bool) else DEFAULT_AUXILIARY_ENABLED
         raw_aux_model = gw_set.get('auxiliary_model')
         aux_model = str(raw_aux_model).strip() if isinstance(raw_aux_model, str) and raw_aux_model.strip() else None
         raw_aux_keep = gw_set.get('auxiliary_keep_resident', DEFAULT_AUXILIARY_KEEP_RESIDENT)
         aux_keep = raw_aux_keep if isinstance(raw_aux_keep, bool) else DEFAULT_AUXILIARY_KEEP_RESIDENT
+        raw_aux_reason = gw_set.get('auxiliary_reasoning_effort')
+        aux_reason: str | None = None
+        if isinstance(raw_aux_reason, str) and raw_aux_reason.strip().lower() in VALID_REASONING_EFFORT_VALUES:
+            aux_reason = raw_aux_reason.strip().lower()
         return {
             'schema': 1,
             'gateway_settings': {
@@ -344,9 +357,11 @@ class ModelProfileStore:
                 'image_generation_timeout_seconds': img_to,
                 'hermes_tool_timeout_seconds': tool_to,
                 'remember_last_chat_model': remember_last,
+                'remember_reasoning_effort': remember_reasoning,
                 'auxiliary_enabled': aux_enabled,
                 'auxiliary_model': aux_model,
                 'auxiliary_keep_resident': aux_keep,
+                'auxiliary_reasoning_effort': aux_reason,
             },
             'models': copy.deepcopy(raw['models']),
         }
@@ -384,12 +399,23 @@ class ModelProfileStore:
         self._write_locked(doc)
         return enabled
 
+    def get_remember_reasoning_effort(self) -> bool:
+        return bool(self._load_doc()['gateway_settings'].get('remember_reasoning_effort', DEFAULT_REMEMBER_REASONING_EFFORT))
+
+    def set_remember_reasoning_effort(self, enabled: bool) -> bool:
+        need(isinstance(enabled, bool), 'INVALID_REMEMBER_REASONING_EFFORT')
+        doc = self._load_doc()
+        doc['gateway_settings']['remember_reasoning_effort'] = enabled
+        self._write_locked(doc)
+        return enabled
+
     def get_auxiliary_settings(self) -> dict[str, Any]:
         gw = self._load_doc()['gateway_settings']
         return {
             'enabled': bool(gw.get('auxiliary_enabled', DEFAULT_AUXILIARY_ENABLED)),
             'model': gw.get('auxiliary_model'),
             'keep_resident': bool(gw.get('auxiliary_keep_resident', DEFAULT_AUXILIARY_KEEP_RESIDENT)),
+            'reasoning_effort': gw.get('auxiliary_reasoning_effort'),
         }
 
     def set_auxiliary_settings(
@@ -399,6 +425,8 @@ class ModelProfileStore:
         model: str | None = None,
         clear_model: bool = False,
         keep_resident: bool | None = None,
+        reasoning_effort: str | None = None,
+        clear_reasoning_effort: bool = False,
     ) -> dict[str, Any]:
         doc = self._load_doc()
         gw = doc['gateway_settings']
@@ -413,11 +441,18 @@ class ModelProfileStore:
         if keep_resident is not None:
             need(isinstance(keep_resident, bool), 'INVALID_AUXILIARY_KEEP_RESIDENT')
             gw['auxiliary_keep_resident'] = keep_resident
+        if clear_reasoning_effort:
+            gw['auxiliary_reasoning_effort'] = None
+        elif reasoning_effort is not None:
+            r = str(reasoning_effort).strip().lower()
+            need(r in VALID_REASONING_EFFORT_VALUES, f'INVALID_AUXILIARY_REASONING_EFFORT:{r}')
+            gw['auxiliary_reasoning_effort'] = r
         self._write_locked(doc)
         return {
             'enabled': bool(gw.get('auxiliary_enabled', DEFAULT_AUXILIARY_ENABLED)),
             'model': gw.get('auxiliary_model'),
             'keep_resident': bool(gw.get('auxiliary_keep_resident', DEFAULT_AUXILIARY_KEEP_RESIDENT)),
+            'reasoning_effort': gw.get('auxiliary_reasoning_effort'),
         }
 
     def _write_locked(self, doc: dict[str, Any]) -> None:

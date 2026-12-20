@@ -830,6 +830,214 @@ def set_default_model_in_config(
             os.close(lfd)
 
 
+_REASONING_LEVEL_ORDER: tuple[str, ...] = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+_REASONING_LEVEL_LABELS: dict[str, str] = {
+    'none': 'Off',
+    'minimal': 'Minimal',
+    'low': 'Low',
+    'medium': 'Medium',
+    'high': 'High',
+    'xhigh': 'XHigh',
+    'max': 'Max',
+}
+
+
+def resolve_model_reasoning_options(rec: Any | None) -> dict[str, Any]:
+    """Describe the exact Hermes-valid reasoning_effort options supported by a Tiiny model record."""
+    if rec is None:
+        return {
+            'supported': False,
+            'toggle_only': False,
+            'can_turn_off': False,
+            'options': [],
+            'default_lowest': None,
+        }
+    modes = tuple(getattr(rec, 'thinking_modes', ()) or ())
+    can_turn_off = 'off' in modes
+    toggleable = ('off' in modes and 'on' in modes)
+    raw_levels = [m[6:] for m in modes if isinstance(m, str) and m.startswith('level:')]
+    ordered_levels = [lv for lv in _REASONING_LEVEL_ORDER if lv in raw_levels] + [
+        lv for lv in raw_levels if lv not in _REASONING_LEVEL_ORDER
+    ]
+
+    if not ordered_levels and not toggleable:
+        return {
+            'supported': False,
+            'toggle_only': False,
+            'can_turn_off': False,
+            'options': [],
+            'default_lowest': None,
+        }
+
+    if toggleable and not ordered_levels:
+        return {
+            'supported': True,
+            'toggle_only': True,
+            'can_turn_off': True,
+            'options': [
+                {'value': 'none', 'label': 'Off (Fast)'},
+                {'value': 'low', 'label': 'On (Thinking)'},
+            ],
+            'default_lowest': 'none',
+        }
+
+    opts: list[dict[str, str]] = []
+    if can_turn_off:
+        opts.append({'value': 'none', 'label': 'Off'})
+    for lv in ordered_levels:
+        opts.append({'value': lv, 'label': _REASONING_LEVEL_LABELS.get(lv, lv.capitalize())})
+    default_lowest = 'none' if can_turn_off else ordered_levels[0]
+    return {
+        'supported': True,
+        'toggle_only': False,
+        'can_turn_off': can_turn_off,
+        'options': opts,
+        'default_lowest': default_lowest,
+    }
+
+
+def normalize_reasoning_effort_for_model(effort: Any, rec: Any | None) -> str | None:
+    """Normalize a user/API reasoning effort value to a valid Hermes wire value for `rec`."""
+    info = resolve_model_reasoning_options(rec)
+    if not info['supported']:
+        return None
+    valid_vals = [o['value'] for o in info['options']]
+    raw = str(effort or '').strip().lower()
+    if raw in ('off', 'false', '0', 'disabled', 'none'):
+        return 'none' if 'none' in valid_vals else valid_vals[0]
+    if raw in ('on', 'true', '1', 'enabled'):
+        if info['toggle_only']:
+            return 'low'
+        non_none = [v for v in valid_vals if v != 'none']
+        return 'low' if 'low' in non_none else (non_none[0] if non_none else valid_vals[0])
+    if raw in valid_vals:
+        return raw
+    if info['toggle_only']:
+        return 'low' if raw in _REASONING_LEVEL_ORDER else info['default_lowest']
+    non_none = [v for v in valid_vals if v != 'none']
+    if not non_none:
+        return valid_vals[0]
+    if raw in ('minimal', 'low', 'medium'):
+        for cand in ('low', 'minimal', 'medium', 'high', 'xhigh', 'max'):
+            if cand in non_none:
+                return cand
+    elif raw in ('high', 'xhigh', 'max'):
+        for cand in ('high', 'xhigh', 'max', 'medium', 'low', 'minimal'):
+            if cand in non_none:
+                return cand
+    return info['default_lowest']
+
+
+def read_default_reasoning_effort_from_config(config_path: Path) -> str | None:
+    """Read `agent.reasoning_effort` from Hermes config.yaml (or None if unset/unreadable)."""
+    path = Path(config_path)
+    if not path.is_file() or path.is_symlink():
+        return None
+    yaml = _get_yaml_module()
+    if yaml is None:
+        return None
+    try:
+        cfg = yaml.safe_load(path.read_bytes().decode('utf-8'))
+    except Exception:
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    agent_sec = cfg.get('agent')
+    if not isinstance(agent_sec, dict):
+        return None
+    val = agent_sec.get('reasoning_effort')
+    if isinstance(val, str) and val.strip():
+        return val.strip().lower()
+    return None
+
+
+def set_default_reasoning_effort_in_config(
+    config_path: Path,
+    reasoning_effort: str,
+    *,
+    registry: DynamicRegistry | None = None,
+    model_id: str | None = None,
+    lock_path: Path | None = None,
+) -> dict[str, Any]:
+    """Atomically update `agent.reasoning_effort` in Hermes config.yaml under config.yaml.lock."""
+    raw_eff = str(reasoning_effort or '').strip().lower()
+    if not raw_eff:
+        return {'ok': False, 'modified': False, 'reason': 'REASONING_EFFORT_REQUIRED'}
+    path = Path(config_path)
+    if not path.is_file() or path.is_symlink():
+        return {'ok': False, 'modified': False, 'reason': 'CONFIG_MISSING'}
+    yaml = _get_yaml_module()
+    if yaml is None:
+        return {'ok': False, 'modified': False, 'reason': 'YAML_MODULE_UNAVAILABLE'}
+
+    lpath = Path(lock_path) if lock_path is not None else path.parent / f'{path.name}.lock'
+    lfd = os.open(lpath, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.fchmod(lfd, 0o600)
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+
+        st = path.lstat()
+        need(not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode), 'CONFIG_NOT_REGULAR_FILE')
+        cfg = yaml.safe_load(path.read_bytes().decode('utf-8'))
+        need(isinstance(cfg, dict), 'CONFIG_YAML_INVALID')
+
+        target_mid = str(model_id or '').strip()
+        if not target_mid and isinstance(cfg.get('model'), dict):
+            target_mid = str(cfg['model'].get('default') or '').strip()
+
+        target_eff = raw_eff
+        if registry is not None and target_mid and target_mid in registry.records:
+            norm = normalize_reasoning_effort_for_model(raw_eff, registry.records[target_mid])
+            if norm is None:
+                return {
+                    'ok': False,
+                    'modified': False,
+                    'reason': 'MODEL_DOES_NOT_SUPPORT_REASONING',
+                    'reasoning_effort': read_default_reasoning_effort_from_config(path),
+                }
+            target_eff = norm
+        elif target_eff in ('off', 'false', '0', 'disabled'):
+            target_eff = 'none'
+        elif target_eff in ('on', 'true', '1', 'enabled'):
+            target_eff = 'low'
+
+        agent_sec = copy.deepcopy(cfg.get('agent')) if isinstance(cfg.get('agent'), dict) else {}
+        prev_eff = str(agent_sec.get('reasoning_effort') or '').strip().lower() or None
+        if prev_eff == target_eff:
+            return {
+                'ok': True,
+                'modified': False,
+                'previous_reasoning_effort': prev_eff,
+                'reasoning_effort': target_eff,
+            }
+
+        agent_sec['reasoning_effort'] = target_eff
+        cfg['agent'] = agent_sec
+
+        after_bytes = yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True).encode('utf-8')
+        tmp_path = path.parent / f'.{path.name}.tiiny-re.{os.getpid()}.tmp'
+        tfd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.write(tfd, after_bytes)
+            os.fsync(tfd)
+        finally:
+            os.close(tfd)
+        os.chmod(tmp_path, stat.S_IMODE(st.st_mode))
+        os.replace(tmp_path, path)
+        _fsync_dir(path.parent)
+        return {
+            'ok': True,
+            'modified': True,
+            'previous_reasoning_effort': prev_eff,
+            'reasoning_effort': target_eff,
+        }
+    finally:
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        finally:
+            os.close(lfd)
+
+
 AUXILIARY_KV_PROTECT_SLOTS: tuple[str, ...] = (
     'approval',
     'compression',
@@ -867,6 +1075,7 @@ def sync_auxiliary_model_to_config(
     *,
     enabled: bool,
     model_id: str | None,
+    reasoning_effort: str | None = None,
     base_url: str = 'http://127.0.0.1:8767/v1',
     lock_path: Path | None = None,
 ) -> dict[str, Any]:
@@ -897,12 +1106,15 @@ def sync_auxiliary_model_to_config(
         before_aux = copy.deepcopy(aux)
 
         target_mid = str(model_id or '').strip() if (enabled and model_id) else ''
+        target_re = str(reasoning_effort).strip().lower() if isinstance(reasoning_effort, str) and reasoning_effort.strip() else None
         if target_mid:
-            slot_val = {
+            slot_val: dict[str, Any] = {
                 'provider': 'custom',
                 'model': target_mid,
                 'base_url': base_url,
             }
+            if target_re:
+                slot_val['reasoning_effort'] = target_re
             for slot in AUXILIARY_KV_PROTECT_SLOTS:
                 aux[slot] = dict(slot_val)
         else:
@@ -912,7 +1124,7 @@ def sync_auxiliary_model_to_config(
                     aux.pop(slot, None)
 
         if aux == before_aux:
-            return {'ok': True, 'modified': False, 'auxiliary_model': target_mid or None}
+            return {'ok': True, 'modified': False, 'auxiliary_model': target_mid or None, 'reasoning_effort': target_re}
 
         if aux:
             cfg['auxiliary'] = aux
@@ -930,7 +1142,7 @@ def sync_auxiliary_model_to_config(
         os.chmod(tmp_path, stat.S_IMODE(st.st_mode))
         os.replace(tmp_path, path)
         _fsync_dir(path.parent)
-        return {'ok': True, 'modified': True, 'auxiliary_model': target_mid or None}
+        return {'ok': True, 'modified': True, 'auxiliary_model': target_mid or None, 'reasoning_effort': target_re}
     finally:
         try:
             fcntl.flock(lfd, fcntl.LOCK_UN)

@@ -1938,18 +1938,32 @@ class UniversalInstallerTests(unittest.TestCase):
         )
         aux_prof = aux_home / 'tiiny-model-profiles.json'
 
-        def _arow(mid: str, npu: float, resident: bool) -> dict:
+        def _arow(mid: str, npu: float, resident: bool, modes: dict | None = None) -> dict:
+            resolved = modes or {'default': {'wire_fields': {}}, 'off': {'wire_fields': {}}}
             return {
                 'model': mid, 'schema': 1, 'installed_ready': True, 'status': 'running' if resident else 'downloaded',
                 'resident': resident, 'routes': ['text', 'tool_use'], 'npu_usage': npu,
                 'declared_input_limit': 131072, 'declared_context_window': 131072,
-                'thinking': {'resolved_modes': {'default': {'wire_fields': {}}, 'off': {'wire_fields': {}}}},
+                'thinking': {'resolved_modes': resolved},
                 'execution_authorized': False, 'requires_fresh_admission': True, 'revision': 'b' * 64,
             }
 
+        q4_modes = {
+            'default': {'wire_fields': {}},
+            'off': {'wire_fields': {'chat_template_kwargs': {'enable_thinking': False}}},
+            'on': {'wire_fields': {'chat_template_kwargs': {'enable_thinking': True}}},
+            'level:low': {'wire_fields': {'reasoning_effort': 'low'}},
+            'level:high': {'wire_fields': {'reasoning_effort': 'high'}},
+            'level:xhigh': {'wire_fields': {'reasoning_effort': 'xhigh'}},
+        }
+        q35_modes = {
+            'default': {'wire_fields': {}},
+            'off': {'wire_fields': {'chat_template_kwargs': {'enable_thinking': False}}},
+            'on': {'wire_fields': {'chat_template_kwargs': {'enable_thinking': True}}},
+        }
         amap = {
-            'orcarouter/Qwen4-35B-A3B-Uncensored': _arow('orcarouter/Qwen4-35B-A3B-Uncensored', 48.0, True),
-            'Qwen/Qwen3.5-9B-Turbo': _arow('Qwen/Qwen3.5-9B-Turbo', 24.0, False),
+            'orcarouter/Qwen4-35B-A3B-Uncensored': _arow('orcarouter/Qwen4-35B-A3B-Uncensored', 48.0, True, q4_modes),
+            'Qwen/Qwen3.5-9B-Turbo': _arow('Qwen/Qwen3.5-9B-Turbo', 24.0, False, q35_modes),
             'Qwen/Qwen3-Coder-Next': _arow('Qwen/Qwen3-Coder-Next', 94.0, False),
         }
         acat = {
@@ -1965,20 +1979,73 @@ class UniversalInstallerTests(unittest.TestCase):
             def models(self): return alst
             def health(self): return {'ok': True, 'active': False, 'queued': 0, 'uncertain': False, 'phase': 'idle'}
 
-        # Enable auxiliary -> auto-picks lightest Qwen3.5-9B-Turbo and preserves auxiliary.vision untouched!
+        # Enable auxiliary -> auto-picks lightest Qwen3.5-9B-Turbo with lowest reasoning ('none') and preserves vision!
         ares = svc.manage_auxiliary_model(enabled=True, keep_resident=False, client=FakeGwAux(), profile_path=aux_prof, config_path=aux_cfg)
         self.assertTrue(ares['ok'], ares)
         self.assertEqual(ares['model'], 'Qwen/Qwen3.5-9B-Turbo')
+        self.assertEqual(ares['reasoning_effort'], 'none')
         self.assertFalse(ares['keep_resident'])
         cfg_txt = aux_cfg.read_text(encoding='utf-8')
         self.assertIn('approval:', cfg_txt)
         self.assertIn('compression:', cfg_txt)
         self.assertIn('model: Qwen/Qwen3.5-9B-Turbo', cfg_txt)
+        self.assertIn('reasoning_effort: none', cfg_txt)
         self.assertIn('model: gpt-4o', cfg_txt)  # vision untouched!
 
-        # Middleware: Qwen4 (48%) + Qwen3.5 (24%) = 72% <= 95% + keep_resident=False -> attaches X-Tiiny-Unload-After: 1!
+        # Auxiliary reasoning can be explicitly switched to 'on' -> normalized to 'low' for toggle-only model
+        ares_on = svc.manage_auxiliary_model(reasoning_effort='on', client=FakeGwAux(), profile_path=aux_prof, config_path=aux_cfg)
+        self.assertTrue(ares_on['ok'], ares_on)
+        self.assertEqual(ares_on['reasoning_effort'], 'low')
+        self.assertIn('reasoning_effort: low', aux_cfg.read_text(encoding='utf-8'))
+
+        # Default reasoning + Remember Reasoning (ON by default): manual set, auto-remember, and pin when OFF
+        dres = svc.manage_default_model(reasoning_effort='high', client=FakeGwAux(), profile_path=aux_prof, config_path=aux_cfg)
+        self.assertTrue(dres['ok'], dres)
+        self.assertEqual(dres['default_reasoning_effort'], 'high')
+        self.assertTrue(dres['remember_reasoning_effort'])
+
+        # Primary chat call on Qwen4 with reasoning_effort='xhigh' updates agent.reasoning_effort when Remember Reasoning is ON
         reg_48 = dr.DynamicRegistry(acat, alst)
         pstore_aux = svc.ModelProfileStore(aux_prof)
+        mw.rewrite_tiiny_request(
+            {'model': 'orcarouter/Qwen4-35B-A3B-Uncensored', 'reasoning_effort': 'xhigh', 'messages': [{'role': 'user', 'content': 'hi'}]},
+            model='orcarouter/Qwen4-35B-A3B-Uncensored',
+            base_url='http://127.0.0.1:8767/v1',
+            session_id='local-chat-1',
+            profile_store=pstore_aux,
+            registry=reg_48,
+            config_path=aux_cfg,
+        )
+        self.assertEqual(svc.read_default_reasoning_effort_from_config(aux_cfg), 'xhigh')
+
+        # Non-thinking model (Qwen3-Coder-Next) in primary chat does NOT overwrite saved reasoning_effort!
+        mw.rewrite_tiiny_request(
+            {'model': 'Qwen/Qwen3-Coder-Next', 'reasoning_effort': 'none', 'messages': [{'role': 'user', 'content': 'code'}]},
+            model='Qwen/Qwen3-Coder-Next',
+            base_url='http://127.0.0.1:8767/v1',
+            session_id='local-chat-2',
+            profile_store=pstore_aux,
+            registry=reg_48,
+            config_path=aux_cfg,
+        )
+        self.assertEqual(svc.read_default_reasoning_effort_from_config(aux_cfg), 'xhigh')
+
+        # Turning Remember Reasoning OFF pins agent.reasoning_effort even if a chat sends 'low'
+        svc.manage_default_model(remember_reasoning_effort=False, client=FakeGwAux(), profile_path=aux_prof, config_path=aux_cfg)
+        mw.rewrite_tiiny_request(
+            {'model': 'orcarouter/Qwen4-35B-A3B-Uncensored', 'reasoning_effort': 'low', 'messages': [{'role': 'user', 'content': 'hi'}]},
+            model='orcarouter/Qwen4-35B-A3B-Uncensored',
+            base_url='http://127.0.0.1:8767/v1',
+            session_id='local-chat-3',
+            profile_store=pstore_aux,
+            registry=reg_48,
+            config_path=aux_cfg,
+        )
+        self.assertEqual(svc.read_default_reasoning_effort_from_config(aux_cfg), 'xhigh')
+        # Restore default model back to Qwen4 for remaining assertions
+        svc.manage_default_model(model_id='orcarouter/Qwen4-35B-A3B-Uncensored', client=FakeGwAux(), profile_path=aux_prof, config_path=aux_cfg)
+
+        # Middleware: Qwen4 (48%) + Qwen3.5 (24%) = 72% <= 95% + keep_resident=False -> attaches X-Tiiny-Unload-After: 1!
         rw_unload = mw.rewrite_tiiny_request(
             {'model': 'Qwen/Qwen3.5-9B-Turbo', 'messages': [{'role': 'user', 'content': 'approve'}]},
             model='Qwen/Qwen3.5-9B-Turbo',
@@ -2038,12 +2105,17 @@ class UniversalInstallerTests(unittest.TestCase):
         import argparse
         ap = argparse.ArgumentParser(prog='hermes tiiny')
         ti_init._setup_cli(ap)
-        ns_aux = ap.parse_args(['auxiliary', 'Qwen/Qwen3.5-9B-Turbo', '--enable', '--keep-resident', 'off', '--json'])
+        ns_aux = ap.parse_args(['auxiliary', 'Qwen/Qwen3.5-9B-Turbo', '--enable', '--keep-resident', 'off', '--reasoning', 'off', '--json'])
         self.assertEqual(ns_aux.tiiny_action, 'auxiliary')
         self.assertEqual(ns_aux.aux_model_id, 'Qwen/Qwen3.5-9B-Turbo')
         self.assertEqual(ns_aux.aux_keep_resident, 'off')
+        self.assertEqual(ns_aux.aux_reasoning_effort, 'off')
+        ns_def = ap.parse_args(['default', '--reasoning', 'high', '--remember-reasoning', 'off', '--json'])
+        self.assertEqual(ns_def.tiiny_action, 'default')
+        self.assertEqual(ns_def.default_reasoning_effort, 'high')
+        self.assertEqual(ns_def.remember_reasoning_mode, 'off')
         self.assertIn('auxiliary', ap.format_help())
-        for tok in ('TooltipContent', 'Auxiliary Service Model', 'Keep Auxiliary Resident', '/auxiliary', 'NPU Load:', 'NPU RAM:'):
+        for tok in ('TooltipContent', 'Auxiliary Service Model', 'Keep Auxiliary Resident', 'Auxiliary Reasoning', 'Default Reasoning', 'Remember Reasoning', '/auxiliary', 'NPU Load:', 'NPU RAM:'):
             self.assertIn(tok, dp_src)
 
 
