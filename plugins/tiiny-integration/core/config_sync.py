@@ -830,6 +830,114 @@ def set_default_model_in_config(
             os.close(lfd)
 
 
+AUXILIARY_KV_PROTECT_SLOTS: tuple[str, ...] = (
+    'approval',
+    'compression',
+    'title_generation',
+    'review',
+    'curator',
+)
+
+
+def choose_lightest_auxiliary_model(
+    registry: DynamicRegistry,
+    *,
+    exclude_model: str | None = None,
+) -> str | None:
+    """Pick the lightest installed primary chat model suitable for Hermes auxiliary/service tasks."""
+    cands: list[tuple[float, str]] = []
+    for mid in registry.chat_models():
+        rec = registry.records[mid]
+        if not rec.installed_ready or 'text' not in rec.routes or 'prompt_enhance' in rec.routes:
+            continue
+        npu = float(rec.npu_usage) if isinstance(rec.npu_usage, (int, float)) else 999.0
+        cands.append((npu, mid))
+    if not cands:
+        return None
+    cands.sort(key=lambda item: (item[0], item[1]))
+    if exclude_model:
+        others = [m for _, m in cands if m != exclude_model]
+        if others:
+            return others[0]
+    return cands[0][1]
+
+
+def sync_auxiliary_model_to_config(
+    config_path: Path,
+    *,
+    enabled: bool,
+    model_id: str | None,
+    base_url: str = 'http://127.0.0.1:8767/v1',
+    lock_path: Path | None = None,
+) -> dict[str, Any]:
+    """Atomically configure or clear Tiiny-managed Hermes `auxiliary` slots in config.yaml.
+
+    Targets ONLY text/service slots (`approval`, `compression`, `title_generation`, `review`, `curator`),
+    NEVER touching `vision` or non-Tiiny user auxiliary providers.
+    """
+    path = Path(config_path)
+    if not path.is_file() or path.is_symlink():
+        return {'ok': False, 'modified': False, 'reason': 'CONFIG_MISSING'}
+    yaml = _get_yaml_module()
+    if yaml is None:
+        return {'ok': False, 'modified': False, 'reason': 'YAML_MODULE_UNAVAILABLE'}
+
+    lpath = Path(lock_path) if lock_path is not None else path.parent / f'{path.name}.lock'
+    lfd = os.open(lpath, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.fchmod(lfd, 0o600)
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+
+        st = path.lstat()
+        need(not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode), 'CONFIG_NOT_REGULAR_FILE')
+        cfg = yaml.safe_load(path.read_bytes().decode('utf-8'))
+        need(isinstance(cfg, dict), 'CONFIG_YAML_INVALID')
+
+        aux = copy.deepcopy(cfg.get('auxiliary')) if isinstance(cfg.get('auxiliary'), dict) else {}
+        before_aux = copy.deepcopy(aux)
+
+        target_mid = str(model_id or '').strip() if (enabled and model_id) else ''
+        if target_mid:
+            slot_val = {
+                'provider': 'custom',
+                'model': target_mid,
+                'base_url': base_url,
+            }
+            for slot in AUXILIARY_KV_PROTECT_SLOTS:
+                aux[slot] = dict(slot_val)
+        else:
+            for slot in AUXILIARY_KV_PROTECT_SLOTS:
+                cur_slot = aux.get(slot)
+                if isinstance(cur_slot, dict) and is_tiiny_base_url(cur_slot.get('base_url')):
+                    aux.pop(slot, None)
+
+        if aux == before_aux:
+            return {'ok': True, 'modified': False, 'auxiliary_model': target_mid or None}
+
+        if aux:
+            cfg['auxiliary'] = aux
+        else:
+            cfg.pop('auxiliary', None)
+
+        after_bytes = yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True).encode('utf-8')
+        tmp_path = path.parent / f'.{path.name}.tiiny-aux.{os.getpid()}.tmp'
+        tfd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.write(tfd, after_bytes)
+            os.fsync(tfd)
+        finally:
+            os.close(tfd)
+        os.chmod(tmp_path, stat.S_IMODE(st.st_mode))
+        os.replace(tmp_path, path)
+        _fsync_dir(path.parent)
+        return {'ok': True, 'modified': True, 'auxiliary_model': target_mid or None}
+    finally:
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        finally:
+            os.close(lfd)
+
+
 def sync_hermes_tool_timeout_to_config(
     config_path: Path,
     tool_timeout_seconds: int,

@@ -1083,6 +1083,21 @@ finally:
             )
         except Exception:
             pass
+
+    # Initialize dedicated lightweight Auxiliary Model for KV-cache protection (respects user's saved choice)
+    arc, aout, _ = _run([binary, 'tiiny', 'auxiliary', '--json'], timeout_s=30.0)
+    if arc == 0 and aout.strip():
+        try:
+            adata = json.loads(aout)
+            if adata.get('ok') and adata.get('enabled') and not adata.get('paused_by_single_model'):
+                # Ensure config.yaml auxiliary slots are populated (auto-picks lightest model if unset)
+                arc2, aout2, _ = _run([binary, 'tiiny', 'auxiliary', '--enable', '--json'], timeout_s=30.0)
+                if arc2 == 0 and aout2.strip():
+                    a2 = json.loads(aout2)
+                    if a2.get('model'):
+                        log(f'Configured lightweight Auxiliary Model for KV-cache protection: {a2.get("model")}')
+        except Exception:
+            pass
     else:
         log(f'  Note: live model sync deferred ({(serr or sout).strip()[:160]})')
 

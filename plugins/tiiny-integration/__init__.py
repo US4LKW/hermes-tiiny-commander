@@ -23,6 +23,7 @@ from .service import (
     get_tiiny_status,
     inspect_tiiny_model,
     list_tiiny_models,
+    manage_auxiliary_model,
     manage_default_model,
     manage_npu_limits,
     manage_residency_mode,
@@ -312,7 +313,18 @@ def handle_slash_command(raw_args: str = '') -> str:
             flag = rest[1].lower() in ('on', 'true')
             return format_slash_output('default', manage_default_model(remember_last_chat_model=flag))
         return format_slash_output('default', manage_default_model(model_id=rest[0]))
-    return 'Usage: /tiiny [status | models [modality] [--resident] | info <model_id> | default [model_id | remember on|off] | sync [--apply] | mode [multi_fit|single_model] | limits [chat% [image%] | reset] | timeouts [image_s [tool_s] | reset] | profile [show|preset|reset]]'
+    if sub == 'auxiliary':
+        if not rest:
+            return format_slash_output('auxiliary', manage_auxiliary_model())
+        tok = rest[0].lower()
+        if tok in ('on', 'enable', 'true'):
+            return format_slash_output('auxiliary', manage_auxiliary_model(enabled=True))
+        if tok in ('off', 'disable', 'false'):
+            return format_slash_output('auxiliary', manage_auxiliary_model(enabled=False))
+        if tok == 'keep' and len(rest) >= 2 and rest[1].lower() in ('on', 'off', 'true', 'false'):
+            return format_slash_output('auxiliary', manage_auxiliary_model(keep_resident=rest[1].lower() in ('on', 'true')))
+        return format_slash_output('auxiliary', manage_auxiliary_model(model_id=rest[0], enabled=True))
+    return 'Usage: /tiiny [status | models [modality] [--resident] | info <model_id> | default [model_id | remember on|off] | auxiliary [model_id | on|off | keep on|off] | sync [--apply] | mode [multi_fit|single_model] | limits [chat% [image%] | reset] | timeouts [image_s [tool_s] | reset] | profile [show|preset|reset]]'
 
 
 def _setup_cli(parser: Any) -> None:
@@ -373,6 +385,13 @@ def _setup_cli(parser: Any) -> None:
     dp.add_argument('--remember', choices=['on', 'off'], default=None, dest='remember_mode', help='Auto-remember last switched chat model in primary chats (on or off)')
     dp.add_argument('--json', action='store_true', dest='as_json', help='Print raw JSON output')
 
+    ap = sub.add_parser('auxiliary', help='Configure dedicated lightweight auxiliary model for Hermes service tasks (KV-cache protection)')
+    ap.add_argument('aux_model_id', nargs='?', default=None, help='Installed lightweight Tiiny chat model ID for auxiliary tasks')
+    ap.add_argument('--enable', action='store_true', dest='aux_enable', help='Enable dedicated auxiliary model in Multi-Model Fit mode')
+    ap.add_argument('--disable', action='store_true', dest='aux_disable', help='Disable dedicated auxiliary model')
+    ap.add_argument('--keep-resident', choices=['on', 'off'], default=None, dest='aux_keep_resident', help='Keep auxiliary model resident in RAM-NPU (on) or unload after each service call (off)')
+    ap.add_argument('--json', action='store_true', dest='as_json', help='Print raw JSON output')
+
 
 def _handle_cli(args: Any) -> int:
     action = getattr(args, 'tiiny_action', None) or 'status'
@@ -424,6 +443,19 @@ def _handle_cli(args: Any) -> int:
         payload = manage_default_model(
             model_id=getattr(args, 'default_model_id', None),
             remember_last_chat_model=rem_flag,
+        )
+    elif action == 'auxiliary':
+        en_flag: bool | None = None
+        if getattr(args, 'aux_enable', False):
+            en_flag = True
+        elif getattr(args, 'aux_disable', False):
+            en_flag = False
+        keep_raw = getattr(args, 'aux_keep_resident', None)
+        keep_flag = None if keep_raw is None else (keep_raw == 'on')
+        payload = manage_auxiliary_model(
+            enabled=en_flag,
+            model_id=getattr(args, 'aux_model_id', None),
+            keep_resident=keep_flag,
         )
     else:
         action = 'status'

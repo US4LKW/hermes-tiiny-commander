@@ -47,6 +47,8 @@ MIN_IMAGE_TIMEOUT_SECONDS = 120
 MIN_HERMES_TOOL_TIMEOUT_SECONDS = 180
 MAX_TIMEOUT_SECONDS = 3600
 DEFAULT_REMEMBER_LAST_CHAT_MODEL = True
+DEFAULT_AUXILIARY_ENABLED = True
+DEFAULT_AUXILIARY_KEEP_RESIDENT = True
 
 
 def _validate_npu_limit(value: Any, *, code: str) -> float:
@@ -327,6 +329,12 @@ class ModelProfileStore:
             tool_to = min(MAX_TIMEOUT_SECONDS, img_to)
         raw_rem = gw_set.get('remember_last_chat_model', DEFAULT_REMEMBER_LAST_CHAT_MODEL)
         remember_last = raw_rem if isinstance(raw_rem, bool) else DEFAULT_REMEMBER_LAST_CHAT_MODEL
+        raw_aux_en = gw_set.get('auxiliary_enabled', DEFAULT_AUXILIARY_ENABLED)
+        aux_enabled = raw_aux_en if isinstance(raw_aux_en, bool) else DEFAULT_AUXILIARY_ENABLED
+        raw_aux_model = gw_set.get('auxiliary_model')
+        aux_model = str(raw_aux_model).strip() if isinstance(raw_aux_model, str) and raw_aux_model.strip() else None
+        raw_aux_keep = gw_set.get('auxiliary_keep_resident', DEFAULT_AUXILIARY_KEEP_RESIDENT)
+        aux_keep = raw_aux_keep if isinstance(raw_aux_keep, bool) else DEFAULT_AUXILIARY_KEEP_RESIDENT
         return {
             'schema': 1,
             'gateway_settings': {
@@ -336,6 +344,9 @@ class ModelProfileStore:
                 'image_generation_timeout_seconds': img_to,
                 'hermes_tool_timeout_seconds': tool_to,
                 'remember_last_chat_model': remember_last,
+                'auxiliary_enabled': aux_enabled,
+                'auxiliary_model': aux_model,
+                'auxiliary_keep_resident': aux_keep,
             },
             'models': copy.deepcopy(raw['models']),
         }
@@ -372,6 +383,42 @@ class ModelProfileStore:
         doc['gateway_settings']['remember_last_chat_model'] = enabled
         self._write_locked(doc)
         return enabled
+
+    def get_auxiliary_settings(self) -> dict[str, Any]:
+        gw = self._load_doc()['gateway_settings']
+        return {
+            'enabled': bool(gw.get('auxiliary_enabled', DEFAULT_AUXILIARY_ENABLED)),
+            'model': gw.get('auxiliary_model'),
+            'keep_resident': bool(gw.get('auxiliary_keep_resident', DEFAULT_AUXILIARY_KEEP_RESIDENT)),
+        }
+
+    def set_auxiliary_settings(
+        self,
+        *,
+        enabled: bool | None = None,
+        model: str | None = None,
+        clear_model: bool = False,
+        keep_resident: bool | None = None,
+    ) -> dict[str, Any]:
+        doc = self._load_doc()
+        gw = doc['gateway_settings']
+        if enabled is not None:
+            need(isinstance(enabled, bool), 'INVALID_AUXILIARY_ENABLED')
+            gw['auxiliary_enabled'] = enabled
+        if clear_model:
+            gw['auxiliary_model'] = None
+        elif model is not None:
+            m = str(model).strip()
+            gw['auxiliary_model'] = m or None
+        if keep_resident is not None:
+            need(isinstance(keep_resident, bool), 'INVALID_AUXILIARY_KEEP_RESIDENT')
+            gw['auxiliary_keep_resident'] = keep_resident
+        self._write_locked(doc)
+        return {
+            'enabled': bool(gw.get('auxiliary_enabled', DEFAULT_AUXILIARY_ENABLED)),
+            'model': gw.get('auxiliary_model'),
+            'keep_resident': bool(gw.get('auxiliary_keep_resident', DEFAULT_AUXILIARY_KEEP_RESIDENT)),
+        }
 
     def _write_locked(self, doc: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

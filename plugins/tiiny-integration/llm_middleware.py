@@ -288,6 +288,60 @@ def rewrite_tiiny_request(
     changed = False
     reasons: list[str] = []
 
+    # 0. Auxiliary Model Smart Fit-Guard & optional Unload-After (KV-cache protection without 94% model thrashing)
+    try:
+        aux_cfg = store.get_auxiliary_settings() if hasattr(store, 'get_auxiliary_settings') else None
+    except Exception:
+        aux_cfg = None
+    if (
+        isinstance(aux_cfg, dict)
+        and residency_mode == 'multi_fit'
+        and aux_cfg.get('enabled')
+        and aux_cfg.get('model')
+        and target_model == aux_cfg.get('model')
+        and reg is not None
+        and rec is not None
+    ):
+        hhome = config_path.parent if config_path is not None else resolve_hermes_home()
+        if not _is_primary_chat_session(session_id, hhome):
+            if not rec.resident:
+                resident_ids = reg.resident_models()
+                resident_npu = sum(float(reg.records[m].npu_usage or 0.0) for m in resident_ids if m in reg.records)
+                aux_npu = float(rec.npu_usage or 0.0)
+                try:
+                    chat_lim = float(store.get_npu_limits()['chat_limit_percent'])
+                except Exception:
+                    chat_lim = 95.0
+                if resident_ids and (resident_npu + aux_npu) > chat_lim:
+                    # Smart Fit-Guard: auxiliary model cannot fit alongside current heavy model (e.g. 94% Qwen3-Coder-Next).
+                    # Route to the already-resident chat model instead of triggering a 45s double-eviction thrash!
+                    res_chat = next(
+                        (
+                            m for m in resident_ids
+                            if m in reg.records
+                            and 'text' in reg.records[m].routes
+                            and 'prompt_enhance' not in reg.records[m].routes
+                        ),
+                        None,
+                    )
+                    if res_chat:
+                        updated['model'] = res_chat
+                        target_model = res_chat
+                        rec = reg.records[res_chat]
+                        try:
+                            profile = store.get(target_model)
+                        except Exception:
+                            profile = None
+                        changed = True
+                        reasons.append(f'smart_fit_guard:{aux_cfg["model"]}->{res_chat}')
+                elif not aux_cfg.get('keep_resident', True):
+                    # Fits alongside primary model AND user opted to unload auxiliary immediately after use
+                    hdrs = dict(updated.get('extra_headers')) if isinstance(updated.get('extra_headers'), dict) else {}
+                    hdrs['X-Tiiny-Unload-After'] = '1'
+                    updated['extra_headers'] = hdrs
+                    changed = True
+                    reasons.append('auxiliary_unload_after')
+
     # 1. Inject saved per-model sampling/output defaults ONLY where caller did not set them
     if isinstance(profile, dict):
         for key in OPENAI_TOPLEVEL_KEYS:

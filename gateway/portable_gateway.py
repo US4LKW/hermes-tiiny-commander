@@ -252,6 +252,9 @@ class GatewayRuntime:
         self.uncertain = False
         self._unlock_lock = threading.Lock()
         self._last_unlock_at = 0.0
+        self._hw_lock = threading.Lock()
+        self._hw_fetched_at = 0.0
+        self._hw_cache: dict[str, Any] | None = None
 
     def _find_hermes_cli(self) -> str | None:
         found = shutil.which('hermes')
@@ -452,8 +455,50 @@ class GatewayRuntime:
         token = auth_header[7:].strip()
         return any(hmac.compare_digest(token, k) for k in self.client_keys)
 
+    def fetch_hardware_telemetry(self) -> dict[str, Any] | None:
+        """Fetch live sanitized hardware metrics from TiinyOS `/api/v1/npu/status` (2.5s TTL cache, strips serials)."""
+        now = time.monotonic()
+        with self._hw_lock:
+            if (now - self._hw_fetched_at) < 2.5:
+                return self._hw_cache
+        telemetry: dict[str, Any] | None = None
+        try:
+            code, raw = self.upstream_json('/api/v1/npu/status', timeout_s=2.5)
+            if code == 200 and isinstance(raw, dict):
+                devs = raw.get('devices') or []
+                d0 = devs[0] if (isinstance(devs, list) and devs and isinstance(devs[0], dict)) else {}
+                util = d0.get('util_percent')
+                mem_used = d0.get('mem_used_mb')
+                mem_total = d0.get('mem_total_mb')
+                mem_pct = None
+                if isinstance(mem_used, (int, float)) and isinstance(mem_total, (int, float)) and mem_total > 0:
+                    mem_pct = round(100.0 * float(mem_used) / float(mem_total), 1)
+                cpu_obj = raw.get('cpu') if isinstance(raw.get('cpu'), dict) else {}
+                sys_mem_obj = raw.get('memory') if isinstance(raw.get('memory'), dict) else {}
+                npu_obj = raw.get('npu') if isinstance(raw.get('npu'), dict) else {}
+                telemetry = {
+                    'hm_smi_available': bool(raw.get('hm_smi_available')),
+                    'util_percent': round(float(util), 1) if isinstance(util, (int, float)) else None,
+                    'mem_used_mb': round(float(mem_used), 1) if isinstance(mem_used, (int, float)) else None,
+                    'mem_total_mb': round(float(mem_total), 1) if isinstance(mem_total, (int, float)) else None,
+                    'mem_percent': mem_pct,
+                    'temp_c': d0.get('temp_c') if isinstance(d0.get('temp_c'), (int, float)) else None,
+                    'power_w': d0.get('power_w') if isinstance(d0.get('power_w'), (int, float)) else None,
+                    'device_model': str(d0.get('model') or '') or None,
+                    'cpu_percent': round(float(cpu_obj['total_percent']), 1) if isinstance(cpu_obj.get('total_percent'), (int, float)) else None,
+                    'sys_mem_percent': round(float(sys_mem_obj['usage_percent']), 1) if isinstance(sys_mem_obj.get('usage_percent'), (int, float)) else None,
+                    'npu_status': str(npu_obj.get('status') or '') or None,
+                }
+        except Exception:
+            telemetry = None
+        with self._hw_lock:
+            self._hw_fetched_at = time.monotonic()
+            self._hw_cache = telemetry
+        return telemetry
+
     def health_dict(self) -> dict[str, Any]:
         chat_lim, img_lim, res_mode, img_to = self.get_effective_gateway_settings()
+        hw = self.fetch_hardware_telemetry()
         with self.state_lock:
             return {
                 'ok': True,
@@ -473,6 +518,7 @@ class GatewayRuntime:
                 'heavy_image_settle_seconds': 10.0,
                 'media_cleanup_settle_seconds': 12.0,
                 'media_lifecycle': 'release_request_owned_after_success',
+                'hardware': hw,
             }
 
     def upstream_json(self, path: str, *, payload: dict[str, Any] | None = None, timeout_s: float = 30.0, _retried_unlock: bool = False) -> tuple[int, Any]:
@@ -1135,7 +1181,8 @@ def make_handler(rt: GatewayRuntime) -> type[BaseHTTPRequestHandler]:
                         rt.request_id = req_id
 
                     launched_by_us = False
-                    ephemeral_media = rt.is_ephemeral_media_model(model_id, path)
+                    unload_after_hdr = self.headers.get('X-Tiiny-Unload-After', '').strip().lower() in ('1', 'true', 'yes')
+                    ephemeral_media = rt.is_ephemeral_media_model(model_id, path) or unload_after_hdr
                     ephemeral_released = False
                     aborted_upstream = False
                     try:

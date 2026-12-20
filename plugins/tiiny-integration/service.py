@@ -21,8 +21,10 @@ import urllib.request
 from .core import _CORE_DIR  # noqa: F401 - ensures core modules resolve cleanly
 from .core.config_sync import (
     build_tiiny_provider_capabilities,
+    choose_lightest_auxiliary_model,
     read_default_model_from_config,
     set_default_model_in_config,
+    sync_auxiliary_model_to_config,
     sync_config_if_needed,
     sync_hermes_tool_timeout_to_config,
     sync_tiiny_model_capabilities_to_config,
@@ -30,6 +32,8 @@ from .core.config_sync import (
 from .core.dynamic_registry import DynamicRegistry
 from .core.gateway_client import GatewayClient, GatewayError
 from .core.model_profiles import (
+    DEFAULT_AUXILIARY_ENABLED,
+    DEFAULT_AUXILIARY_KEEP_RESIDENT,
     DEFAULT_HERMES_TOOL_TIMEOUT_SECONDS,
     DEFAULT_IMAGE_TIMEOUT_SECONDS,
     DEFAULT_NPU_CHAT_LIMIT_PERCENT,
@@ -189,17 +193,44 @@ def get_tiiny_status(
         timeouts_cfg = store.get_timeouts()
         remember_last_chat = store.get_remember_last_chat_model()
         default_model = read_default_model_from_config(cfg) if cfg.is_file() else None
+        aux_cfg = store.get_auxiliary_settings()
+        rec_aux = choose_lightest_auxiliary_model(reg1, exclude_model=default_model)
+        eff_aux_model = aux_cfg['model']
+        if eff_aux_model and eff_aux_model not in reg1.records:
+            # Auto-heal deleted auxiliary model if confirmed missing
+            eff_aux_model = rec_aux
+            if cfg.is_file() and aux_cfg['enabled'] and residency_mode == 'multi_fit' and rec_aux:
+                store.set_auxiliary_settings(model=rec_aux)
+                sync_auxiliary_model_to_config(
+                    cfg,
+                    enabled=True,
+                    model_id=rec_aux,
+                    base_url=f'{gw.base_url.rstrip("/")}/v1',
+                )
+        elif eff_aux_model is None and aux_cfg['enabled'] and rec_aux:
+            eff_aux_model = rec_aux
+        aux_effective_active = bool(residency_mode == 'multi_fit' and aux_cfg['enabled'] and eff_aux_model)
         image_npu_limit = float(
             health.get('image_npu_limit_percent')
             or health.get('heavy_image_npu_limit_percent')
             or npu_limits['image_limit_percent']
         )
+        hw_telemetry = health.get('hardware') if isinstance(health.get('hardware'), dict) else None
         return {
             'ok': True,
             'gateway_url': gw.base_url,
             'default_model': default_model,
             'remember_last_chat_model': remember_last_chat,
             'residency_mode': residency_mode,
+            'auxiliary': {
+                'enabled': aux_cfg['enabled'],
+                'effective_active': aux_effective_active,
+                'paused_by_single_model': residency_mode == 'single_model',
+                'model': eff_aux_model,
+                'recommended_model': rec_aux,
+                'keep_resident': aux_cfg['keep_resident'],
+            },
+            'hardware': hw_telemetry,
             'npu_limits': {
                 'chat_limit_percent': npu_limits['chat_limit_percent'],
                 'image_limit_percent': npu_limits['image_limit_percent'],
@@ -858,6 +889,8 @@ def manage_residency_mode(
     *,
     mode: str | None = None,
     profile_path: Path | None = None,
+    config_path: Path | None = None,
+    client: GatewayClient | None = None,
 ) -> dict[str, Any]:
     """Get or set global NPU residency mode (`multi_fit` default vs `single_model` exclusive)."""
     try:
@@ -869,6 +902,24 @@ def manage_residency_mode(
                 'store_path': str(store.path),
             }
         saved = store.set_residency_mode(mode.strip().lower())
+        # Auto-pause auxiliary model in `single_model` mode, and restore it when returning to `multi_fit`
+        cfg = config_path or (resolve_hermes_home() / 'config.yaml')
+        if cfg.is_file():
+            aux_cfg = store.get_auxiliary_settings()
+            if saved == 'single_model':
+                sync_auxiliary_model_to_config(cfg, enabled=False, model_id=None)
+            elif aux_cfg['enabled']:
+                aux_mid = aux_cfg['model']
+                if not aux_mid:
+                    try:
+                        gw = client or resolve_client()
+                        reg = DynamicRegistry(gw.catalog(), gw.models())
+                        aux_mid = choose_lightest_auxiliary_model(reg, exclude_model=read_default_model_from_config(cfg))
+                    except Exception:
+                        aux_mid = None
+                if aux_mid:
+                    base_v1 = f'{(client.base_url if client else resolve_gateway_url()).rstrip("/")}/v1'
+                    sync_auxiliary_model_to_config(cfg, enabled=True, model_id=aux_mid, base_url=base_v1)
         return {
             'ok': True,
             'residency_mode': saved,
@@ -879,6 +930,102 @@ def manage_residency_mode(
         return {
             'ok': False,
             'error_code': type(exc).__name__,
+            'error': str(exc),
+        }
+
+
+def manage_auxiliary_model(
+    *,
+    enabled: bool | None = None,
+    model_id: str | None = None,
+    keep_resident: bool | None = None,
+    client: GatewayClient | None = None,
+    profile_path: Path | None = None,
+    config_path: Path | None = None,
+) -> dict[str, Any]:
+    """Get or update dedicated Auxiliary Model settings (KV-cache protection for approval/compression/review)."""
+    try:
+        store = resolve_profile_store(profile_path)
+        cfg = config_path or (resolve_hermes_home() / 'config.yaml')
+        residency_mode = store.get_residency_mode()
+        cur = store.get_auxiliary_settings()
+        updated = False
+
+        reg: DynamicRegistry | None = None
+        gw_url = resolve_gateway_url()
+        if model_id is not None or (enabled is True and not cur['model']):
+            gw = client or resolve_client()
+            gw_url = gw.base_url
+            reg = DynamicRegistry(gw.catalog(), gw.models())
+
+        chosen_model = cur['model']
+        if model_id is not None:
+            mid = str(model_id).strip()
+            if not mid:
+                return {'ok': False, 'error_code': 'MODEL_ID_REQUIRED', 'error': 'model_id cannot be empty.'}
+            assert reg is not None
+            rec = reg.records.get(mid)
+            if rec is None or not rec.installed_ready:
+                return {
+                    'ok': False,
+                    'error_code': 'MODEL_NOT_INSTALLED',
+                    'error': f'Model {mid!r} is not installed and ready on Tiiny Pocket Lab.',
+                }
+            if 'text' not in rec.routes or 'prompt_enhance' in rec.routes:
+                return {
+                    'ok': False,
+                    'error_code': 'NOT_A_CHAT_MODEL',
+                    'error': f'Model {mid!r} is not a primary chat/text model (routes={list(rec.routes)}).',
+                }
+            chosen_model = mid
+            updated = True
+
+        new_enabled = cur['enabled'] if enabled is None else bool(enabled)
+        if enabled is not None:
+            updated = True
+        if keep_resident is not None:
+            updated = True
+
+        if new_enabled and not chosen_model and reg is not None:
+            chosen_model = choose_lightest_auxiliary_model(reg, exclude_model=read_default_model_from_config(cfg))
+
+        saved = store.set_auxiliary_settings(
+            enabled=new_enabled,
+            model=chosen_model,
+            keep_resident=keep_resident,
+        )
+
+        effective_active = bool(residency_mode == 'multi_fit' and saved['enabled'] and saved['model'])
+        cfg_synced = False
+        if cfg.is_file():
+            cfg_res = sync_auxiliary_model_to_config(
+                cfg,
+                enabled=effective_active,
+                model_id=saved['model'] if effective_active else None,
+                base_url=f'{gw_url.rstrip("/")}/v1',
+            )
+            cfg_synced = bool(cfg_res.get('ok'))
+
+        return {
+            'ok': True,
+            'updated': updated,
+            'enabled': saved['enabled'],
+            'effective_active': effective_active,
+            'paused_by_single_model': residency_mode == 'single_model',
+            'model': saved['model'],
+            'keep_resident': saved['keep_resident'],
+            'defaults': {
+                'enabled': DEFAULT_AUXILIARY_ENABLED,
+                'keep_resident': DEFAULT_AUXILIARY_KEEP_RESIDENT,
+            },
+            'config_synced': cfg_synced,
+            'config_path': str(cfg),
+            'store_path': str(store.path),
+        }
+    except (GatewayError, OSError, ValueError) as exc:
+        return {
+            'ok': False,
+            'error_code': getattr(exc, 'code', type(exc).__name__),
             'error': str(exc),
         }
 
@@ -1282,5 +1429,13 @@ def format_slash_output(subcmd: str, payload: dict[str, Any]) -> str:
         rem = 'ON' if payload.get('remember_last_chat_model', True) else 'OFF'
         tag = ' (updated — active immediately for new chats)' if payload.get('updated') else ''
         return f"Tiiny default chat model: {dm} | auto-remember last chat: {rem}{tag}"
+
+    if subcmd == 'auxiliary':
+        en = 'ON' if payload.get('enabled', True) else 'OFF'
+        keep = 'keep_resident' if payload.get('keep_resident', True) else 'unload_after_use'
+        mdl = payload.get('model') or 'auto'
+        paused = ' [PAUSED in single_model mode]' if payload.get('paused_by_single_model') else ''
+        tag = ' (updated — active immediately)' if payload.get('updated') else ''
+        return f"Tiiny auxiliary model (KV-cache protection): {en} | model={mdl} | policy={keep}{paused}{tag}"
 
     return json.dumps(payload, indent=2, sort_keys=True)

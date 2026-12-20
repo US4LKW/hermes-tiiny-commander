@@ -38,9 +38,15 @@ cd hermes-tiiny-commander
 
 - **Latest (`v2.0.0`, default above — Recommended for Hermes `v1.0.7+`):**
   - **Native Tiiny Lab inside Hermes WebApp (`:9120`) & Hermes Desktop:** Tiiny Lab is now a first-class native WebApp/Desktop plugin (`~/.hermes/desktop-plugins/tiiny-integration/plugin.js`, auto-enabled out of the box) accessible directly from the WebApp sidebar, Command Palette, live NPU status-bar pill, or `http://<host>:9120/tiiny` — **one single web URL** for everything.
+  - **Live Hardware Telemetry Pill & Rich Tooltip:** The WebApp status bar polls TiinyOS hardware telemetry (`/api/v1/npu/status`, 0% NPU overhead) to display live **`Tiiny NPU <util>% · RAM <mem>%`** with a structured multi-line tooltip (NPU compute load, NPU RAM in GB/%, device CPU/RAM, resident models, Default & Auxiliary models).
+  - **Auxiliary Service Model & KV-Cache Protection (Major Performance Breakthrough):** On Tiiny Pocket Lab, each loaded model maintains its own independent KV-cache in RAM-NPU. Sending Hermes service calls (`approval` / Smart Approval, `compression`, `title_generation`, `review`, `curator`) to the *same* main model wipes its KV-cache and triggers multi-minute 50K-token re-prefills. In `Multi-Model Fit` mode, `v2.0.0` automatically routes those service calls to a configurable lightweight **Auxiliary Model** (e.g., `Qwen3.5-9B-Turbo`, 24% NPU) — keeping your primary model's KV-cache **100% intact** (verified: 0.45s cache hit vs 6.3s cold re-prefill, saving minutes per turn on long sessions). Includes:
+    - **ON / OFF** switch + model selector (with `% NPU` badges & non-blocking fit warning) right in Tiiny Lab;
+    - **Keep Auxiliary Resident: ON / OFF** switch (keep warm for instant ~0.3s service calls with automatic Gateway LRU eviction, or unload immediately after each service call to free NPU RAM);
+    - **Automatic Smart Fit-Guard:** when chatting with a >90% model (e.g. `Qwen3-Coder-Next`, 94% NPU), automatically routes service calls to the already-resident model instead of triggering eviction thrashing;
+    - **Auto-pause in `Single-Model Only`** mode + built-in **KV-cache-stable system prompt** (no volatile `phase` prefix changes, recommends `/tmp/` script files over inline `-e`/`-c`).
   - **Retires Deprecated Web Dashboard (`:9119`):** Following Hermes Agent's deprecation of the standalone Web Dashboard, `v2.0.0` no longer installs `hermes-dashboard.service` (and cleanly retires it on upgrade). Only **2 background services** run: `tiiny-gateway.service` and `hermes-gateway.service`.
-  - **What keeps working identically:** Interactive terminal **TUI (`hermes`)**, all CLI commands (`hermes tiiny status|models|default|mode|limits|timeouts|sync|profile`), in-chat `/tiiny ...` commands, `llm_request` middleware, dynamic image generation, and zero-core-patch upgrades.
-  - **Control Panel features:** Top **Default Chat Model** dropdown + per-card **`Set as Default`** button, visual **Remember Last Chat** toggle switch (with two-read auto-heal if a default model is deleted), switchable **Multi-Model Fit / Single-Model Only** NPU mode, live **NPU limits** (`95% / 85%`), live **Image & Hermes Tool timeouts** (`1500s / 1800s`), and per-model sampling/Thinking profiles.
+  - **What keeps working identically:** Interactive terminal **TUI (`hermes`)**, all CLI commands (`hermes tiiny status|models|default|auxiliary|mode|limits|timeouts|sync|profile`), in-chat `/tiiny ...` commands, `llm_request` middleware, dynamic image generation, and zero-core-patch upgrades.
+  - **Control Panel features:** Top **Default Chat Model** dropdown + per-card **`Set as Default`** button, visual **Remember Last Chat** toggle switch (with two-read auto-heal if a default model is deleted), **Auxiliary Model (KV-Cache Protection)** controls, switchable **Multi-Model Fit / Single-Model Only** NPU mode, live **NPU limits** (`95% / 85%`), live **Image & Hermes Tool timeouts** (`1500s / 1800s`), and per-model sampling/Thinking profiles.
 - **Legacy (`v1.0.0`, frozen — Deprecated Standalone Web Dashboard `:9119/tiiny`):**
   - Preserved untouched in [Release v1.0.0](https://github.com/US4LKW/hermes-tiiny-commander/releases/tag/v1.0.0) for users who still want the legacy standalone `hermes-dashboard.service` on `:9119/tiiny`:
   ```bash
@@ -153,6 +159,7 @@ hermes update
 hermes tiiny status                          # Live Gateway health, NPU headroom & config audit
 hermes tiiny models                          # List live installed models, NPU %, Thinking modes
 hermes tiiny default [MODEL_ID]              # Show or set default chat model (--remember on|off)
+hermes tiiny auxiliary [MODEL_ID]            # Configure lightweight auxiliary model for KV-cache protection (--enable|--disable --keep-resident on|off)
 hermes tiiny mode multi_fit                  # Default: co-reside models while NPU headroom permits
 hermes tiiny mode single_model               # Keep only 1 model in NPU for maximum speed
 hermes tiiny limits --chat 95 --image 85     # Live NPU memory limits (applied immediately)

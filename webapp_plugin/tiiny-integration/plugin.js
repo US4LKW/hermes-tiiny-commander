@@ -21,7 +21,9 @@ import {
   STATUSBAR_AREAS,
   StatusDot,
   Switch,
-  Tip,
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
   useQuery,
   useQueryClient
 } from '@hermes/plugin-sdk'
@@ -52,38 +54,144 @@ function errText(err) {
   return String(err)
 }
 
+function fmtGb(mb) {
+  if (typeof mb !== 'number' || !Number.isFinite(mb)) return '?'
+  return (mb / 1024).toFixed(1)
+}
+
 function TiinyStatusPill({ rest }) {
   const { data: status } = useQuery({
     queryKey: STATUS_KEY,
     queryFn: () => rest('/status'),
-    refetchInterval: 30_000,
+    refetchInterval: 5_000,
     retry: 1
   })
 
   if (!status || !status.ok) return null
 
   const gw = status.gateway_health || {}
+  const hw = status.hardware || null
+  const aux = status.auxiliary || {}
   const alloc = Math.round(gw.resident_allocated_percent || 0)
   const limit = Math.round(gw.npu_limit_percent || 95)
-  const resList = (status.resident_models || []).join(', ') || 'none'
-  const defModel = status.default_model || 'unset'
-  const tone = gw.ok ? (alloc >= limit - 5 ? 'warning' : 'success') : 'error'
+  const hasUtil = hw && typeof hw.util_percent === 'number'
+  const hasMem = hw && typeof hw.mem_percent === 'number'
+  const utilPct = hasUtil ? Math.round(hw.util_percent) : null
+  const ramPct = hasMem ? Math.round(hw.mem_percent) : alloc
+  const isBusy = Boolean(gw.active || (utilPct !== null && utilPct >= 15))
+  const tone = !gw.ok ? 'error' : (isBusy || ramPct >= limit - 5 ? 'warning' : 'success')
+  const modeLabel = status.residency_mode === 'single_model' ? 'Single-Model' : 'Multi-Model Fit'
+  const phaseLabel = gw.active ? `Busy (${gw.phase || 'active'}${gw.queued ? `, Q:${gw.queued}` : ''})` : 'Idle'
+  const resModels = status.resident_models || []
+  const pillText = hasUtil
+    ? `Tiiny NPU ${utilPct}% · RAM ${ramPct}%`
+    : `Tiiny RAM ${ramPct}% · ${gw.active ? 'Busy' : 'Idle'}`
 
-  return jsx(Tip, {
-    label: `Tiiny Pocket Lab · NPU ${alloc}% / ${limit}% · Resident: ${resList} · Default: ${defModel} (click to open)`,
-    children: jsxs('button', {
-      type: 'button',
-      onClick: () => host.navigate('/tiiny'),
-      className: cn(
-        'inline-flex h-full items-center gap-1.5 rounded-none px-2 text-[0.6875rem] tabular-nums transition-colors',
-        'text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground'
-      ),
-      children: [
-        jsx(StatusDot, { tone, size: 'sm' }),
-        jsx(Codicon, { name: 'server', size: '0.7rem' }),
-        jsx('span', { children: `Tiiny NPU ${alloc}%` })
-      ]
-    })
+  const auxSummary = aux.paused_by_single_model
+    ? 'Paused (Single-Model mode)'
+    : (aux.enabled && aux.model
+        ? `${aux.model} (${aux.keep_resident ? 'resident' : 'unload after'})`
+        : 'Off')
+
+  return jsxs(Tooltip, {
+    children: [
+      jsx(TooltipTrigger, {
+        asChild: true,
+        children: jsxs('button', {
+          type: 'button',
+          onClick: () => host.navigate('/tiiny'),
+          className: cn(
+            'inline-flex h-full items-center gap-1.5 rounded-none px-2 text-[0.6875rem] tabular-nums transition-colors',
+            'text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground'
+          ),
+          children: [
+            jsx(StatusDot, { tone, size: 'sm' }),
+            jsx(Codicon, { name: 'server', size: '0.7rem' }),
+            jsx('span', { children: pillText })
+          ]
+        })
+      }),
+      jsx(TooltipContent, {
+        side: 'top',
+        align: 'end',
+        className: 'w-80 p-3 text-xs leading-relaxed',
+        children: jsxs('div', {
+          className: 'space-y-1.5',
+          children: [
+            jsxs('div', {
+              className: 'flex items-center justify-between gap-2 border-b border-current/15 pb-1 font-semibold',
+              children: [
+                jsx('span', { children: 'Tiiny Pocket Lab' }),
+                jsx('span', { className: 'opacity-80 font-normal', children: `${phaseLabel} · ${modeLabel}` })
+              ]
+            }),
+            jsxs('div', {
+              className: 'grid grid-cols-2 gap-x-3 gap-y-0.5 tabular-nums',
+              children: [
+                jsxs('div', {
+                  children: [
+                    jsx('span', { className: 'opacity-70', children: 'NPU Load: ' }),
+                    jsx('span', { className: 'font-semibold', children: utilPct !== null ? `${utilPct}%` : (gw.active ? 'Active' : '0%') })
+                  ]
+                }),
+                jsxs('div', {
+                  children: [
+                    jsx('span', { className: 'opacity-70', children: 'NPU RAM: ' }),
+                    jsx('span', {
+                      className: 'font-semibold',
+                      children: hasMem && hw.mem_used_mb != null && hw.mem_total_mb != null
+                        ? `${ramPct}% (${fmtGb(hw.mem_used_mb)}/${fmtGb(hw.mem_total_mb)} GB)`
+                        : `${alloc}% / ${limit}%`
+                    })
+                  ]
+                }),
+                hw && typeof hw.cpu_percent === 'number' ? jsxs('div', {
+                  children: [
+                    jsx('span', { className: 'opacity-70', children: 'Device CPU: ' }),
+                    jsx('span', { className: 'font-medium', children: `${Math.round(hw.cpu_percent)}%` })
+                  ]
+                }) : null,
+                hw && typeof hw.sys_mem_percent === 'number' ? jsxs('div', {
+                  children: [
+                    jsx('span', { className: 'opacity-70', children: 'Sys RAM: ' }),
+                    jsx('span', { className: 'font-medium', children: `${Math.round(hw.sys_mem_percent)}%` })
+                  ]
+                }) : null
+              ]
+            }),
+            jsxs('div', {
+              className: 'border-t border-current/15 pt-1 space-y-0.5',
+              children: [
+                jsx('div', { className: 'opacity-70', children: 'Resident Models:' }),
+                resModels.length
+                  ? resModels.map(mid => jsx('div', { key: mid, className: 'font-mono text-[11px] truncate', children: `• ${mid}` }))
+                  : jsx('div', { className: 'font-mono text-[11px] opacity-75', children: '• none' })
+              ]
+            }),
+            jsxs('div', {
+              className: 'border-t border-current/15 pt-1 space-y-0.5',
+              children: [
+                jsxs('div', {
+                  className: 'truncate',
+                  children: [
+                    jsx('span', { className: 'opacity-70', children: 'Default: ' }),
+                    jsx('span', { className: 'font-mono text-[11px]', children: status.default_model || 'unset' })
+                  ]
+                }),
+                jsxs('div', {
+                  className: 'truncate',
+                  children: [
+                    jsx('span', { className: 'opacity-70', children: 'Auxiliary: ' }),
+                    jsx('span', { className: 'font-mono text-[11px]', children: auxSummary })
+                  ]
+                })
+              ]
+            }),
+            jsx('div', { className: 'pt-0.5 text-[10px] opacity-65', children: 'Click to open Tiiny Lab control panel' })
+          ]
+        })
+      })
+    ]
   })
 }
 
@@ -276,6 +384,17 @@ function TiinyLabPage({ rest }) {
     })
   }
 
+  function updateAuxiliary(patch) {
+    postAction('/auxiliary', patch, res => {
+      const st = res.paused_by_single_model
+        ? 'saved (paused while Single-Model Only mode is active)'
+        : (res.enabled
+            ? `ON (${res.model || 'auto'}, ${res.keep_resident ? 'keep resident' : 'unload after each call'})`
+            : 'OFF (using KV-cache prompt stabilization only)')
+      setNotice(`Auxiliary Model (KV-Cache Protection): ${st}`)
+    })
+  }
+
   function runSync(applyFlag) {
     postAction('/sync', { apply: applyFlag }, res => {
       setNotice(`Config sync (${applyFlag ? 'APPLIED' : 'DRY-RUN'}): ${res.status} (dead=${res.confirmed_dead_count}, modified=${res.modified})`)
@@ -283,17 +402,37 @@ function TiinyLabPage({ rest }) {
   }
 
   const gw = (status && status.gateway_health) || {}
+  const hw = (status && status.hardware) || null
   const ch = (status && status.config_health) || {}
+  const aux = (status && status.auxiliary) || {}
   const residencyMode = (status && status.residency_mode) || 'multi_fit'
   const defaultModel = (status && status.default_model) || ''
   const rememberLastChat = status && status.remember_last_chat_model !== undefined ? Boolean(status.remember_last_chat_model) : true
+  const auxEnabled = aux.enabled !== undefined ? Boolean(aux.enabled) : true
+  const auxKeepResident = aux.keep_resident !== undefined ? Boolean(aux.keep_resident) : true
+  const auxModel = aux.model || ''
+  const auxPaused = Boolean(aux.paused_by_single_model || residencyMode === 'single_model')
 
   const chatModels = models.filter(m => {
     const r = m.routes || []
     return m.installed_ready && r.includes('text') && !r.includes('prompt_enhance')
   })
+  const auxCandidates = [...chatModels].sort((a, b) => {
+    const na = typeof a.npu_usage === 'number' ? a.npu_usage : 999
+    const nb = typeof b.npu_usage === 'number' ? b.npu_usage : 999
+    return na !== nb ? na - nb : a.model_id.localeCompare(b.model_id)
+  })
   const imageModels = models.filter(m => (m.routes || []).includes('image_generate'))
   const hasDefaultInList = chatModels.some(m => m.model_id === defaultModel)
+  const hasAuxInList = auxCandidates.some(m => m.model_id === auxModel)
+  const defRec = chatModels.find(m => m.model_id === defaultModel)
+  const auxRec = auxCandidates.find(m => m.model_id === auxModel)
+  const defNpu = defRec && typeof defRec.npu_usage === 'number' ? defRec.npu_usage : 0
+  const auxNpu = auxRec && typeof auxRec.npu_usage === 'number' ? auxRec.npu_usage : 0
+  const limitPct = Number(gw.npu_limit_percent || 95)
+  const auxMayNotFit = Boolean(
+    !auxPaused && auxEnabled && auxModel && defaultModel && auxModel !== defaultModel && (defNpu + auxNpu) > limitPct
+  )
 
   const filtered = models.filter(m => {
     if (filter === 'all') return true
@@ -301,7 +440,8 @@ function TiinyLabPage({ rest }) {
   })
 
   const allocPct = Math.min(100, Math.max(0, Number(gw.resident_allocated_percent || 0)))
-  const limitPct = Number(gw.npu_limit_percent || 95)
+  const hwUtilPct = hw && typeof hw.util_percent === 'number' ? Math.round(hw.util_percent) : null
+  const hwRamPct = hw && typeof hw.mem_percent === 'number' ? Math.round(hw.mem_percent) : null
   const loadErr = statusQuery.error || modelsQuery.error
   const displayError = error || (loadErr ? errText(loadErr) : null) || (status && status.ok === false ? (status.error || 'Tiiny Gateway unavailable') : null)
 
@@ -400,16 +540,18 @@ function TiinyLabPage({ rest }) {
                 jsxs('div', {
                   className: 'space-y-1.5',
                   children: [
-                    jsx('div', { className: 'text-xs text-(--ui-text-secondary)', children: 'NPU Allocation' }),
+                    jsx('div', { className: 'text-xs text-(--ui-text-secondary)', children: 'Live NPU Load & RAM-NPU' }),
                     jsx('div', {
                       className: 'font-medium tabular-nums',
-                      children: `${allocPct}% / ${limitPct}% chat (${gw.image_npu_limit_percent ?? 85}% image · ${gw.available_headroom_percent ?? 0}% free)`
+                      children: hwUtilPct !== null && hwRamPct !== null
+                        ? `NPU ${hwUtilPct}% · RAM ${hwRamPct}% (${fmtGb(hw.mem_used_mb)}/${fmtGb(hw.mem_total_mb)} GB · limit ${limitPct}%)`
+                        : `${allocPct}% / ${limitPct}% chat (${gw.image_npu_limit_percent ?? 85}% image · ${gw.available_headroom_percent ?? 0}% free)`
                     }),
                     jsx('div', {
                       className: 'h-1.5 w-full overflow-hidden rounded-full bg-(--ui-border)',
                       children: jsx('div', {
-                        className: cn('h-full rounded-full transition-all', allocPct >= limitPct - 5 ? 'bg-amber-500' : 'bg-emerald-500'),
-                        style: { width: `${allocPct}%` }
+                        className: cn('h-full rounded-full transition-all', (hwRamPct ?? allocPct) >= limitPct - 5 ? 'bg-amber-500' : 'bg-emerald-500'),
+                        style: { width: `${Math.min(100, hwRamPct ?? allocPct)}%` }
                       })
                     })
                   ]
@@ -482,6 +624,108 @@ function TiinyLabPage({ rest }) {
                     })
                   ]
                 })
+              ]
+            }),
+
+            // Auxiliary Model (KV-Cache Protection) row
+            jsxs('div', {
+              className: 'border-t border-(--ui-border) pt-3 space-y-2.5',
+              children: [
+                jsxs('div', {
+                  className: 'flex flex-wrap items-end justify-between gap-4',
+                  children: [
+                    jsxs('div', {
+                      className: 'min-w-[260px] flex-1 max-w-md',
+                      children: [
+                        jsx(FieldLabel, { children: 'Auxiliary Service Model (KV-Cache Protection)' }),
+                        jsxs('select', {
+                          className: 'w-full rounded-md border border-(--ui-border) bg-background px-2.5 py-1.5 text-sm font-mono text-foreground focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50',
+                          disabled: busy || auxPaused || !auxEnabled || auxCandidates.length === 0,
+                          value: auxModel,
+                          onChange: e => updateAuxiliary({ model_id: e.target.value }),
+                          children: [
+                            !auxModel ? jsx('option', { value: '', children: '(Auto-select lightest model)' }) : null,
+                            auxModel && !hasAuxInList ? jsx('option', { value: auxModel, children: `${auxModel} (not installed)` }) : null,
+                            auxCandidates.map(cm => {
+                              const npuTag = typeof cm.npu_usage === 'number' ? ` (${Math.round(cm.npu_usage)}% NPU)` : ''
+                              const recTag = aux.recommended_model === cm.model_id ? ' [Recommended]' : ''
+                              return jsx('option', {
+                                key: cm.model_id,
+                                value: cm.model_id,
+                                children: `${cm.model_id}${npuTag}${recTag}`
+                              })
+                            })
+                          ]
+                        })
+                      ]
+                    }),
+                    jsxs('div', {
+                      className: 'flex flex-wrap items-center gap-3',
+                      children: [
+                        jsxs('div', {
+                          className: 'flex items-center gap-2.5 rounded-lg border border-(--ui-border) px-3 py-2',
+                          children: [
+                            jsx(Switch, {
+                              checked: auxEnabled && !auxPaused,
+                              disabled: busy || auxPaused,
+                              onCheckedChange: val => updateAuxiliary({ enabled: val })
+                            }),
+                            jsxs('div', {
+                              className: 'text-xs',
+                              children: [
+                                jsx('div', {
+                                  className: 'font-medium',
+                                  children: auxPaused
+                                    ? 'Auxiliary: Paused (Single-Model)'
+                                    : (auxEnabled ? 'Auxiliary Model: ON' : 'Auxiliary Model: OFF')
+                                }),
+                                jsx('div', {
+                                  className: 'text-(--ui-text-secondary)',
+                                  children: auxPaused
+                                    ? 'Disabled in Single-Model Only mode.'
+                                    : (auxEnabled ? 'Routes approval, compression & review off main KV-cache.' : 'Uses main model + prompt stabilization only.')
+                                })
+                              ]
+                            })
+                          ]
+                        }),
+                        jsxs('div', {
+                          className: 'flex items-center gap-2.5 rounded-lg border border-(--ui-border) px-3 py-2',
+                          children: [
+                            jsx(Switch, {
+                              checked: auxKeepResident,
+                              disabled: busy || auxPaused || !auxEnabled,
+                              onCheckedChange: val => updateAuxiliary({ keep_resident: val })
+                            }),
+                            jsxs('div', {
+                              className: 'text-xs',
+                              children: [
+                                jsx('div', {
+                                  className: 'font-medium',
+                                  children: auxKeepResident ? 'Keep Auxiliary Resident: ON' : 'Keep Auxiliary Resident: OFF'
+                                }),
+                                jsx('div', {
+                                  className: 'text-(--ui-text-secondary)',
+                                  children: auxKeepResident
+                                    ? 'Instant ~0.3s service calls; LRU auto-evicts if RAM needed.'
+                                    : 'Unloads right after each service call to free NPU RAM.'
+                                })
+                              ]
+                            })
+                          ]
+                        })
+                      ]
+                    })
+                  ]
+                }),
+                jsx('div', {
+                  className: 'text-xs text-(--ui-text-secondary)',
+                  children: 'Choose a lightweight model (ideally ≤ 25–30% NPU) so it fits alongside your main chat model and keeps its KV-cache intact. Vision stays on your main model; Smart Fit-Guard automatically avoids evicting >90% models.'
+                }),
+                auxMayNotFit ? jsx('div', {
+                  className: 'rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-500',
+                  children: `Note: Default (${Math.round(defNpu)}%) + Auxiliary (${Math.round(auxNpu)}%) = ${Math.round(defNpu + auxNpu)}% exceeds Chat NPU Limit (${limitPct}%). Smart Fit-Guard will fall back to your resident model instead of evicting it.`
+                }) : null
               ]
             }),
 

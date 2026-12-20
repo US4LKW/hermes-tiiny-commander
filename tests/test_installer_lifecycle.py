@@ -1878,6 +1878,173 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertIn('v2.0.0', readme)
         self.assertIn('releases/download/v1.0.0/hermes-tiiny-commander-v1.0.0.tar.gz', readme)
         self.assertIn('desktop-plugins/tiiny-integration/plugin.js', readme)
+        self.assertIn('KV-Cache Protection', readme)
+
+        # 4. Live NPU hardware telemetry in portable_gateway.py strips serial number `sn` & computes mem_percent
+        import importlib.util
+        gw_spec = importlib.util.spec_from_file_location('pgw_v2_test', str(RELEASE_ROOT / 'gateway' / 'portable_gateway.py'))
+        assert gw_spec is not None and gw_spec.loader is not None
+        pgw_mod = importlib.util.module_from_spec(gw_spec)
+        gw_spec.loader.exec_module(pgw_mod)
+        rt_hw = pgw_mod.GatewayRuntime(
+            device_url='http://127.0.0.1:9',
+            api_key='k',
+            client_keys=set(),
+            state_dir=self.tmp / 'gw-hw-state',
+            profile_path=self.tmp / 'gw-hw-prof.json',
+        )
+        fake_npu = {
+            'hm_smi_available': True,
+            'devices': [{'device_id': 0, 'util_percent': 87.5, 'mem_used_mb': 24512.0, 'mem_total_mb': 49024.0, 'model': 'LQ50-48GB', 'sn': 'SECRET_SERIAL_999'}],
+            'cpu': {'total_percent': 19.0},
+            'memory': {'usage_percent': 31.2},
+            'npu': {'status': 'ready'},
+        }
+        with mock.patch.object(rt_hw, 'upstream_json', return_value=(200, fake_npu)):
+            hw = rt_hw.fetch_hardware_telemetry()
+        self.assertIsNotNone(hw)
+        self.assertEqual(hw['util_percent'], 87.5)
+        self.assertEqual(hw['mem_percent'], 50.0)
+        self.assertEqual(hw['cpu_percent'], 19.0)
+        self.assertNotIn('sn', hw)
+        self.assertNotIn('SECRET_SERIAL_999', json.dumps(hw))
+
+        # 5. Auxiliary Model KV-Cache Protection + Smart Fit-Guard + Unload-After + Single-Model auto-pause + stable prompt
+        sys.path.insert(0, str(RELEASE_ROOT / 'plugins'))
+        try:
+            import importlib
+            svc = importlib.import_module('tiiny-integration.service')
+            mw = importlib.import_module('tiiny-integration.llm_middleware')
+            dr = importlib.import_module('tiiny-integration.core.dynamic_registry')
+            ps = importlib.import_module('tiiny-integration.prompt_section')
+            ti_init = importlib.import_module('tiiny-integration')
+        finally:
+            if str(RELEASE_ROOT / 'plugins') in sys.path:
+                sys.path.remove(str(RELEASE_ROOT / 'plugins'))
+
+        aux_home = self.tmp / 'aux-test-home'
+        aux_home.mkdir(parents=True, exist_ok=True)
+        aux_cfg = aux_home / 'config.yaml'
+        aux_cfg.write_text(
+            'model:\n'
+            '  provider: custom\n'
+            '  base_url: http://127.0.0.1:8767/v1\n'
+            '  default: orcarouter/Qwen4-35B-A3B-Uncensored\n'
+            'auxiliary:\n'
+            '  vision:\n'
+            '    provider: openai\n'
+            '    model: gpt-4o\n',
+            encoding='utf-8',
+        )
+        aux_prof = aux_home / 'tiiny-model-profiles.json'
+
+        def _arow(mid: str, npu: float, resident: bool) -> dict:
+            return {
+                'model': mid, 'schema': 1, 'installed_ready': True, 'status': 'running' if resident else 'downloaded',
+                'resident': resident, 'routes': ['text', 'tool_use'], 'npu_usage': npu,
+                'declared_input_limit': 131072, 'declared_context_window': 131072,
+                'thinking': {'resolved_modes': {'default': {'wire_fields': {}}, 'off': {'wire_fields': {}}}},
+                'execution_authorized': False, 'requires_fresh_admission': True, 'revision': 'b' * 64,
+            }
+
+        amap = {
+            'orcarouter/Qwen4-35B-A3B-Uncensored': _arow('orcarouter/Qwen4-35B-A3B-Uncensored', 48.0, True),
+            'Qwen/Qwen3.5-9B-Turbo': _arow('Qwen/Qwen3.5-9B-Turbo', 24.0, False),
+            'Qwen/Qwen3-Coder-Next': _arow('Qwen/Qwen3-Coder-Next', 94.0, False),
+        }
+        acat = {
+            'schema': 1,
+            'installed': [{'id': k, 'model_id': k, 'status': v['status'], 'resident': v['resident'], 'npu_usage': v['npu_usage'], 'routes': v['routes']} for k, v in amap.items()],
+            'tiiny_capabilities': {'schema': 1, 'source': 'live_management', 'execution_authorized': False, 'requires_fresh_admission': True, 'revision': 'b' * 64, 'models': amap},
+        }
+        alst = {'object': 'list', 'data': [{'id': k, 'status': 'downloaded'} for k in amap]}
+
+        class FakeGwAux:
+            base_url = 'http://127.0.0.1:8767'
+            def catalog(self): return acat
+            def models(self): return alst
+            def health(self): return {'ok': True, 'active': False, 'queued': 0, 'uncertain': False, 'phase': 'idle'}
+
+        # Enable auxiliary -> auto-picks lightest Qwen3.5-9B-Turbo and preserves auxiliary.vision untouched!
+        ares = svc.manage_auxiliary_model(enabled=True, keep_resident=False, client=FakeGwAux(), profile_path=aux_prof, config_path=aux_cfg)
+        self.assertTrue(ares['ok'], ares)
+        self.assertEqual(ares['model'], 'Qwen/Qwen3.5-9B-Turbo')
+        self.assertFalse(ares['keep_resident'])
+        cfg_txt = aux_cfg.read_text(encoding='utf-8')
+        self.assertIn('approval:', cfg_txt)
+        self.assertIn('compression:', cfg_txt)
+        self.assertIn('model: Qwen/Qwen3.5-9B-Turbo', cfg_txt)
+        self.assertIn('model: gpt-4o', cfg_txt)  # vision untouched!
+
+        # Middleware: Qwen4 (48%) + Qwen3.5 (24%) = 72% <= 95% + keep_resident=False -> attaches X-Tiiny-Unload-After: 1!
+        reg_48 = dr.DynamicRegistry(acat, alst)
+        pstore_aux = svc.ModelProfileStore(aux_prof)
+        rw_unload = mw.rewrite_tiiny_request(
+            {'model': 'Qwen/Qwen3.5-9B-Turbo', 'messages': [{'role': 'user', 'content': 'approve'}]},
+            model='Qwen/Qwen3.5-9B-Turbo',
+            base_url='http://127.0.0.1:8767/v1',
+            session_id='',
+            profile_store=pstore_aux,
+            registry=reg_48,
+            config_path=aux_cfg,
+        )
+        self.assertIsNotNone(rw_unload)
+        self.assertEqual(rw_unload['request']['model'], 'Qwen/Qwen3.5-9B-Turbo')
+        self.assertEqual(rw_unload['request']['extra_headers'].get('X-Tiiny-Unload-After'), '1')
+
+        # Smart Fit-Guard: when Qwen3-Coder-Next (94%) is resident -> 94% + 24% > 95% -> rewrites to Qwen3-Coder-Next (NO eviction!)
+        amap_94 = {
+            'orcarouter/Qwen4-35B-A3B-Uncensored': _arow('orcarouter/Qwen4-35B-A3B-Uncensored', 48.0, False),
+            'Qwen/Qwen3.5-9B-Turbo': _arow('Qwen/Qwen3.5-9B-Turbo', 24.0, False),
+            'Qwen/Qwen3-Coder-Next': _arow('Qwen/Qwen3-Coder-Next', 94.0, True),
+        }
+        acat_94 = {
+            'schema': 1,
+            'installed': [{'id': k, 'model_id': k, 'status': v['status'], 'resident': v['resident'], 'npu_usage': v['npu_usage'], 'routes': v['routes']} for k, v in amap_94.items()],
+            'tiiny_capabilities': {'schema': 1, 'source': 'live_management', 'execution_authorized': False, 'requires_fresh_admission': True, 'revision': 'c' * 64, 'models': amap_94},
+        }
+        reg_94 = dr.DynamicRegistry(acat_94, alst)
+        rw_guard = mw.rewrite_tiiny_request(
+            {'model': 'Qwen/Qwen3.5-9B-Turbo', 'messages': [{'role': 'user', 'content': 'approve'}]},
+            model='Qwen/Qwen3.5-9B-Turbo',
+            base_url='http://127.0.0.1:8767/v1',
+            session_id='',
+            profile_store=pstore_aux,
+            registry=reg_94,
+            config_path=aux_cfg,
+        )
+        self.assertIsNotNone(rw_guard)
+        self.assertEqual(rw_guard['request']['model'], 'Qwen/Qwen3-Coder-Next')
+        self.assertIn('smart_fit_guard', rw_guard['reason'])
+
+        # Switching to single_model auto-clears Tiiny auxiliary slots (preserving vision!); returning to multi_fit restores them!
+        svc.manage_residency_mode(mode='single_model', profile_path=aux_prof, config_path=aux_cfg, client=FakeGwAux())
+        cfg_sm = aux_cfg.read_text(encoding='utf-8')
+        self.assertNotIn('approval:', cfg_sm)
+        self.assertIn('model: gpt-4o', cfg_sm)
+        svc.manage_residency_mode(mode='multi_fit', profile_path=aux_prof, config_path=aux_cfg, client=FakeGwAux())
+        self.assertIn('approval:', aux_cfg.read_text(encoding='utf-8'))
+
+        # Stable prompt_section: no volatile `(idle)`/`(chat)` phase text, includes KV-Cache Hygiene rule
+        p_txt = ps.build_tiiny_prompt_section(
+            status_fn=lambda: {'ok': True, 'residency_mode': 'multi_fit', 'resident_models': ['orcarouter/Qwen4-35B-A3B-Uncensored'], 'gateway_health': {'version': '0.8.4', 'phase': 'chat', 'resident_allocated_percent': 48, 'npu_limit_percent': 95, 'available_headroom_percent': 47}},
+            models_fn=lambda: {'ok': True, 'models': []},
+            docker_ready=True,
+        )
+        self.assertNotIn('(chat)', p_txt)
+        self.assertIn('KV-Cache Hygiene', p_txt)
+
+        # CLI parser + WebApp plugin.js assertions for live NPU pill, multi-line Tooltip, and Auxiliary Model UI
+        import argparse
+        ap = argparse.ArgumentParser(prog='hermes tiiny')
+        ti_init._setup_cli(ap)
+        ns_aux = ap.parse_args(['auxiliary', 'Qwen/Qwen3.5-9B-Turbo', '--enable', '--keep-resident', 'off', '--json'])
+        self.assertEqual(ns_aux.tiiny_action, 'auxiliary')
+        self.assertEqual(ns_aux.aux_model_id, 'Qwen/Qwen3.5-9B-Turbo')
+        self.assertEqual(ns_aux.aux_keep_resident, 'off')
+        self.assertIn('auxiliary', ap.format_help())
+        for tok in ('TooltipContent', 'Auxiliary Service Model', 'Keep Auxiliary Resident', '/auxiliary', 'NPU Load:', 'NPU RAM:'):
+            self.assertIn(tok, dp_src)
 
 
 if __name__ == '__main__':
