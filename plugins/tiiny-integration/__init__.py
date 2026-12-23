@@ -205,6 +205,7 @@ _DELEGATE_SCHEMA: dict[str, Any] = {
         'Use proactively when stuck on a stubborn bug/error after 2 attempts (role="coding"), when finishing '
         'non-trivial code/architecture and needing an independent review/audit (role="reviewer" or "deep_coding"), '
         'or when a second opinion improves quality (role="general"). Do NOT use for trivial steps you can handle directly. '
+        'Gateway safely swaps NPU models automatically — never avoid heavy coding specialists (e.g. 94% NPU) out of eviction fear. '
         'Automatically forbids self-delegation and never uses the reserved Auxiliary background service model.'
     ),
     'parameters': {

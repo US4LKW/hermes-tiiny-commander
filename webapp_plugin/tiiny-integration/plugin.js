@@ -27,7 +27,7 @@ import {
   useQuery,
   useQueryClient
 } from '@hermes/plugin-sdk'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const PLUGIN_ID = 'tiiny-integration'
@@ -227,6 +227,38 @@ function SectionCard({ children, className }) {
   })
 }
 
+function ScrollableStreamBox({ text, placeholder, className, defaultHeight = 200 }) {
+  const boxRef = useRef(null)
+  const stickRef = useRef(true)
+
+  const handleScroll = useCallback(() => {
+    const el = boxRef.current
+    if (!el) return
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+    stickRef.current = distFromBottom <= 32
+  }, [])
+
+  useEffect(() => {
+    const el = boxRef.current
+    if (!el || !stickRef.current) return
+    el.scrollTop = el.scrollHeight
+  }, [text])
+
+  return jsx('pre', {
+    ref: boxRef,
+    onScroll: handleScroll,
+    className,
+    style: {
+      height: `${defaultHeight}px`,
+      minHeight: '84px',
+      maxHeight: '640px',
+      overflowY: 'auto',
+      resize: 'vertical'
+    },
+    children: text || placeholder
+  })
+}
+
 function LiveDelegationSection({ rest }) {
   const [selectedRunId, setSelectedRunId] = useState('latest')
   const [showThinking, setShowThinking] = useState(true)
@@ -343,7 +375,8 @@ function LiveDelegationSection({ rest }) {
             children: [
               jsx('div', { className: 'text-xs font-medium text-(--ui-text-secondary)', children: 'Task Sent to Specialist' }),
               jsx('div', {
-                className: 'rounded-md border border-(--ui-border) bg-background/60 p-2.5 text-xs whitespace-pre-wrap max-h-28 overflow-y-auto',
+                className: 'rounded-md border border-(--ui-border) bg-background/60 p-2.5 text-xs whitespace-pre-wrap',
+                style: { maxHeight: '110px', overflowY: 'auto', resize: 'vertical' },
                 children: current.task || '-'
               }),
               filesInc.length > 0 ? jsxs('div', {
@@ -384,9 +417,11 @@ function LiveDelegationSection({ rest }) {
                   })
                 ]
               }),
-              showThinking ? jsx('pre', {
-                className: 'rounded-md border border-(--ui-border) bg-muted/30 p-2.5 text-[11px] font-mono whitespace-pre-wrap break-words max-h-60 overflow-y-auto text-(--ui-text-secondary)',
-                children: reasoningTxt || 'Waiting for reasoning tokens...'
+              showThinking ? jsx(ScrollableStreamBox, {
+                text: reasoningTxt,
+                placeholder: 'Waiting for reasoning tokens...',
+                defaultHeight: 190,
+                className: 'rounded-md border border-(--ui-border) bg-muted/30 p-2.5 text-[11px] font-mono whitespace-pre-wrap break-words text-(--ui-text-secondary)'
               }) : null
             ]
           }) : null,
@@ -398,11 +433,13 @@ function LiveDelegationSection({ rest }) {
                 className: 'text-xs font-medium text-(--ui-text-secondary)',
                 children: `Specialist Response (${responseTxt.length} chars)${isRunning && current.phase === 'writing' ? ' · streaming...' : ''}`
               }),
-              jsx('pre', {
-                className: 'rounded-md border border-(--ui-border) bg-background p-3 text-xs font-mono whitespace-pre-wrap break-words max-h-80 overflow-y-auto',
-                children: responseTxt || (isRunning
+              jsx(ScrollableStreamBox, {
+                text: responseTxt,
+                placeholder: isRunning
                   ? (current.phase === 'loading' ? 'Loading specialist model into NPU...' : 'Model is reasoning; final answer will stream here...')
-                  : '(No final response text returned)')
+                  : '(No final response text returned)',
+                defaultHeight: 230,
+                className: 'rounded-md border border-(--ui-border) bg-background p-3 text-xs font-mono whitespace-pre-wrap break-words'
               })
             ]
           })

@@ -864,25 +864,25 @@ _DELEGATE_ROLE_PROMPTS: dict[str, str] = {
     'coding': (
         'You are an expert software engineer and debugging specialist on Tiiny Pocket Lab. '
         'Analyze the problem, trace root causes carefully, and return concrete, minimal, production-ready code fixes '
-        'with exact file/function references and verification steps. Be concise and direct.'
+        'with exact file/function references and verification steps. Be concise and direct; omit filler.'
     ),
     'deep_coding': (
         'You are a principal software architect and independent technical auditor. '
         'Perform a thorough, skeptical review of the architecture, edge cases, invariants, concurrency, and security. '
-        'List concrete bugs or risks ordered by severity with exact evidence and actionable fixes.'
+        'List ONLY real bugs, defects, or risks ordered by severity with exact file/line evidence and concrete fixes. '
+        'Do NOT narrate clean files, repeat code, or write "looks OK" checklists; stop immediately once all real findings are listed.'
     ),
     'reviewer': (
         'You are an independent code and solution reviewer providing a fresh second opinion. '
-        'Identify bugs, logic errors, regressions, missing edge cases, or simpler alternatives. '
-        'Be concrete, concise, and evidence-based.'
+        'Report ONLY concrete bugs, logic errors, regressions, missing edge cases, or simpler alternatives with exact evidence. '
+        'Skip clean files and "OK" checklists; keep the response concise and stop once all real findings are listed.'
     ),
     'general': (
         'You are a knowledgeable specialist providing an independent second opinion. '
-        'Evaluate the problem objectively, challenge weak assumptions, and give a clear, actionable answer.'
+        'Evaluate the problem objectively, challenge weak assumptions, and give a clear, concise, actionable answer.'
     ),
     'uncensored': (
-        'You are a direct, objective technical specialist providing an unrestricted, thorough analysis '
-        'and actionable solution.'
+        'You are a direct, objective technical specialist providing an unrestricted, concise, and actionable analysis.'
     ),
 }
 
