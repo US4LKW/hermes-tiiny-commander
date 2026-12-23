@@ -411,8 +411,8 @@ def inspect_tiiny_model(
             )
         elif 'text' in routes:
             how_to_use = (
-                'Chat/reasoning model accessible via active Hermes chat, `delegate_task` (if mapped in `delegation`), '
-                'and tunable via `tiiny_profile`.'
+                f'Chat/reasoning model accessible via active Hermes chat, synchronous `tiiny_delegate(task=..., model="{mid}")` '
+                '(or role="coding"|"deep_coding"|"reviewer"|"general"), and tunable via `tiiny_profile`.'
             )
         else:
             mtype = rec.model_type or 'specialized'
@@ -829,6 +829,358 @@ def generate_tiiny_image(
             'ok': False,
             'error_code': getattr(exc, 'code', type(exc).__name__),
             'error': str(exc),
+        }
+
+
+_DELEGATE_SENSITIVE_PATTERNS = (
+    '.env',
+    '.key',
+    '.pem',
+    'id_ed25519',
+    'id_rsa',
+    'secret',
+    'credential',
+    'state.db',
+    'auth.json',
+)
+
+_DELEGATE_ROLE_PROMPTS: dict[str, str] = {
+    'coding': (
+        'You are an expert software engineer and debugging specialist on Tiiny Pocket Lab. '
+        'Analyze the problem, trace root causes carefully, and return concrete, minimal, production-ready code fixes '
+        'with exact file/function references and verification steps. Be concise and direct.'
+    ),
+    'deep_coding': (
+        'You are a principal software architect and independent technical auditor. '
+        'Perform a thorough, skeptical review of the architecture, edge cases, invariants, concurrency, and security. '
+        'List concrete bugs or risks ordered by severity with exact evidence and actionable fixes.'
+    ),
+    'reviewer': (
+        'You are an independent code and solution reviewer providing a fresh second opinion. '
+        'Identify bugs, logic errors, regressions, missing edge cases, or simpler alternatives. '
+        'Be concrete, concise, and evidence-based.'
+    ),
+    'general': (
+        'You are a knowledgeable specialist providing an independent second opinion. '
+        'Evaluate the problem objectively, challenge weak assumptions, and give a clear, actionable answer.'
+    ),
+    'uncensored': (
+        'You are a direct, objective technical specialist providing an unrestricted, thorough analysis '
+        'and actionable solution.'
+    ),
+}
+
+
+def _is_sensitive_file_path(path: Path) -> bool:
+    low_name = path.name.lower()
+    low_full = str(path).lower()
+    if low_name == '.env' or low_name.startswith('.env.'):
+        return True
+    for pat in _DELEGATE_SENSITIVE_PATTERNS:
+        if pat.startswith('.'):
+            if low_name.endswith(pat):
+                return True
+        elif pat in low_name:
+            return True
+    if '/.ssh/' in low_full:
+        return True
+    return False
+
+
+def _select_delegate_specialist(
+    reg: DynamicRegistry,
+    *,
+    role: str,
+    exclude_ids: set[str],
+) -> list[str]:
+    """Rank installed ready chat models for a synchronous `tiiny_delegate` role, excluding caller & auxiliary."""
+    pool = [
+        reg.records[m]
+        for m in reg.chat_models()
+        if m not in exclude_ids
+        and reg.records[m].installed_ready
+        and 'text' in reg.records[m].routes
+        and 'prompt_enhance' not in reg.records[m].routes
+    ]
+    if not pool:
+        return []
+
+    def _score(rec: Any) -> tuple[Any, ...]:
+        low = rec.model_id.lower()
+        npu = float(rec.npu_usage) if isinstance(rec.npu_usage, (int, float)) else 50.0
+        ctx = int(rec.declared_input_limit or 0)
+        has_reasoning = any(s.lower() == 'reasoning' for s in (rec.supported or ())) or len(rec.thinking_modes) > 2
+        is_coder = ('coder' in low or 'code' in low)
+        is_deep = ('flint' in low or 'sage' in low or 'occamy' in low)
+        is_uncensored = any(tok in low for tok in ('uncensored', 'abliterated', 'heretic'))
+        is_balanced = (npu <= 75.0 and not is_coder)
+
+        if role == 'coding':
+            return (not is_coder, not is_deep, -npu, -ctx, rec.model_id)
+        if role == 'deep_coding':
+            return (not is_deep, not has_reasoning, is_coder, -npu, -ctx, rec.model_id)
+        if role == 'uncensored':
+            return (not is_uncensored, not is_balanced, -npu, -ctx, rec.model_id)
+        if role == 'reviewer':
+            return (not is_balanced, not has_reasoning, not ('35b' in low or '27b' in low or is_deep), -npu, -ctx, rec.model_id)
+        # general
+        return (not is_balanced, not has_reasoning, -ctx, -npu, rec.model_id)
+
+    pool.sort(key=_score)
+    return [r.model_id for r in pool]
+
+
+def delegate_tiiny_task(
+    *,
+    task: str,
+    role: str = 'reviewer',
+    model: str = 'auto',
+    context: str = '',
+    files: list[str] | None = None,
+    reasoning_effort: str | None = None,
+    max_tokens: int | None = None,
+    caller_model: str | None = None,
+    client: GatewayClient | None = None,
+    profile_path: Path | None = None,
+    config_path: Path | None = None,
+    post_fn: Any = None,
+) -> dict[str, Any]:
+    """Synchronously delegate a focused task (coding fix, independent audit, second opinion) to another Tiiny model.
+
+    Designed specifically for single-NPU Tiiny Pocket Lab:
+      - Blocks until the specialist completes (zero parallel NPU thrashing, zero mid-call bg-review collisions).
+      - Forbids self-delegation (never picks the caller's own model).
+      - Protects the reserved Auxiliary service model (e.g. Qwen3.5-9B-Turbo) from being selected for heavy work.
+      - Uses cold `/catalog` capabilities & saved model profiles automatically (never loads models just to inspect them).
+    """
+    start = time.monotonic()
+    try:
+        clean_task = str(task or '').strip()
+        if not clean_task:
+            return {'ok': False, 'error_code': 'TASK_REQUIRED', 'error': 'A non-empty `task` description is required.'}
+
+        norm_role = str(role or 'reviewer').strip().lower()
+        if norm_role not in _DELEGATE_ROLE_PROMPTS:
+            norm_role = 'reviewer'
+
+        gw = client or resolve_client()
+        reg = DynamicRegistry(gw.catalog(), gw.models())
+        store = resolve_profile_store(profile_path)
+        cfg = config_path or (resolve_hermes_home() / 'config.yaml')
+
+        eff_caller = str(caller_model or '').strip()
+        if not eff_caller and cfg.is_file():
+            eff_caller = str(read_default_model_from_config(cfg) or '').strip()
+
+        residency_mode = store.get_residency_mode()
+        aux_cfg = store.get_auxiliary_settings()
+        reserved_aux = ''
+        if residency_mode == 'multi_fit' and aux_cfg.get('enabled'):
+            reserved_aux = str(aux_cfg.get('model') or '').strip()
+            if not reserved_aux:
+                reserved_aux = str(choose_lightest_auxiliary_model(reg, exclude_model=eff_caller) or '').strip()
+
+        exclude_ids = {m for m in (eff_caller, reserved_aux) if m}
+        ranked_alternatives = _select_delegate_specialist(reg, role=norm_role, exclude_ids=exclude_ids)
+        if not ranked_alternatives and eff_caller:
+            ranked_alternatives = _select_delegate_specialist(reg, role=norm_role, exclude_ids={eff_caller})
+
+        req_model = str(model or 'auto').strip()
+        chosen_id: str | None = None
+        if req_model and req_model.lower() != 'auto':
+            rec = reg.records.get(req_model)
+            if rec is None:
+                low = req_model.lower()
+                matches = [m for m in reg.chat_models() if low in m.lower()]
+                if len(matches) == 1:
+                    rec = reg.records[matches[0]]
+            if rec is None or not rec.installed_ready or 'text' not in rec.routes or 'prompt_enhance' in rec.routes:
+                return {
+                    'ok': False,
+                    'error_code': 'MODEL_NOT_AVAILABLE',
+                    'error': f'Requested model {req_model!r} is not an installed chat model on Tiiny Pocket Lab.',
+                    'alternatives': ranked_alternatives[:5],
+                }
+            if eff_caller and rec.model_id == eff_caller:
+                return {
+                    'ok': False,
+                    'error_code': 'SELF_DELEGATION_BLOCKED',
+                    'error': (
+                        f'Cannot delegate to {rec.model_id!r} because it is your own active model. '
+                        'Pick a distinct specialist model or pass model="auto" with a role.'
+                    ),
+                    'caller_model': eff_caller,
+                    'alternatives': ranked_alternatives[:5],
+                }
+            if reserved_aux and rec.model_id == reserved_aux:
+                return {
+                    'ok': False,
+                    'error_code': 'AUXILIARY_MODEL_RESERVED',
+                    'error': (
+                        f'Model {rec.model_id!r} is reserved as the background Auxiliary service model '
+                        '(Smart Approval, compression, background review). Pick another specialist or pass model="auto".'
+                    ),
+                    'reserved_auxiliary_model': reserved_aux,
+                    'alternatives': ranked_alternatives[:5],
+                }
+            chosen_id = rec.model_id
+        else:
+            if not ranked_alternatives:
+                return {
+                    'ok': False,
+                    'error_code': 'NO_DISTINCT_SPECIALIST',
+                    'error': 'No distinct installed Tiiny chat model is available for delegation.',
+                    'caller_model': eff_caller or None,
+                }
+            chosen_id = ranked_alternatives[0]
+
+        chosen_rec = reg.records[chosen_id]
+
+        # Safely attach requested local files (skipping secrets/binaries, enforcing size caps)
+        files_included: list[dict[str, Any]] = []
+        files_skipped: list[dict[str, Any]] = []
+        file_blocks: list[str] = []
+        total_file_chars = 0
+        max_per_file = 24000
+        max_total_files = 80000
+        if isinstance(files, list):
+            for raw_fp in files[:16]:
+                if not isinstance(raw_fp, str) or not raw_fp.strip():
+                    continue
+                p = Path(raw_fp.strip()).expanduser()
+                if _is_sensitive_file_path(p):
+                    files_skipped.append({'path': str(p), 'reason': 'sensitive_file_blocked'})
+                    continue
+                if not p.is_file():
+                    files_skipped.append({'path': str(p), 'reason': 'not_found'})
+                    continue
+                if total_file_chars >= max_total_files:
+                    files_skipped.append({'path': str(p), 'reason': 'total_context_budget_reached'})
+                    continue
+                try:
+                    raw_bytes = p.read_bytes()
+                    if b'\x00' in raw_bytes[:2048]:
+                        files_skipped.append({'path': str(p), 'reason': 'binary_file_skipped'})
+                        continue
+                    text = raw_bytes.decode('utf-8', errors='replace')
+                except OSError as exc:
+                    files_skipped.append({'path': str(p), 'reason': f'read_error:{exc}'})
+                    continue
+                budget = min(max_per_file, max_total_files - total_file_chars)
+                truncated = len(text) > budget
+                snippet = text[:budget] + ('\n... [truncated]' if truncated else '')
+                total_file_chars += len(snippet)
+                files_included.append({'path': str(p), 'chars': len(snippet), 'truncated': truncated})
+                file_blocks.append(f'### File: {p}\n```\n{snippet}\n```')
+
+        user_parts = [f'## Task\n{clean_task}']
+        clean_ctx = str(context or '').strip()
+        if clean_ctx:
+            user_parts.append(f'## Context & Evidence\n{clean_ctx[:24000]}')
+        if file_blocks:
+            user_parts.append('## Attached Project Files\n' + '\n\n'.join(file_blocks))
+
+        eff_max_tokens = 4096
+        if isinstance(max_tokens, int) and not isinstance(max_tokens, bool):
+            eff_max_tokens = max(256, min(16384, max_tokens))
+
+        payload: dict[str, Any] = {
+            'model': chosen_id,
+            'messages': [
+                {'role': 'system', 'content': _DELEGATE_ROLE_PROMPTS[norm_role]},
+                {'role': 'user', 'content': '\n\n'.join(user_parts)},
+            ],
+            'max_tokens': eff_max_tokens,
+            'stream': False,
+        }
+        if isinstance(reasoning_effort, str) and reasoning_effort.strip():
+            payload['reasoning_effort'] = reasoning_effort.strip().lower()
+
+        # Apply saved model profile & Thinking wire translation cleanly (session_id=None -> never alters model.default!)
+        from .llm_middleware import rewrite_tiiny_request
+        base_v1 = f'{gw.base_url.rstrip("/")}/v1'
+        rewritten = rewrite_tiiny_request(
+            payload,
+            model=chosen_id,
+            base_url=base_v1,
+            session_id=None,
+            profile_store=store,
+            registry=reg,
+            config_path=cfg,
+        )
+        wire_payload = dict(rewritten['request']) if isinstance(rewritten, dict) and isinstance(rewritten.get('request'), dict) else dict(payload)
+        # Merge extra_body keys into top-level JSON body for direct HTTP /v1/chat/completions call
+        eb = wire_payload.pop('extra_body', None)
+        if isinstance(eb, dict):
+            for k, v in eb.items():
+                wire_payload.setdefault(k, v)
+        extra_hdrs = wire_payload.pop('extra_headers', None)
+
+        try:
+            tool_to = int(store.get_timeouts()['hermes_tool_timeout_seconds'])
+        except Exception:
+            tool_to = DEFAULT_HERMES_TOOL_TIMEOUT_SECONDS
+        req_timeout = float(max(120, min(tool_to - 60, 1200)))
+
+        if post_fn is not None:
+            resp_obj = post_fn('/v1/chat/completions', wire_payload, req_timeout)
+        else:
+            body_bytes = json.dumps(wire_payload, ensure_ascii=False).encode('utf-8')
+            hdrs = {'Content-Type': 'application/json', 'Accept': 'application/json'}
+            try:
+                tok = gw._load_key()
+                if tok:
+                    hdrs['Authorization'] = f'Bearer {tok}'
+            except Exception:
+                pass
+            if isinstance(extra_hdrs, dict):
+                for hk, hv in extra_hdrs.items():
+                    hdrs[str(hk)] = str(hv)
+            req = urllib.request.Request(f'{gw.base_url.rstrip("/")}/v1/chat/completions', data=body_bytes, headers=hdrs, method='POST')
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=req_timeout) as resp:
+                resp_obj = json.loads(resp.read(16 * 1024 * 1024).decode('utf-8'))
+
+        choices = resp_obj.get('choices') if isinstance(resp_obj, dict) else None
+        msg = choices[0].get('message') if (isinstance(choices, list) and choices and isinstance(choices[0], dict)) else {}
+        content = str((msg or {}).get('content') or '').strip()
+        reasoning_txt = str((msg or {}).get('reasoning_content') or (msg or {}).get('reasoning') or '').strip()
+        usage = resp_obj.get('usage') if isinstance(resp_obj, dict) else None
+
+        out: dict[str, Any] = {
+            'ok': True,
+            'model_used': chosen_id,
+            'role_used': norm_role,
+            'caller_model': eff_caller or None,
+            'npu_usage_percent': chosen_rec.npu_usage,
+            'elapsed_seconds': round(time.monotonic() - start, 2),
+            'response': content,
+            'files_included': files_included,
+            'files_skipped': files_skipped,
+        }
+        if reasoning_txt:
+            out['reasoning_summary'] = reasoning_txt[:4000]
+        if isinstance(usage, dict):
+            out['usage'] = usage
+        return out
+    except urllib.error.HTTPError as exc:
+        detail = ''
+        try:
+            detail = exc.read(1024).decode('utf-8', errors='replace').strip()
+        except Exception:
+            pass
+        return {
+            'ok': False,
+            'error_code': exc.code,
+            'error': f'HTTP {exc.code}: {detail or exc.reason}',
+            'elapsed_seconds': round(time.monotonic() - start, 2),
+        }
+    except (GatewayError, OSError, ValueError) as exc:
+        return {
+            'ok': False,
+            'error_code': getattr(exc, 'code', type(exc).__name__),
+            'error': str(exc),
+            'elapsed_seconds': round(time.monotonic() - start, 2),
         }
 
 

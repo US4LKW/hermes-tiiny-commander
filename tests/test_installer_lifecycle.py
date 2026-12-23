@@ -1988,6 +1988,8 @@ class UniversalInstallerTests(unittest.TestCase):
         cfg_txt = aux_cfg.read_text(encoding='utf-8')
         self.assertIn('approval:', cfg_txt)
         self.assertIn('compression:', cfg_txt)
+        self.assertIn('background_review:', cfg_txt)
+        self.assertIn('defer: auto', cfg_txt)
         self.assertIn('model: Qwen/Qwen3.5-9B-Turbo', cfg_txt)
         self.assertIn('reasoning_effort: none', cfg_txt)
         self.assertIn('model: gpt-4o', cfg_txt)  # vision untouched!
@@ -2132,10 +2134,175 @@ class UniversalInstallerTests(unittest.TestCase):
             models_fn=lambda: {'ok': True, 'models': []},
             docker_ready=True,
         )
-        self.assertIn('ALWAYS set `option` explicitly', full_prompt)
+        self.assertIn('tiiny_delegate', full_prompt)
+        self.assertIn('forbids self-delegation', full_prompt)
         self.assertLessEqual(len(full_prompt), 3200)
         for tok in ('TooltipContent', 'Auxiliary Service Model', 'Keep Auxiliary Resident', 'Auxiliary Reasoning', 'Default Reasoning', 'Remember Reasoning', '/auxiliary', 'NPU Load:', 'NPU RAM:'):
             self.assertIn(tok, dp_src)
+
+    def test_19_synchronous_tiiny_delegate_guards_and_file_attachments(self) -> None:
+        """Verify synchronous `tiiny_delegate`: role routing, no self-delegation, auxiliary protection, file safety."""
+        import importlib
+        import sys
+        pdir = str(RELEASE_ROOT / 'plugins')
+        if pdir not in sys.path:
+            sys.path.insert(0, pdir)
+        svc = importlib.import_module('tiiny-integration.service')
+
+        def _row(mid: str, npu: float, *, reasoning: bool = True, toggle: bool = True, levels: list[str] | None = None):
+            resolved = {'default': {'wire_fields': {}}}
+            if toggle:
+                resolved['off'] = {'wire_fields': {'chat_template_kwargs': {'enable_thinking': False}}}
+                resolved['on'] = {'wire_fields': {'chat_template_kwargs': {'enable_thinking': True}}}
+            for lv in (levels or []):
+                resolved[f'level:{lv}'] = {'wire_fields': {'reasoning_effort': lv}}
+            return {
+                'model': mid,
+                'model_id': mid,
+                'schema': 1,
+                'status': 'downloaded',
+                'installed_ready': True,
+                'resident': False,
+                'routes': ['text', 'tool_use'],
+                'execution_authorized': False,
+                'requires_fresh_admission': True,
+                'revision': 'a' * 64,
+                'npu_usage': npu,
+                'supported': ['Reasoning', 'Tool Use'] if reasoning else ['Tool Use'],
+                'declared_context_window': 262144,
+                'declared_input_limit': 262144,
+                'thinking': {
+                    'supported': reasoning,
+                    'toggleable': toggle,
+                    'levels': levels or [],
+                    'resolved_modes': resolved,
+                },
+            }
+
+        amap = {
+            'orcarouter/Qwen4-35B-A3B-Uncensored': _row('orcarouter/Qwen4-35B-A3B-Uncensored', 48.0, levels=['low', 'high', 'xhigh']),
+            'Qwen/Qwen3.5-9B-Turbo': _row('Qwen/Qwen3.5-9B-Turbo', 24.0),
+            'Qwen/Qwen3.6-35B-A3B-Turbo': _row('Qwen/Qwen3.6-35B-A3B-Turbo', 49.0, levels=['low']),
+            'Qwen/Qwen3-Coder-Next': _row('Qwen/Qwen3-Coder-Next', 94.0, reasoning=False, toggle=False),
+            'RecursiveSI/flint': _row('RecursiveSI/flint', 52.0, toggle=False),
+        }
+        cat = {
+            'schema': 1,
+            'installed': [{'id': k, 'model_id': k, 'status': 'downloaded', 'resident': False, 'npu_usage': v['npu_usage'], 'routes': v['routes']} for k, v in amap.items()],
+            'tiiny_capabilities': {
+                'schema': 1,
+                'source': 'live_management',
+                'execution_authorized': False,
+                'requires_fresh_admission': True,
+                'revision': 'd' * 64,
+                'models': amap,
+            },
+        }
+        lst = {'object': 'list', 'data': [{'id': k, 'object': 'model'} for k in amap]}
+
+        class FakeGw:
+            base_url = 'http://127.0.0.1:8767'
+            def catalog(self): return cat
+            def models(self): return lst
+            def health(self): return {'ok': True, 'active': False, 'queued': 0, 'uncertain': False, 'phase': 'idle'}
+
+        d_cfg = self.tmp / 'delegate_config.yaml'
+        d_cfg.write_text(
+            'model:\n'
+            '  default: orcarouter/Qwen4-35B-A3B-Uncensored\n'
+            '  provider: custom\n'
+            '  base_url: http://127.0.0.1:8767/v1\n'
+            'agent:\n'
+            '  reasoning_effort: low\n',
+            encoding='utf-8',
+        )
+        d_prof = self.tmp / 'delegate_profiles.json'
+        svc.manage_auxiliary_model(
+            enabled=True,
+            model_id='Qwen/Qwen3.5-9B-Turbo',
+            client=FakeGw(),
+            profile_path=d_prof,
+            config_path=d_cfg,
+        )
+
+        # 1. Self-delegation MUST be blocked with actionable alternatives
+        r_self = svc.delegate_tiiny_task(
+            task='Review my own code',
+            model='orcarouter/Qwen4-35B-A3B-Uncensored',
+            caller_model='orcarouter/Qwen4-35B-A3B-Uncensored',
+            client=FakeGw(),
+            profile_path=d_prof,
+            config_path=d_cfg,
+        )
+        self.assertFalse(r_self['ok'])
+        self.assertEqual(r_self['error_code'], 'SELF_DELEGATION_BLOCKED')
+        self.assertNotIn('orcarouter/Qwen4-35B-A3B-Uncensored', r_self['alternatives'])
+        self.assertNotIn('Qwen/Qwen3.5-9B-Turbo', r_self['alternatives'])
+
+        # 2. Reserved Auxiliary model MUST be blocked
+        r_aux = svc.delegate_tiiny_task(
+            task='Audit architecture',
+            model='Qwen/Qwen3.5-9B-Turbo',
+            caller_model='orcarouter/Qwen4-35B-A3B-Uncensored',
+            client=FakeGw(),
+            profile_path=d_prof,
+            config_path=d_cfg,
+        )
+        self.assertFalse(r_aux['ok'])
+        self.assertEqual(r_aux['error_code'], 'AUXILIARY_MODEL_RESERVED')
+
+        # 3. Role routing + safe file attachment + secret file blocking + non-thinking strip + no default overwrite
+        good_file = self.tmp / 'app.py'
+        good_file.write_text('def bug():\n    return 1 / 0\n', encoding='utf-8')
+        secret_file = self.tmp / '.env'
+        secret_file.write_text('SECRET_KEY=topsecret\n', encoding='utf-8')
+
+        captured: list[dict] = []
+
+        def fake_post(path, payload, timeout_s):
+            captured.append(payload)
+            return {
+                'choices': [{'message': {'content': 'Fix: check denominator != 0.'}}],
+                'usage': {'prompt_tokens': 120, 'completion_tokens': 18},
+            }
+
+        r_code = svc.delegate_tiiny_task(
+            task='Fix ZeroDivisionError in bug()',
+            role='coding',
+            context='Fails on startup',
+            files=[str(good_file), str(secret_file)],
+            reasoning_effort='high',
+            caller_model='orcarouter/Qwen4-35B-A3B-Uncensored',
+            client=FakeGw(),
+            profile_path=d_prof,
+            config_path=d_cfg,
+            post_fn=fake_post,
+        )
+        self.assertTrue(r_code['ok'], r_code)
+        self.assertEqual(r_code['model_used'], 'Qwen/Qwen3-Coder-Next')
+        self.assertEqual(r_code['response'], 'Fix: check denominator != 0.')
+        self.assertEqual(len(r_code['files_included']), 1)
+        self.assertEqual(r_code['files_skipped'][0]['reason'], 'sensitive_file_blocked')
+        # Non-thinking Qwen3-Coder-Next must have stray reasoning_effort stripped
+        self.assertNotIn('reasoning_effort', captured[-1])
+        self.assertIn('return 1 / 0', captured[-1]['messages'][1]['content'])
+        self.assertNotIn('topsecret', captured[-1]['messages'][1]['content'])
+        # Caller's saved model.default & reasoning_effort remain untouched
+        self.assertEqual(svc.read_default_model_from_config(d_cfg), 'orcarouter/Qwen4-35B-A3B-Uncensored')
+        self.assertEqual(svc.read_default_reasoning_effort_from_config(d_cfg), 'low')
+
+        # 4. deep_coding routes to RecursiveSI/flint (distinct from caller & auxiliary)
+        r_deep = svc.delegate_tiiny_task(
+            task='Independent architecture audit',
+            role='deep_coding',
+            caller_model='orcarouter/Qwen4-35B-A3B-Uncensored',
+            client=FakeGw(),
+            profile_path=d_prof,
+            config_path=d_cfg,
+            post_fn=fake_post,
+        )
+        self.assertTrue(r_deep['ok'], r_deep)
+        self.assertEqual(r_deep['model_used'], 'RecursiveSI/flint')
 
 
 if __name__ == '__main__':

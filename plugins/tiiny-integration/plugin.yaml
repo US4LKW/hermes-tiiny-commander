@@ -17,6 +17,7 @@ provides_tools:
   - tiiny_models
   - tiiny_model_info
   - tiiny_image_generate
+  - tiiny_delegate
   - tiiny_sync_models
   - tiiny_profile
 provides_hooks:

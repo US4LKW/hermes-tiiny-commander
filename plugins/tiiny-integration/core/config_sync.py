@@ -1043,6 +1043,7 @@ AUXILIARY_KV_PROTECT_SLOTS: tuple[str, ...] = (
     'compression',
     'title_generation',
     'review',
+    'background_review',
     'curator',
 )
 
@@ -1116,7 +1117,10 @@ def sync_auxiliary_model_to_config(
             if target_re:
                 slot_val['reasoning_effort'] = target_re
             for slot in AUXILIARY_KV_PROTECT_SLOTS:
-                aux[slot] = dict(slot_val)
+                entry = dict(slot_val)
+                if slot == 'background_review':
+                    entry['defer'] = 'auto'
+                aux[slot] = entry
         else:
             for slot in AUXILIARY_KV_PROTECT_SLOTS:
                 cur_slot = aux.get(slot)

@@ -1048,6 +1048,14 @@ try:
     plugins['disabled'] = disabled
     data['plugins'] = plugins
 
+    # Single-NPU Tiiny hosts use synchronous `tiiny_delegate` instead of cloud-parallel `delegate_task`
+    agent_sec = data.get('agent') if isinstance(data.get('agent'), dict) else {}
+    dis_ts = list(agent_sec.get('disabled_toolsets') or [])
+    if 'delegation' not in dis_ts:
+        dis_ts.append('delegation')
+    agent_sec['disabled_toolsets'] = dis_ts
+    data['agent'] = agent_sec
+
     # Local 2K image editing/generation (PE-I2I + FLUX 3 / Qwen-Image-2.1) can take 8-20 min on local NPU;
     # set official Hermes tool timeout defaults to 1800s (30 min) if user has not customized them.
     timeouts_sec = data.get('timeouts') if isinstance(data.get('timeouts'), dict) else {}

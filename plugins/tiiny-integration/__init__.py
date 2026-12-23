@@ -18,6 +18,7 @@ from .core.native_error_adapter import transform_api_error_classification
 from .llm_middleware import apply_tiiny_profile_middleware
 from .prompt_section import render_tiiny_prompt_section
 from .service import (
+    delegate_tiiny_task,
     format_slash_output,
     generate_tiiny_image,
     get_tiiny_status,
@@ -196,6 +197,65 @@ _IMAGE_GEN_SCHEMA: dict[str, Any] = {
     },
 }
 
+_DELEGATE_SCHEMA: dict[str, Any] = {
+    'name': 'tiiny_delegate',
+    'description': (
+        'Synchronously consult or delegate a focused task to another installed specialist model on Tiiny Pocket Lab '
+        '(single-NPU safe: blocks until the specialist finishes so models never collide or thrash). '
+        'Use proactively when stuck on a stubborn bug/error after 2 attempts (role="coding"), when finishing '
+        'non-trivial code/architecture and needing an independent review/audit (role="reviewer" or "deep_coding"), '
+        'or when a second opinion improves quality (role="general"). Do NOT use for trivial steps you can handle directly. '
+        'Automatically forbids self-delegation and never uses the reserved Auxiliary background service model.'
+    ),
+    'parameters': {
+        'type': 'object',
+        'properties': {
+            'task': {
+                'type': 'string',
+                'description': 'Clear, self-contained task, bug report, or review request for the specialist model.',
+            },
+            'role': {
+                'type': 'string',
+                'enum': ['coding', 'deep_coding', 'reviewer', 'general', 'uncensored'],
+                'description': (
+                    'Specialist role (used when model="auto"): '
+                    '"coding" = heavy code/bugfix specialist; '
+                    '"deep_coding" = deep reasoning & architecture audit; '
+                    '"reviewer" = fast independent code/solution review; '
+                    '"general" = balanced second opinion; '
+                    '"uncensored" = unrestricted analysis.'
+                ),
+                'default': 'reviewer',
+            },
+            'model': {
+                'type': 'string',
+                'description': 'Optional explicit installed Tiiny chat model ID from `tiiny_models`, or "auto" (default).',
+                'default': 'auto',
+            },
+            'context': {
+                'type': 'string',
+                'description': 'Optional background, error messages, stack traces, constraints, or approaches already tried.',
+            },
+            'files': {
+                'type': 'array',
+                'items': {'type': 'string'},
+                'description': 'Optional list of local project file paths to read and attach for the specialist to inspect directly.',
+            },
+            'reasoning_effort': {
+                'type': 'string',
+                'enum': ['auto', 'none', 'low', 'medium', 'high', 'xhigh'],
+                'description': 'Optional Thinking level override (auto-normalized to target model capabilities).',
+            },
+            'max_tokens': {
+                'type': 'integer',
+                'description': 'Optional max output tokens (default 4096, range 256-16384).',
+            },
+        },
+        'required': ['task'],
+        'additionalProperties': False,
+    },
+}
+
 
 def _tool_status(args: dict[str, Any], **kwargs: Any) -> str:
     return json.dumps(get_tiiny_status(), ensure_ascii=False, sort_keys=True)
@@ -247,6 +307,26 @@ def _tool_image_generate(args: dict[str, Any], **kwargs: Any) -> str:
             seed=d.get('seed'),
             image_url=d.get('image_url'),
             reference_image_urls=d.get('reference_image_urls'),
+        ),
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+
+
+def _tool_delegate(args: dict[str, Any], **kwargs: Any) -> str:
+    d = args if isinstance(args, dict) else {}
+    parent = kwargs.get('parent_agent')
+    caller_model = getattr(parent, 'model', None) if parent is not None else None
+    return json.dumps(
+        delegate_tiiny_task(
+            task=str(d.get('task') or ''),
+            role=str(d.get('role') or 'reviewer'),
+            model=str(d.get('model') or 'auto'),
+            context=str(d.get('context') or ''),
+            files=d.get('files') if isinstance(d.get('files'), list) else None,
+            reasoning_effort=d.get('reasoning_effort'),
+            max_tokens=d.get('max_tokens') if isinstance(d.get('max_tokens'), int) else None,
+            caller_model=str(caller_model).strip() if isinstance(caller_model, str) and caller_model.strip() else None,
         ),
         ensure_ascii=False,
         sort_keys=True,
@@ -518,6 +598,13 @@ def register(ctx: Any) -> None:
         schema=_IMAGE_GEN_SCHEMA,
         handler=_tool_image_generate,
         description='Generate or edit images locally on Tiiny with explicit model and prompt-enhancer selection.',
+    )
+    ctx.register_tool(
+        name='tiiny_delegate',
+        toolset='tiiny',
+        schema=_DELEGATE_SCHEMA,
+        handler=_tool_delegate,
+        description='Synchronously delegate a coding fix, independent review, or second opinion to another Tiiny model.',
     )
     ctx.register_hook('transform_api_error_classification', transform_api_error_classification)
     ctx.register_middleware('llm_request', apply_tiiny_profile_middleware)
