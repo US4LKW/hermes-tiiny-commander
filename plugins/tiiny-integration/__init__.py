@@ -242,6 +242,10 @@ _DELEGATE_SCHEMA: dict[str, Any] = {
                 'items': {'type': 'string'},
                 'description': 'Optional list of local project file paths to read and attach for the specialist to inspect directly.',
             },
+            'working_dir': {
+                'type': 'string',
+                'description': 'Optional project root directory when Specialist Tools are enabled (auto-inferred from `files` if omitted).',
+            },
             'reasoning_effort': {
                 'type': 'string',
                 'enum': ['auto', 'none', 'low', 'medium', 'high', 'xhigh'],
@@ -321,6 +325,7 @@ def _tool_delegate(args: dict[str, Any], **kwargs: Any) -> str:
             model=str(d.get('model') or 'auto'),
             context=str(d.get('context') or ''),
             files=d.get('files') if isinstance(d.get('files'), list) else None,
+            working_dir=d.get('working_dir') if isinstance(d.get('working_dir'), str) else None,
             reasoning_effort=d.get('reasoning_effort'),
             max_tokens=d.get('max_tokens') if isinstance(d.get('max_tokens'), int) else None,
             caller_model=str(caller_model).strip() if isinstance(caller_model, str) and caller_model.strip() else None,

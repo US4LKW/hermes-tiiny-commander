@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import subprocess
 import time
 from typing import Any
 import urllib.error
@@ -38,6 +39,7 @@ from .core.gateway_client import GatewayClient, GatewayError
 from .core.model_profiles import (
     DEFAULT_AUXILIARY_ENABLED,
     DEFAULT_AUXILIARY_KEEP_RESIDENT,
+    DEFAULT_DELEGATE_TOOLS_MODE,
     DEFAULT_HERMES_TOOL_TIMEOUT_SECONDS,
     DEFAULT_IMAGE_TIMEOUT_SECONDS,
     DEFAULT_NPU_CHAT_LIMIT_PERCENT,
@@ -45,6 +47,7 @@ from .core.model_profiles import (
     DEFAULT_REMEMBER_LAST_CHAT_MODEL,
     DEFAULT_REMEMBER_REASONING_EFFORT,
     ModelProfileStore,
+    VALID_DELEGATE_TOOLS_MODES,
     recommended_preset_for_model,
 )
 
@@ -261,6 +264,7 @@ def get_tiiny_status(
             'ok': True,
             'gateway_url': gw.base_url,
             'active_delegation': active_deleg,
+            'delegate_tools_mode': store.get_delegate_tools_mode(),
             'default_model': default_model,
             'default_reasoning_effort': default_reasoning_effort,
             'default_reasoning_options': default_reasoning_options,
@@ -1044,6 +1048,323 @@ def clear_tiiny_delegate_history(*, live_path: Path | None = None) -> dict[str, 
         return {'ok': False, 'error': str(exc)}
 
 
+def manage_delegate_tools_mode(
+    *,
+    mode: str | None = None,
+    profile_path: Path | None = None,
+) -> dict[str, Any]:
+    """Read or update `tiiny_delegate` specialist tools mode (`consult_only`, `read_only`, `full_agent`)."""
+    try:
+        store = resolve_profile_store(profile_path)
+        if mode is None:
+            cur = store.get_delegate_tools_mode()
+            return {
+                'ok': True,
+                'delegate_tools_mode': cur,
+                'valid_modes': sorted(VALID_DELEGATE_TOOLS_MODES),
+                'default': DEFAULT_DELEGATE_TOOLS_MODE,
+                'updated': False,
+            }
+        norm = str(mode).strip().lower()
+        if norm not in VALID_DELEGATE_TOOLS_MODES:
+            return {
+                'ok': False,
+                'error_code': 'INVALID_DELEGATE_TOOLS_MODE',
+                'error': f'Invalid mode {mode!r}. Expected one of: consult_only, read_only, full_agent.',
+            }
+        saved = store.set_delegate_tools_mode(norm)
+        return {
+            'ok': True,
+            'delegate_tools_mode': saved,
+            'valid_modes': sorted(VALID_DELEGATE_TOOLS_MODES),
+            'default': DEFAULT_DELEGATE_TOOLS_MODE,
+            'updated': True,
+        }
+    except (OSError, ValueError) as exc:
+        return {'ok': False, 'error_code': type(exc).__name__, 'error': str(exc)}
+
+
+def _compute_delegate_budgets(rec: Any, *, is_reasoning_model: bool) -> dict[str, int]:
+    """Scale input file/context budgets and output max_tokens dynamically to the target model's declared context window."""
+    raw_ctx = getattr(rec, 'declared_input_limit', None) or getattr(rec, 'declared_context_window', None)
+    ctx_limit = int(raw_ctx) if isinstance(raw_ctx, int) and raw_ctx >= 4096 else 131072
+    max_total_files = min(80000, max(8000, int(ctx_limit * 0.45 * 4)))
+    max_per_file = min(24000, max(4000, max_total_files // 3))
+    max_context_chars = min(24000, max(4000, int(ctx_limit * 0.15 * 4)))
+    max_output_cap = min(32768, max(2048, int(ctx_limit * 0.25)))
+    default_max_tokens = min(max_output_cap, 24576 if is_reasoning_model else 8192)
+    floor_tokens = min(max_output_cap, 16384) if is_reasoning_model else 256
+    return {
+        'context_limit': ctx_limit,
+        'max_total_files': max_total_files,
+        'max_per_file': max_per_file,
+        'max_context_chars': max_context_chars,
+        'max_output_cap': max_output_cap,
+        'default_max_tokens': default_max_tokens,
+        'floor_tokens': floor_tokens,
+    }
+
+
+_DELEGATE_DANGEROUS_CMD_RE = re.compile(
+    r'(?:^|\s|;|&&|\|\|)(?:sudo|su|rm\s+-rf\s+/|mkfs|dd\s+if=|shutdown|reboot|poweroff|systemctl|chmod\s+777\s+/|curl\b.*\|\s*(?:ba)?sh|wget\b.*\|\s*(?:ba)?sh)',
+    re.IGNORECASE,
+)
+
+
+def _build_specialist_tools_schema(mode: str) -> list[dict[str, Any]]:
+    """Build compact OpenAI function-calling tool schemas for `read_only` or `full_agent` specialist runs."""
+    tools: list[dict[str, Any]] = [
+        {
+            'type': 'function',
+            'function': {
+                'name': 'read_file',
+                'description': 'Read lines from a project text file (line-numbered).',
+                'parameters': {
+                    'type': 'object',
+                    'properties': {
+                        'path': {'type': 'string', 'description': 'File path (absolute or relative to working_dir).'},
+                        'start_line': {'type': 'integer', 'description': '1-based start line (default 1).'},
+                        'end_line': {'type': 'integer', 'description': '1-based inclusive end line (default start_line+240).'},
+                    },
+                    'required': ['path'],
+                },
+            },
+        },
+        {
+            'type': 'function',
+            'function': {
+                'name': 'list_dir',
+                'description': 'List files and subdirectories inside a directory.',
+                'parameters': {
+                    'type': 'object',
+                    'properties': {
+                        'path': {'type': 'string', 'description': 'Directory path (defaults to working_dir).'},
+                    },
+                },
+            },
+        },
+        {
+            'type': 'function',
+            'function': {
+                'name': 'grep_files',
+                'description': 'Search for a text or regex pattern across project files.',
+                'parameters': {
+                    'type': 'object',
+                    'properties': {
+                        'pattern': {'type': 'string', 'description': 'Regex or literal substring to search for.'},
+                        'path': {'type': 'string', 'description': 'Directory or file to search (defaults to working_dir).'},
+                    },
+                    'required': ['pattern'],
+                },
+            },
+        },
+    ]
+    if mode == 'full_agent':
+        tools.extend([
+            {
+                'type': 'function',
+                'function': {
+                    'name': 'edit_file',
+                    'description': 'Replace an exact target snippet in a project file inside working_dir.',
+                    'parameters': {
+                        'type': 'object',
+                        'properties': {
+                            'path': {'type': 'string', 'description': 'File path inside working_dir.'},
+                            'target': {'type': 'string', 'description': 'Exact existing text to replace.'},
+                            'replacement': {'type': 'string', 'description': 'Replacement text.'},
+                        },
+                        'required': ['path', 'target', 'replacement'],
+                    },
+                },
+            },
+            {
+                'type': 'function',
+                'function': {
+                    'name': 'write_file',
+                    'description': 'Create or overwrite a file inside working_dir.',
+                    'parameters': {
+                        'type': 'object',
+                        'properties': {
+                            'path': {'type': 'string', 'description': 'File path inside working_dir.'},
+                            'content': {'type': 'string', 'description': 'Full file contents.'},
+                        },
+                        'required': ['path', 'content'],
+                    },
+                },
+            },
+            {
+                'type': 'function',
+                'function': {
+                    'name': 'run_command',
+                    'description': 'Run a safe verification or test command inside working_dir (timeout 60s).',
+                    'parameters': {
+                        'type': 'object',
+                        'properties': {
+                            'command': {'type': 'string', 'description': 'Shell command to run (e.g. python3 -m unittest).'},
+                        },
+                        'required': ['command'],
+                    },
+                },
+            },
+        ])
+    return tools
+
+
+def _resolve_specialist_path(raw_path: str, work_root: Path) -> Path:
+    p = Path(str(raw_path or '').strip()).expanduser()
+    if not p.is_absolute():
+        p = work_root / p
+    return p.resolve()
+
+
+def _is_within_dir(target: Path, root: Path) -> bool:
+    try:
+        target.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _execute_specialist_tool(
+    name: str,
+    args: dict[str, Any],
+    *,
+    mode: str,
+    work_root: Path,
+    hermes_home: Path,
+    files_created: set[str],
+    files_modified: set[str],
+    commands_run: list[dict[str, Any]],
+) -> tuple[bool, str, str]:
+    """Execute one sandboxed specialist tool call; returns (ok, summary, result_text)."""
+    try:
+        if name == 'list_dir':
+            p = _resolve_specialist_path(str(args.get('path') or '.'), work_root)
+            if not p.is_dir():
+                return False, f'not a dir: {p}', json.dumps({'ok': False, 'error': f'Not a directory: {p}'})
+            if _is_within_dir(p, hermes_home):
+                return False, 'blocked ~/.hermes', json.dumps({'ok': False, 'error': 'Access to Hermes home is blocked.'})
+            entries = []
+            for child in sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name))[:120]:
+                if child.name in ('.git', '__pycache__', 'node_modules'):
+                    continue
+                entries.append(child.name + ('/' if child.is_dir() else ''))
+            return True, f'{p.name}/ ({len(entries)} items)', json.dumps({'ok': True, 'path': str(p), 'entries': entries})
+
+        if name == 'read_file':
+            p = _resolve_specialist_path(str(args.get('path') or ''), work_root)
+            if _is_sensitive_file_path(p) or _is_within_dir(p, hermes_home):
+                return False, f'blocked: {p.name}', json.dumps({'ok': False, 'error': 'Sensitive path blocked.'})
+            if not p.is_file():
+                return False, f'missing: {p.name}', json.dumps({'ok': False, 'error': f'File not found: {p}'})
+            raw = p.read_bytes()
+            if b'\x00' in raw[:2048]:
+                return False, f'binary: {p.name}', json.dumps({'ok': False, 'error': 'Binary file skipped.'})
+            lines = raw.decode('utf-8', errors='replace').splitlines()
+            s_ln = max(1, int(args.get('start_line') or 1))
+            e_ln = int(args.get('end_line') or (s_ln + 240))
+            e_ln = max(s_ln, min(len(lines), e_ln, s_ln + 300))
+            numbered = '\n'.join(f'{i}|{lines[i - 1]}' for i in range(s_ln, e_ln + 1))[:16000]
+            return True, f'{p.name} L{s_ln}-{e_ln}', json.dumps({'ok': True, 'path': str(p), 'total_lines': len(lines), 'content': numbered})
+
+        if name == 'grep_files':
+            pat = str(args.get('pattern') or '').strip()
+            if not pat:
+                return False, 'empty pattern', json.dumps({'ok': False, 'error': 'pattern is required.'})
+            base = _resolve_specialist_path(str(args.get('path') or '.'), work_root)
+            if _is_within_dir(base, hermes_home):
+                return False, 'blocked ~/.hermes', json.dumps({'ok': False, 'error': 'Access to Hermes home is blocked.'})
+            try:
+                rx = re.compile(pat, re.IGNORECASE)
+            except re.error:
+                rx = re.compile(re.escape(pat), re.IGNORECASE)
+            matches: list[str] = []
+            targets = [base] if base.is_file() else [
+                f for f in sorted(base.rglob('*'))
+                if f.is_file() and not any(part in ('.git', '__pycache__', 'node_modules', '.venv', 'venv') for part in f.parts)
+            ]
+            for fp in targets[:200]:
+                if _is_sensitive_file_path(fp):
+                    continue
+                try:
+                    raw = fp.read_bytes()
+                    if b'\x00' in raw[:1024] or len(raw) > 512 * 1024:
+                        continue
+                    for idx, ln in enumerate(raw.decode('utf-8', errors='replace').splitlines(), 1):
+                        if rx.search(ln):
+                            rel = str(fp.relative_to(work_root)) if _is_within_dir(fp, work_root) else str(fp)
+                            matches.append(f'{rel}:{idx}: {ln[:200]}')
+                            if len(matches) >= 60:
+                                break
+                except OSError:
+                    continue
+                if len(matches) >= 60:
+                    break
+            return True, f'grep {pat!r} ({len(matches)} hits)', json.dumps({'ok': True, 'pattern': pat, 'matches': matches})
+
+        if mode != 'full_agent':
+            return False, f'{name} disabled in {mode}', json.dumps({'ok': False, 'error': f'Tool {name!r} is disabled in {mode} mode.'})
+
+        if name == 'edit_file':
+            p = _resolve_specialist_path(str(args.get('path') or ''), work_root)
+            if _is_sensitive_file_path(p) or _is_within_dir(p, hermes_home) or not _is_within_dir(p, work_root):
+                return False, f'write blocked: {p}', json.dumps({'ok': False, 'error': f'Write outside working_dir ({work_root}) or to sensitive path is blocked.'})
+            if not p.is_file():
+                return False, f'missing: {p.name}', json.dumps({'ok': False, 'error': f'File not found: {p}'})
+            target = str(args.get('target') or '')
+            replacement = str(args.get('replacement') or '')
+            if not target:
+                return False, 'empty target', json.dumps({'ok': False, 'error': 'target is required.'})
+            orig = p.read_text(encoding='utf-8')
+            count = orig.count(target)
+            if count == 0:
+                return False, f'target not found in {p.name}', json.dumps({'ok': False, 'error': 'Exact target text not found in file.'})
+            updated = orig.replace(target, replacement, 1)
+            p.write_text(updated, encoding='utf-8')
+            files_modified.add(str(p))
+            return True, f'edited {p.name} ({len(updated) - len(orig):+d} chars)', json.dumps({'ok': True, 'path': str(p), 'replaced': 1, 'bytes': len(updated)})
+
+        if name == 'write_file':
+            p = _resolve_specialist_path(str(args.get('path') or ''), work_root)
+            if _is_sensitive_file_path(p) or _is_within_dir(p, hermes_home) or not _is_within_dir(p, work_root):
+                return False, f'write blocked: {p}', json.dumps({'ok': False, 'error': f'Write outside working_dir ({work_root}) or to sensitive path is blocked.'})
+            existed = p.is_file()
+            content_str = str(args.get('content') or '')
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content_str, encoding='utf-8')
+            if existed:
+                files_modified.add(str(p))
+            else:
+                files_created.add(str(p))
+            return True, f'{"updated" if existed else "created"} {p.name} ({len(content_str)} chars)', json.dumps({'ok': True, 'path': str(p), 'created': not existed, 'bytes': len(content_str)})
+
+        if name == 'run_command':
+            cmd = str(args.get('command') or '').strip()
+            if not cmd:
+                return False, 'empty cmd', json.dumps({'ok': False, 'error': 'command is required.'})
+            if _DELEGATE_DANGEROUS_CMD_RE.search(cmd):
+                return False, 'dangerous cmd blocked', json.dumps({'ok': False, 'error': 'Dangerous command blocked by specialist sandbox.'})
+            proc = subprocess.run(
+                ['/bin/bash', '-lc', cmd],
+                cwd=str(work_root),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            combined = ((proc.stdout or '') + ('\n' + proc.stderr if proc.stderr else '')).strip()
+            preview = combined[:4000]
+            commands_run.append({'command': cmd, 'exit_code': proc.returncode, 'output_preview': preview[:800]})
+            return (proc.returncode == 0), f'cmd exit={proc.returncode}: {cmd[:48]}', json.dumps({'ok': proc.returncode == 0, 'exit_code': proc.returncode, 'output': preview})
+
+        return False, f'unknown tool {name}', json.dumps({'ok': False, 'error': f'Unknown tool: {name}'})
+    except subprocess.TimeoutExpired:
+        commands_run.append({'command': str(args.get('command') or ''), 'exit_code': -1, 'output_preview': 'timeout (60s)'})
+        return False, 'command timeout (60s)', json.dumps({'ok': False, 'error': 'Command timed out after 60s.'})
+    except Exception as exc:
+        return False, f'error: {exc}', json.dumps({'ok': False, 'error': str(exc)})
+
+
 def _read_delegate_live_raw(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {'schema': 1, 'updated_at': 0.0, 'active': None, 'history': []}
@@ -1119,6 +1440,8 @@ def delegate_tiiny_task(
     model: str = 'auto',
     context: str = '',
     files: list[str] | None = None,
+    working_dir: str | None = None,
+    tools_mode: str | None = None,
     reasoning_effort: str | None = None,
     max_tokens: int | None = None,
     caller_model: str | None = None,
@@ -1224,13 +1547,21 @@ def delegate_tiiny_task(
 
         chosen_rec = reg.records[chosen_id]
 
-        # Safely attach requested local files (skipping secrets/binaries, enforcing size caps)
+        is_reasoning_model = (
+            any(s.lower() == 'reasoning' for s in (chosen_rec.supported or ()))
+            or 'on' in chosen_rec.thinking_modes
+            or any(m.startswith('level:') for m in chosen_rec.thinking_modes)
+        )
+        budgets = _compute_delegate_budgets(chosen_rec, is_reasoning_model=is_reasoning_model)
+
+        # Safely attach requested local files (skipping secrets/binaries, scaled to target model's context window)
         files_included: list[dict[str, Any]] = []
         files_skipped: list[dict[str, Any]] = []
         file_blocks: list[str] = []
         total_file_chars = 0
-        max_per_file = 24000
-        max_total_files = 80000
+        max_per_file = budgets['max_per_file']
+        max_total_files = budgets['max_total_files']
+        included_paths: list[Path] = []
         if isinstance(files, list):
             for raw_fp in files[:16]:
                 if not isinstance(raw_fp, str) or not raw_fp.strip():
@@ -1259,39 +1590,79 @@ def delegate_tiiny_task(
                 snippet = text[:budget] + ('\n... [truncated]' if truncated else '')
                 total_file_chars += len(snippet)
                 files_included.append({'path': str(p), 'chars': len(snippet), 'truncated': truncated})
+                included_paths.append(p.resolve())
                 file_blocks.append(f'### File: {p}\n```\n{snippet}\n```')
+
+        # Resolve effective specialist tools mode (`consult_only` | `read_only` | `full_agent`)
+        raw_tmode = str(tools_mode or store.get_delegate_tools_mode() or DEFAULT_DELEGATE_TOOLS_MODE).strip().lower()
+        if raw_tmode not in VALID_DELEGATE_TOOLS_MODES:
+            raw_tmode = DEFAULT_DELEGATE_TOOLS_MODE
+        model_supports_tools = (
+            'tool_use' in (chosen_rec.routes or ())
+            or any(s.lower() == 'tool use' for s in (chosen_rec.supported or ()))
+        )
+        eff_tools_mode = raw_tmode if (raw_tmode != 'consult_only' and model_supports_tools) else 'consult_only'
+
+        # Resolve sandboxed working directory for specialist tool use
+        work_root: Path | None = None
+        if eff_tools_mode != 'consult_only':
+            if isinstance(working_dir, str) and working_dir.strip():
+                cand = Path(working_dir.strip()).expanduser().resolve()
+                if cand.is_dir():
+                    work_root = cand
+            if work_root is None and included_paths:
+                try:
+                    common = Path(os.path.commonpath([str(p.parent) for p in included_paths]))
+                    if common.is_dir() and str(common) not in ('/', str(Path.home())):
+                        work_root = common
+                except ValueError:
+                    work_root = included_paths[0].parent
+            if work_root is None:
+                work_root = Path.cwd().resolve()
 
         user_parts = [f'## Task\n{clean_task}']
         clean_ctx = str(context or '').strip()
         if clean_ctx:
-            user_parts.append(f'## Context & Evidence\n{clean_ctx[:24000]}')
+            user_parts.append(f'## Context & Evidence\n{clean_ctx[:budgets["max_context_chars"]]}')
         if file_blocks:
             user_parts.append('## Attached Project Files\n' + '\n\n'.join(file_blocks))
 
-        is_reasoning_model = (
-            any(s.lower() == 'reasoning' for s in (chosen_rec.supported or ()))
-            or 'on' in chosen_rec.thinking_modes
-            or any(m.startswith('level:') for m in chosen_rec.thinking_modes)
-        )
-        default_max_tokens = 24576 if is_reasoning_model else 8192
-        eff_max_tokens = default_max_tokens
+        eff_max_tokens = budgets['default_max_tokens']
         if isinstance(max_tokens, int) and not isinstance(max_tokens, bool):
-            floor_tok = 16384 if is_reasoning_model else 256
-            eff_max_tokens = max(floor_tok, min(32768, max_tokens))
+            eff_max_tokens = max(budgets['floor_tokens'], min(budgets['max_output_cap'], max_tokens))
 
         eff_reasoning = str(reasoning_effort).strip().lower() if isinstance(reasoning_effort, str) and reasoning_effort.strip() else ''
         if not eff_reasoning and norm_role == 'reviewer' and 'level:low' in chosen_rec.thinking_modes:
             eff_reasoning = 'low'
 
+        sys_prompt = _DELEGATE_ROLE_PROMPTS[norm_role]
+        specialist_tools: list[dict[str, Any]] | None = None
+        if eff_tools_mode == 'read_only' and work_root is not None:
+            specialist_tools = _build_specialist_tools_schema('read_only')
+            sys_prompt += (
+                f' You have read-only project tools (`read_file`, `list_dir`, `grep_files`) rooted at `{work_root}`. '
+                'Use them selectively to verify facts before concluding; do not waste steps.'
+            )
+        elif eff_tools_mode == 'full_agent' and work_root is not None:
+            specialist_tools = _build_specialist_tools_schema('full_agent')
+            sys_prompt += (
+                f' You have project tools (`read_file`, `list_dir`, `grep_files`, `edit_file`, `write_file`, `run_command`) '
+                f'sandboxed strictly inside `{work_root}`. Apply concrete fixes, verify with tests, and finish with a concise summary of exact changes.'
+            )
+
+        messages: list[dict[str, Any]] = [
+            {'role': 'system', 'content': sys_prompt},
+            {'role': 'user', 'content': '\n\n'.join(user_parts)},
+        ]
         payload: dict[str, Any] = {
             'model': chosen_id,
-            'messages': [
-                {'role': 'system', 'content': _DELEGATE_ROLE_PROMPTS[norm_role]},
-                {'role': 'user', 'content': '\n\n'.join(user_parts)},
-            ],
+            'messages': messages,
             'max_tokens': eff_max_tokens,
             'stream': False,
         }
+        if specialist_tools:
+            payload['tools'] = specialist_tools
+            payload['tool_choice'] = 'auto'
         if eff_reasoning:
             payload['reasoning_effort'] = eff_reasoning
 
@@ -1328,14 +1699,23 @@ def delegate_tiiny_task(
         except OSError:
             pass
 
+        tool_trace: list[dict[str, Any]] = []
+        files_created_set: set[str] = set()
+        files_modified_set: set[str] = set()
+        commands_run_list: list[dict[str, Any]] = []
+        hermes_home_resolved = resolve_hermes_home().resolve()
+
         live_entry = {
             'run_id': run_id,
             'status': 'running',
             'phase': 'loading',
             'model_used': chosen_id,
             'role_used': norm_role,
+            'tools_mode': eff_tools_mode,
+            'working_dir': str(work_root) if work_root is not None else None,
             'caller_model': eff_caller or None,
             'npu_usage_percent': chosen_rec.npu_usage,
+            'context_limit': budgets['context_limit'],
             'task': clean_task[:4000],
             'context_chars': len(clean_ctx),
             'files_included': files_included,
@@ -1345,6 +1725,11 @@ def delegate_tiiny_task(
             'elapsed_seconds': 0.0,
             'finish_reason': None,
             'truncated': False,
+            'steps_used': 0,
+            'tool_trace': [],
+            'files_created': [],
+            'files_modified': [],
+            'commands_run': [],
             'reasoning_text': '',
             'response_text': '',
             'usage': None,
@@ -1358,123 +1743,234 @@ def delegate_tiiny_task(
         usage: dict[str, Any] | None = None
         stopped_by_user = False
         anti_loop_reason: str | None = None
+        max_steps = 12 if specialist_tools else 1
+        steps_used = 0
+        all_reasoning_parts: list[str] = []
 
-        if post_fn is not None:
-            resp_obj = post_fn('/v1/chat/completions', wire_payload, req_timeout)
-            choices = resp_obj.get('choices') if isinstance(resp_obj, dict) else None
-            c0 = choices[0] if (isinstance(choices, list) and choices and isinstance(choices[0], dict)) else {}
-            msg = c0.get('message') if isinstance(c0.get('message'), dict) else {}
-            content = str(msg.get('content') or '').strip()
-            reasoning_txt = str(msg.get('reasoning_content') or msg.get('reasoning') or '').strip()
-            fr = c0.get('finish_reason')
-            finish_reason = str(fr) if fr is not None else None
-            usage = resp_obj.get('usage') if isinstance(resp_obj, dict) and isinstance(resp_obj.get('usage'), dict) else None
-            if _is_delegate_cancel_requested(cancel_file, run_id, started_wall):
-                stopped_by_user = True
-                finish_reason = 'stopped_by_user'
-            else:
-                anti_loop_reason = _detect_stream_degeneration(content) or _detect_stream_degeneration(reasoning_txt)
-                if anti_loop_reason:
-                    finish_reason = 'anti_loop_guard'
-                    if len(content) > 1600 and _detect_stream_degeneration(content):
-                        content = content[:-900].rstrip() + '\n... [stopped by anti-loop guard]'
-        else:
-            stream_payload = dict(wire_payload)
-            stream_payload['stream'] = True
-            stream_payload['stream_options'] = {'include_usage': True}
-            body_bytes = json.dumps(stream_payload, ensure_ascii=False).encode('utf-8')
-            hdrs = {'Content-Type': 'application/json', 'Accept': 'text/event-stream, application/json'}
-            tok = getattr(gw, '_key', '')
-            if not tok and hasattr(gw, '_headers'):
-                try:
-                    auth_h = gw._headers().get('Authorization')
-                    if auth_h:
-                        hdrs['Authorization'] = auth_h
-                except Exception:
-                    pass
-            elif tok:
-                hdrs['Authorization'] = f'Bearer {tok}'
-            if isinstance(extra_hdrs, dict):
-                for hk, hv in extra_hdrs.items():
-                    hdrs[str(hk)] = str(hv)
-            req = urllib.request.Request(f'{gw.base_url.rstrip("/")}/v1/chat/completions', data=body_bytes, headers=hdrs, method='POST')
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            content_parts: list[str] = []
-            reasoning_parts: list[str] = []
-            last_flush = time.monotonic()
-            last_cancel_check = last_flush
-            last_loop_check_len = 0
-            with opener.open(req, timeout=req_timeout) as resp:
-                ctype = str(resp.headers.get('Content-Type') or '').lower()
-                if 'text/event-stream' in ctype:
-                    for raw_line in resp:
-                        now_m = time.monotonic()
-                        if (now_m - last_cancel_check) >= 0.25:
-                            last_cancel_check = now_m
-                            if _is_delegate_cancel_requested(cancel_file, run_id, started_wall):
-                                stopped_by_user = True
-                                finish_reason = 'stopped_by_user'
-                                break
-                        line = raw_line.decode('utf-8', errors='replace').strip()
-                        if not line or not line.startswith('data:'):
-                            continue
-                        data_str = line[5:].strip()
-                        if data_str == '[DONE]':
-                            break
-                        try:
-                            chunk = json.loads(data_str)
-                        except Exception:
-                            continue
-                        if not isinstance(chunk, dict):
-                            continue
-                        if isinstance(chunk.get('usage'), dict):
-                            usage = chunk['usage']
-                        ch_list = chunk.get('choices')
-                        if isinstance(ch_list, list) and ch_list and isinstance(ch_list[0], dict):
-                            ch0 = ch_list[0]
-                            delta = ch0.get('delta') if isinstance(ch0.get('delta'), dict) else {}
-                            r_tok = delta.get('reasoning_content') or delta.get('reasoning')
-                            if isinstance(r_tok, str) and r_tok:
-                                reasoning_parts.append(r_tok)
-                                live_entry['phase'] = 'thinking'
-                            c_tok = delta.get('content')
-                            if isinstance(c_tok, str) and c_tok:
-                                content_parts.append(c_tok)
-                                live_entry['phase'] = 'writing'
-                            if ch0.get('finish_reason') is not None:
-                                finish_reason = str(ch0['finish_reason'])
+        for step_idx in range(1, max_steps + 1):
+            steps_used = step_idx
+            live_entry['steps_used'] = steps_used
+            turn_payload = dict(wire_payload)
+            turn_payload['messages'] = messages
+            turn_content = ''
+            turn_reasoning = ''
+            turn_tool_calls: list[dict[str, Any]] = []
+            finish_reason = None
 
-                        cur_r_text = ''.join(reasoning_parts)
-                        cur_c_text = ''.join(content_parts)
-                        tot_len = len(cur_r_text) + len(cur_c_text)
-                        if (tot_len - last_loop_check_len) >= 240:
-                            last_loop_check_len = tot_len
-                            anti_loop_reason = _detect_stream_degeneration(cur_c_text) or _detect_stream_degeneration(cur_r_text)
-                            if anti_loop_reason:
-                                finish_reason = 'anti_loop_guard'
-                                break
-
-                        if (now_m - last_flush) >= 0.4:
-                            live_entry['elapsed_seconds'] = round(now_m - start, 1)
-                            live_entry['reasoning_text'] = cur_r_text
-                            live_entry['response_text'] = cur_c_text
-                            live_entry['usage'] = usage
-                            _write_delegate_live_state(live_file, live_entry, finalize=False)
-                            last_flush = now_m
-                    content = ''.join(content_parts).strip()
-                    reasoning_txt = ''.join(reasoning_parts).strip()
-                    if anti_loop_reason and len(content) > 1600 and _detect_stream_degeneration(content):
-                        content = content[:-900].rstrip() + '\n... [stopped by anti-loop guard]'
+            if post_fn is not None:
+                resp_obj = post_fn('/v1/chat/completions', turn_payload, req_timeout)
+                choices = resp_obj.get('choices') if isinstance(resp_obj, dict) else None
+                c0 = choices[0] if (isinstance(choices, list) and choices and isinstance(choices[0], dict)) else {}
+                msg = c0.get('message') if isinstance(c0.get('message'), dict) else {}
+                turn_content = str(msg.get('content') or '').strip()
+                turn_reasoning = str(msg.get('reasoning_content') or msg.get('reasoning') or '').strip()
+                raw_tcs = msg.get('tool_calls')
+                if isinstance(raw_tcs, list):
+                    turn_tool_calls = [tc for tc in raw_tcs if isinstance(tc, dict)]
+                fr = c0.get('finish_reason')
+                finish_reason = str(fr) if fr is not None else None
+                if isinstance(resp_obj, dict) and isinstance(resp_obj.get('usage'), dict):
+                    usage = resp_obj['usage']
+                if _is_delegate_cancel_requested(cancel_file, run_id, started_wall):
+                    stopped_by_user = True
+                    finish_reason = 'stopped_by_user'
                 else:
-                    resp_obj = json.loads(resp.read(16 * 1024 * 1024).decode('utf-8'))
-                    choices = resp_obj.get('choices') if isinstance(resp_obj, dict) else None
-                    c0 = choices[0] if (isinstance(choices, list) and choices and isinstance(choices[0], dict)) else {}
-                    msg = c0.get('message') if isinstance(c0.get('message'), dict) else {}
-                    content = str(msg.get('content') or '').strip()
-                    reasoning_txt = str(msg.get('reasoning_content') or msg.get('reasoning') or '').strip()
-                    fr = c0.get('finish_reason')
-                    finish_reason = str(fr) if fr is not None else None
-                    usage = resp_obj.get('usage') if isinstance(resp_obj, dict) and isinstance(resp_obj.get('usage'), dict) else None
+                    anti_loop_reason = _detect_stream_degeneration(turn_content) or _detect_stream_degeneration(turn_reasoning)
+                    if anti_loop_reason:
+                        finish_reason = 'anti_loop_guard'
+                        if len(turn_content) > 1600 and _detect_stream_degeneration(turn_content):
+                            turn_content = turn_content[:-900].rstrip() + '\n... [stopped by anti-loop guard]'
+            else:
+                stream_payload = dict(turn_payload)
+                stream_payload['stream'] = True
+                stream_payload['stream_options'] = {'include_usage': True}
+                body_bytes = json.dumps(stream_payload, ensure_ascii=False).encode('utf-8')
+                hdrs = {'Content-Type': 'application/json', 'Accept': 'text/event-stream, application/json'}
+                tok = getattr(gw, '_key', '')
+                if not tok and hasattr(gw, '_headers'):
+                    try:
+                        auth_h = gw._headers().get('Authorization')
+                        if auth_h:
+                            hdrs['Authorization'] = auth_h
+                    except Exception:
+                        pass
+                elif tok:
+                    hdrs['Authorization'] = f'Bearer {tok}'
+                if isinstance(extra_hdrs, dict):
+                    for hk, hv in extra_hdrs.items():
+                        hdrs[str(hk)] = str(hv)
+                req = urllib.request.Request(f'{gw.base_url.rstrip("/")}/v1/chat/completions', data=body_bytes, headers=hdrs, method='POST')
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                content_parts: list[str] = []
+                reasoning_parts: list[str] = []
+                tc_acc: dict[int, dict[str, Any]] = {}
+                last_flush = time.monotonic()
+                last_cancel_check = last_flush
+                last_loop_check_len = 0
+                with opener.open(req, timeout=req_timeout) as resp:
+                    ctype = str(resp.headers.get('Content-Type') or '').lower()
+                    if 'text/event-stream' in ctype:
+                        for raw_line in resp:
+                            now_m = time.monotonic()
+                            if (now_m - last_cancel_check) >= 0.25:
+                                last_cancel_check = now_m
+                                if _is_delegate_cancel_requested(cancel_file, run_id, started_wall):
+                                    stopped_by_user = True
+                                    finish_reason = 'stopped_by_user'
+                                    break
+                            line = raw_line.decode('utf-8', errors='replace').strip()
+                            if not line or not line.startswith('data:'):
+                                continue
+                            data_str = line[5:].strip()
+                            if data_str == '[DONE]':
+                                break
+                            try:
+                                chunk = json.loads(data_str)
+                            except Exception:
+                                continue
+                            if not isinstance(chunk, dict):
+                                continue
+                            if isinstance(chunk.get('usage'), dict):
+                                usage = chunk['usage']
+                            ch_list = chunk.get('choices')
+                            if isinstance(ch_list, list) and ch_list and isinstance(ch_list[0], dict):
+                                ch0 = ch_list[0]
+                                delta = ch0.get('delta') if isinstance(ch0.get('delta'), dict) else {}
+                                r_tok = delta.get('reasoning_content') or delta.get('reasoning')
+                                if isinstance(r_tok, str) and r_tok:
+                                    reasoning_parts.append(r_tok)
+                                    live_entry['phase'] = 'thinking'
+                                c_tok = delta.get('content')
+                                if isinstance(c_tok, str) and c_tok:
+                                    content_parts.append(c_tok)
+                                    live_entry['phase'] = 'writing'
+                                d_tcs = delta.get('tool_calls')
+                                if isinstance(d_tcs, list):
+                                    for dtc in d_tcs:
+                                        if not isinstance(dtc, dict):
+                                            continue
+                                        idx = int(dtc.get('index', 0))
+                                        slot = tc_acc.setdefault(idx, {
+                                            'id': '',
+                                            'type': 'function',
+                                            'function': {'name': '', 'arguments': ''},
+                                        })
+                                        if dtc.get('id'):
+                                            slot['id'] = str(dtc['id'])
+                                        fn = dtc.get('function')
+                                        if isinstance(fn, dict):
+                                            if fn.get('name'):
+                                                slot['function']['name'] += str(fn['name'])
+                                            if fn.get('arguments'):
+                                                slot['function']['arguments'] += str(fn['arguments'])
+                                if ch0.get('finish_reason') is not None:
+                                    finish_reason = str(ch0['finish_reason'])
+
+                            cur_r_text = ''.join(reasoning_parts)
+                            cur_c_text = ''.join(content_parts)
+                            tot_len = len(cur_r_text) + len(cur_c_text)
+                            if (tot_len - last_loop_check_len) >= 240:
+                                last_loop_check_len = tot_len
+                                anti_loop_reason = _detect_stream_degeneration(cur_c_text) or _detect_stream_degeneration(cur_r_text)
+                                if anti_loop_reason:
+                                    finish_reason = 'anti_loop_guard'
+                                    break
+
+                            if (now_m - last_flush) >= 0.4:
+                                live_entry['elapsed_seconds'] = round(now_m - start, 1)
+                                live_entry['reasoning_text'] = ('\n\n'.join(all_reasoning_parts + ([cur_r_text] if cur_r_text else [])))
+                                live_entry['response_text'] = cur_c_text
+                                live_entry['usage'] = usage
+                                _write_delegate_live_state(live_file, live_entry, finalize=False)
+                                last_flush = now_m
+                        turn_content = ''.join(content_parts).strip()
+                        turn_reasoning = ''.join(reasoning_parts).strip()
+                        if tc_acc:
+                            turn_tool_calls = [tc_acc[i] for i in sorted(tc_acc.keys())]
+                        if anti_loop_reason and len(turn_content) > 1600 and _detect_stream_degeneration(turn_content):
+                            turn_content = turn_content[:-900].rstrip() + '\n... [stopped by anti-loop guard]'
+                    else:
+                        resp_obj = json.loads(resp.read(16 * 1024 * 1024).decode('utf-8'))
+                        choices = resp_obj.get('choices') if isinstance(resp_obj, dict) else None
+                        c0 = choices[0] if (isinstance(choices, list) and choices and isinstance(choices[0], dict)) else {}
+                        msg = c0.get('message') if isinstance(c0.get('message'), dict) else {}
+                        turn_content = str(msg.get('content') or '').strip()
+                        turn_reasoning = str(msg.get('reasoning_content') or msg.get('reasoning') or '').strip()
+                        raw_tcs = msg.get('tool_calls')
+                        if isinstance(raw_tcs, list):
+                            turn_tool_calls = [tc for tc in raw_tcs if isinstance(tc, dict)]
+                        fr = c0.get('finish_reason')
+                        finish_reason = str(fr) if fr is not None else None
+                        if isinstance(resp_obj, dict) and isinstance(resp_obj.get('usage'), dict):
+                            usage = resp_obj['usage']
+
+            if turn_reasoning:
+                all_reasoning_parts.append(turn_reasoning)
+            reasoning_txt = '\n\n'.join(all_reasoning_parts)
+            if turn_content:
+                content = turn_content
+
+            if stopped_by_user or anti_loop_reason:
+                break
+
+            if specialist_tools and work_root is not None and turn_tool_calls and step_idx < max_steps:
+                messages.append({
+                    'role': 'assistant',
+                    'content': turn_content or '',
+                    'tool_calls': turn_tool_calls,
+                })
+                for tc in turn_tool_calls:
+                    tc_id = str(tc.get('id') or f'call_{step_idx}_{secrets.token_hex(3)}')
+                    fn = tc.get('function') if isinstance(tc.get('function'), dict) else {}
+                    t_name = str(fn.get('name') or '').strip()
+                    raw_args = fn.get('arguments')
+                    if isinstance(raw_args, dict):
+                        t_args = raw_args
+                    else:
+                        try:
+                            t_args = json.loads(str(raw_args or '{}'))
+                            if not isinstance(t_args, dict):
+                                t_args = {}
+                        except Exception:
+                            t_args = {}
+                    live_entry['phase'] = f'tool:{t_name}'
+                    live_entry['elapsed_seconds'] = round(time.monotonic() - start, 1)
+                    _write_delegate_live_state(live_file, live_entry, finalize=False)
+                    ok_t, sum_t, res_t = _execute_specialist_tool(
+                        t_name,
+                        t_args,
+                        mode=eff_tools_mode,
+                        work_root=work_root,
+                        hermes_home=hermes_home_resolved,
+                        files_created=files_created_set,
+                        files_modified=files_modified_set,
+                        commands_run=commands_run_list,
+                    )
+                    tool_trace.append({
+                        'step': step_idx,
+                        'tool': t_name,
+                        'ok': ok_t,
+                        'summary': sum_t,
+                    })
+                    live_entry['tool_trace'] = list(tool_trace)
+                    live_entry['files_created'] = sorted(files_created_set)
+                    live_entry['files_modified'] = sorted(files_modified_set)
+                    live_entry['commands_run'] = list(commands_run_list)
+                    _write_delegate_live_state(live_file, live_entry, finalize=False)
+                    messages.append({
+                        'role': 'tool',
+                        'tool_call_id': tc_id,
+                        'name': t_name,
+                        'content': res_t,
+                    })
+                    if _is_delegate_cancel_requested(cancel_file, run_id, started_wall):
+                        stopped_by_user = True
+                        finish_reason = 'stopped_by_user'
+                        break
+                if stopped_by_user:
+                    break
+                continue
+            break
 
         # Automatic 1-step continuation: if a reasoning specialist exhausted max_tokens inside Thinking
         # with an empty final response, ask the same already-resident model to write ONLY its concise final answer.
@@ -1622,6 +2118,11 @@ def delegate_tiiny_task(
         live_entry['stopped_by_user'] = stopped_by_user
         live_entry['stopped_reason'] = anti_loop_reason or ('user_stop' if stopped_by_user else None)
         live_entry['continued_from_reasoning'] = continued_from_reasoning
+        live_entry['steps_used'] = steps_used
+        live_entry['tool_trace'] = list(tool_trace)
+        live_entry['files_created'] = sorted(files_created_set)
+        live_entry['files_modified'] = sorted(files_modified_set)
+        live_entry['commands_run'] = list(commands_run_list)
         live_entry['reasoning_text'] = reasoning_txt
         live_entry['response_text'] = content
         live_entry['usage'] = usage
@@ -1632,9 +2133,13 @@ def delegate_tiiny_task(
             'run_id': run_id,
             'model_used': chosen_id,
             'role_used': norm_role,
+            'tools_mode': eff_tools_mode,
+            'working_dir': str(work_root) if work_root is not None else None,
             'caller_model': eff_caller or None,
             'npu_usage_percent': chosen_rec.npu_usage,
+            'context_limit': budgets['context_limit'],
             'elapsed_seconds': elapsed_s,
+            'steps_used': steps_used,
             'finish_reason': finish_reason,
             'truncated': was_truncated,
             'stopped_by_user': stopped_by_user,
@@ -1642,6 +2147,10 @@ def delegate_tiiny_task(
             'response': content,
             'files_included': files_included,
             'files_skipped': files_skipped,
+            'tool_trace': tool_trace,
+            'files_created': sorted(files_created_set),
+            'files_modified': sorted(files_modified_set),
+            'commands_run': commands_run_list,
         }
         if anti_loop_reason:
             out['stopped_reason'] = anti_loop_reason

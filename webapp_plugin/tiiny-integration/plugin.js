@@ -259,7 +259,7 @@ function ScrollableStreamBox({ text, placeholder, className, defaultHeight = 200
   })
 }
 
-function LiveDelegationSection({ rest }) {
+function LiveDelegationSection({ rest, delegateToolsMode, onChangeDelegateToolsMode, busyMode }) {
   const queryClient = useQueryClient()
   const [selectedRunId, setSelectedRunId] = useState('latest')
   const [showThinking, setShowThinking] = useState(true)
@@ -323,8 +323,12 @@ function LiveDelegationSection({ rest }) {
   const isRunning = Boolean(current && current.status === 'running')
   const usage = (current && current.usage) || null
   const filesInc = (current && Array.isArray(current.files_included) ? current.files_included : [])
+  const toolTrace = (current && Array.isArray(current.tool_trace) ? current.tool_trace : [])
+  const filesCreated = (current && Array.isArray(current.files_created) ? current.files_created : [])
+  const filesModified = (current && Array.isArray(current.files_modified) ? current.files_modified : [])
   const reasoningTxt = (current && current.reasoning_text) || ''
   const responseTxt = (current && current.response_text) || ''
+  const effMode = delegateToolsMode || 'consult_only'
 
   return jsxs(SectionCard, {
     className: cn('space-y-3', isRunning && 'ring-1 ring-amber-500/50'),
@@ -376,6 +380,37 @@ function LiveDelegationSection({ rest }) {
               })
             ]
           }) : null
+        ]
+      }),
+
+      jsxs('div', {
+        className: 'flex items-center justify-between gap-2 flex-wrap border-t border-(--ui-border) pt-2.5',
+        children: [
+          jsxs('div', {
+            className: 'flex items-center gap-2 flex-wrap',
+            children: [
+              jsx('span', { className: 'text-xs font-medium text-(--ui-text-secondary)', children: 'Specialist Tools Mode:' }),
+              jsxs('select', {
+                className: 'rounded-md border border-(--ui-border) bg-background px-2.5 py-1 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50',
+                disabled: Boolean(busyMode),
+                value: effMode,
+                onChange: e => onChangeDelegateToolsMode && onChangeDelegateToolsMode(e.target.value),
+                children: [
+                  jsx('option', { value: 'consult_only', children: 'Consult Only (No tools — text review only)' }),
+                  jsx('option', { value: 'read_only', children: 'Read-Only Tools (read_file, list_dir, grep)' }),
+                  jsx('option', { value: 'full_agent', children: 'Full Agent Tools (read, edit, write & run tests)' })
+                ]
+              })
+            ]
+          }),
+          jsx('span', {
+            className: 'text-[11px] text-(--ui-text-secondary)',
+            children: effMode === 'full_agent'
+              ? 'Sandboxed to project folder; all created/edited files & test results are reported back to the main model.'
+              : (effMode === 'read_only'
+                  ? 'Specialist can inspect project files & grep autonomously without modifying disk.'
+                  : 'Default safe mode: specialist reviews attached files and returns advice only.')
+          })
         ]
       }),
 
@@ -449,6 +484,29 @@ function LiveDelegationSection({ rest }) {
           current.error ? jsx('div', {
             className: 'rounded-md border border-red-500/40 bg-red-500/10 p-2.5 text-xs text-red-400 font-mono',
             children: `Error: ${current.error}`
+          }) : null,
+
+          (toolTrace.length > 0 || filesCreated.length > 0 || filesModified.length > 0) ? jsxs('div', {
+            className: 'space-y-1.5 rounded-md border border-(--ui-border) bg-muted/20 p-2.5 text-xs',
+            children: [
+              jsxs('div', {
+                className: 'flex items-center gap-2 flex-wrap font-medium text-(--ui-text-secondary)',
+                children: [
+                  jsx('span', { children: `Specialist Tool Activity (${toolTrace.length} calls, ${current.steps_used || 1} step(s), mode: ${current.tools_mode || 'consult_only'})` }),
+                  filesCreated.length ? jsx(Badge, { variant: 'default', children: `+${filesCreated.length} created` }) : null,
+                  filesModified.length ? jsx(Badge, { variant: 'secondary', children: `~${filesModified.length} edited` }) : null
+                ]
+              }),
+              toolTrace.length > 0 ? jsx('div', {
+                className: 'font-mono text-[11px] space-y-0.5',
+                style: { maxHeight: '110px', overflowY: 'auto' },
+                children: toolTrace.map((t, i) => jsx('div', {
+                  key: `${t.step}-${t.tool}-${i}`,
+                  className: t.ok ? 'text-foreground/85' : 'text-red-400',
+                  children: `[S${t.step}] ${t.ok ? '✓' : '✗'} ${t.tool}: ${t.summary}`
+                }))
+              }) : null
+            ]
           }) : null,
 
           (reasoningTxt || (isRunning && current.phase === 'thinking')) ? jsxs('div', {
@@ -625,6 +683,17 @@ function TiinyLabPage({ rest }) {
         ? 'Single-Model Only (unloads idle models before loading target for max NPU speed)'
         : 'Multi-Model Fit (default: keeps models resident while NPU headroom permits)'
       setNotice(`NPU residency mode switched to: ${label}`)
+    })
+  }
+
+  function updateDelegateToolsMode(nextMode) {
+    postAction('/delegate-mode', { delegate_tools_mode: nextMode }, () => {
+      const labels = {
+        consult_only: 'Consult Only (text review only)',
+        read_only: 'Read-Only Tools (read_file, list_dir, grep)',
+        full_agent: 'Full Agent Tools (read, edit, write & run tests)'
+      }
+      setNotice(`Delegation Specialist Tools switched to ${labels[nextMode] || nextMode} — active immediately.`)
     })
   }
 
@@ -1198,8 +1267,13 @@ function TiinyLabPage({ rest }) {
           ]
         }) : null,
 
-        // Live Delegation Monitor (real-time task, Thinking, and streaming specialist response)
-        jsx(LiveDelegationSection, { rest }),
+        // Live Delegation Monitor (real-time task, Thinking, tool trace, and streaming specialist response)
+        jsx(LiveDelegationSection, {
+          rest,
+          delegateToolsMode: (status && status.delegate_tools_mode) || 'consult_only',
+          onChangeDelegateToolsMode: updateDelegateToolsMode,
+          busyMode: busy
+        }),
 
         // Model filter tabs
         jsxs('div', {

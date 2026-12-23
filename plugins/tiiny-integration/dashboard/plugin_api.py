@@ -231,6 +231,24 @@ class DelegateStopBody(BaseModel):
     run_id: Optional[str] = None
 
 
+class DelegateModeBody(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    delegate_tools_mode: str
+
+
+@router.get('/delegate-mode')
+def api_get_delegate_mode() -> dict[str, Any]:
+    return _svc.manage_delegate_tools_mode()
+
+
+@router.post('/delegate-mode')
+def api_set_delegate_mode(body: DelegateModeBody) -> dict[str, Any]:
+    res = _svc.manage_delegate_tools_mode(mode=body.delegate_tools_mode)
+    if not res.get('ok'):
+        raise HTTPException(status_code=422, detail=res.get('error', 'Invalid delegate tools mode'))
+    return res
+
+
 @router.get('/delegate-live')
 def api_get_delegate_live() -> dict[str, Any]:
     return _svc.get_tiiny_delegate_live()

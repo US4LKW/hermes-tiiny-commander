@@ -2461,6 +2461,78 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertIn('/delegate-live/stop', dp_js)
         self.assertIn('Clear History', dp_js)
         self.assertIn('/delegate-live/clear', dp_js)
+        self.assertIn('Specialist Tools Mode', dp_js)
+        self.assertIn('/delegate-mode', dp_js)
+        self.assertIn('Specialist Tool Activity', dp_js)
+
+        # 10. Dynamic context-window budget scaling for small models (e.g. 16K context)
+        class _SmallRec:
+            declared_input_limit = 16384
+            declared_context_window = 16384
+        sb = svc._compute_delegate_budgets(_SmallRec(), is_reasoning_model=True)
+        self.assertLessEqual(sb['max_total_files'], 30000)
+        self.assertEqual(sb['max_output_cap'], 4096)
+        self.assertEqual(sb['default_max_tokens'], 4096)
+
+        # 11. Specialist Tools Mode persistence + full_agent multi-step tool loop with audit trail & sandbox
+        self.assertEqual(svc.manage_delegate_tools_mode(profile_path=d_prof)['delegate_tools_mode'], 'consult_only')
+        self.assertFalse(svc.manage_delegate_tools_mode(mode='invalid', profile_path=d_prof)['ok'])
+        self.assertEqual(svc.manage_delegate_tools_mode(mode='full_agent', profile_path=d_prof)['delegate_tools_mode'], 'full_agent')
+
+        proj_dir = self.tmp / 'specialist_proj'
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        bug_py = proj_dir / 'calc.py'
+        bug_py.write_text('def add(a, b):\n    return a - b\n', encoding='utf-8')
+        outside_file = self.tmp / 'outside.txt'
+        outside_file.write_text('untouched\n', encoding='utf-8')
+
+        agent_turn = {'n': 0}
+
+        def fake_agent_post(path, payload, timeout_s):
+            agent_turn['n'] += 1
+            if agent_turn['n'] == 1:
+                # Specialist edits calc.py, attempts blocked write outside project, creates test file, and runs python3 check
+                return {
+                    'choices': [{
+                        'message': {
+                            'content': '',
+                            'tool_calls': [
+                                {'id': 'c1', 'type': 'function', 'function': {'name': 'edit_file', 'arguments': json.dumps({'path': 'calc.py', 'target': 'return a - b', 'replacement': 'return a + b'})}},
+                                {'id': 'c2', 'type': 'function', 'function': {'name': 'write_file', 'arguments': json.dumps({'path': str(outside_file), 'content': 'pwned'})}},
+                                {'id': 'c3', 'type': 'function', 'function': {'name': 'write_file', 'arguments': json.dumps({'path': 'test_calc.py', 'content': 'import calc\nassert calc.add(2, 3) == 5\n'})}},
+                                {'id': 'c4', 'type': 'function', 'function': {'name': 'run_command', 'arguments': json.dumps({'command': 'python3 test_calc.py'})}},
+                            ],
+                        },
+                        'finish_reason': 'tool_calls',
+                    }],
+                }
+            return {
+                'choices': [{'message': {'content': 'Fixed calc.add and verified with test_calc.py.'}, 'finish_reason': 'stop'}],
+                'usage': {'prompt_tokens': 400, 'completion_tokens': 30},
+            }
+
+        r_ag = svc.delegate_tiiny_task(
+            task='Fix calc.add and add a test',
+            role='coding',
+            files=[str(bug_py)],
+            working_dir=str(proj_dir),
+            caller_model='orcarouter/Qwen4-35B-A3B-Uncensored',
+            client=FakeGw(),
+            profile_path=d_prof,
+            config_path=d_cfg,
+            live_path=d_live,
+            post_fn=fake_agent_post,
+        )
+        self.assertTrue(r_ag['ok'], r_ag)
+        self.assertEqual(r_ag['tools_mode'], 'full_agent')
+        self.assertEqual(r_ag['steps_used'], 2)
+        self.assertIn(str(bug_py.resolve()), r_ag['files_modified'])
+        self.assertIn(str((proj_dir / 'test_calc.py').resolve()), r_ag['files_created'])
+        self.assertEqual(outside_file.read_text(encoding='utf-8'), 'untouched\n')  # sandbox enforced!
+        self.assertEqual(r_ag['commands_run'][0]['exit_code'], 0)
+        self.assertEqual(bug_py.read_text(encoding='utf-8'), 'def add(a, b):\n    return a + b\n')
+        # Reset back to consult_only default
+        svc.manage_delegate_tools_mode(mode='consult_only', profile_path=d_prof)
 
 
 if __name__ == '__main__':

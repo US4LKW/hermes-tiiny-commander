@@ -51,6 +51,8 @@ DEFAULT_REMEMBER_REASONING_EFFORT = True
 DEFAULT_AUXILIARY_ENABLED = True
 DEFAULT_AUXILIARY_KEEP_RESIDENT = True
 VALID_REASONING_EFFORT_VALUES = frozenset(('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'))
+VALID_DELEGATE_TOOLS_MODES = frozenset(('consult_only', 'read_only', 'full_agent'))
+DEFAULT_DELEGATE_TOOLS_MODE = 'consult_only'
 
 
 def _validate_npu_limit(value: Any, *, code: str) -> float:
@@ -289,6 +291,7 @@ class ModelProfileStore:
             'auxiliary_model': None,
             'auxiliary_keep_resident': DEFAULT_AUXILIARY_KEEP_RESIDENT,
             'auxiliary_reasoning_effort': None,
+            'delegate_tools_mode': DEFAULT_DELEGATE_TOOLS_MODE,
         }
         if not self.path.exists():
             return {'schema': 1, 'gateway_settings': dict(default_gw), 'models': {}}
@@ -348,6 +351,8 @@ class ModelProfileStore:
         aux_reason: str | None = None
         if isinstance(raw_aux_reason, str) and raw_aux_reason.strip().lower() in VALID_REASONING_EFFORT_VALUES:
             aux_reason = raw_aux_reason.strip().lower()
+        raw_del_mode = str(gw_set.get('delegate_tools_mode', DEFAULT_DELEGATE_TOOLS_MODE) or '').strip().lower()
+        del_mode = raw_del_mode if raw_del_mode in VALID_DELEGATE_TOOLS_MODES else DEFAULT_DELEGATE_TOOLS_MODE
         return {
             'schema': 1,
             'gateway_settings': {
@@ -362,6 +367,7 @@ class ModelProfileStore:
                 'auxiliary_model': aux_model,
                 'auxiliary_keep_resident': aux_keep,
                 'auxiliary_reasoning_effort': aux_reason,
+                'delegate_tools_mode': del_mode,
             },
             'models': copy.deepcopy(raw['models']),
         }
@@ -374,6 +380,17 @@ class ModelProfileStore:
 
     def get_residency_mode(self) -> str:
         return str(self._load_doc()['gateway_settings']['residency_mode'])
+
+    def get_delegate_tools_mode(self) -> str:
+        return str(self._load_doc()['gateway_settings']['delegate_tools_mode'])
+
+    def set_delegate_tools_mode(self, mode: str) -> str:
+        norm = str(mode or '').strip().lower()
+        need(norm in VALID_DELEGATE_TOOLS_MODES, 'INVALID_DELEGATE_TOOLS_MODE')
+        doc = self._load_doc()
+        doc['gateway_settings']['delegate_tools_mode'] = norm
+        self._write_locked(doc)
+        return norm
 
     def get_npu_limits(self) -> dict[str, float]:
         gw = self._load_doc()['gateway_settings']
