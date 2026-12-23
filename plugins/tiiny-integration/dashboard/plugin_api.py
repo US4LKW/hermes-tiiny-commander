@@ -245,6 +245,14 @@ def api_stop_delegate_live(body: Optional[DelegateStopBody] = None) -> dict[str,
     return res
 
 
+@router.post('/delegate-live/clear')
+def api_clear_delegate_live() -> dict[str, Any]:
+    res = _svc.clear_tiiny_delegate_history()
+    if not res.get('ok'):
+        raise HTTPException(status_code=500, detail=res.get('error', 'Failed to clear delegation history'))
+    return res
+
+
 @router.post('/sync')
 def api_sync(body: SyncBody) -> dict[str, Any]:
     res = _svc.sync_tiiny_models(apply=body.apply)

@@ -2383,16 +2383,22 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertIn('think:none', p_out)
         self.assertLessEqual(len(p_out), 3200)
 
-        # 9. Anti-loop degeneration watchdog + default anti-loop sampling + Stop Delegation cancel signal
+        # 9. Zero-false-positive verbatim loop guard + no hidden sampling overrides + Stop & Clear History
         self.assertIsNone(svc._detect_stream_degeneration('Short normal text ✓ ✓'))
-        spam_resp = 'Real bug #1: arc sign inverted.\n' + ('`func_x` ✓ `func_y` ✓ ' * 160)
-        self.assertEqual(svc._detect_stream_degeneration(spam_resp), 'checklist_spam_loop')
-        self.assertEqual(captured[-1].get('repetition_penalty'), 1.08)
-        self.assertEqual(captured[-1].get('presence_penalty'), 0.35)
+        # Legitimate deep reasoning with many checkmarks MUST NOT trigger false positive!
+        normal_checks = 'Analyzing regex tokens:\n' + ''.join(f'- token_{i} literal check ✓\n' for i in range(180))
+        self.assertIsNone(svc._detect_stream_degeneration(normal_checks))
+        # No hidden repetition_penalty/presence_penalty injected when model has no saved profile
+        self.assertNotIn('repetition_penalty', captured[-1])
+        self.assertNotIn('presence_penalty', captured[-1])
+        # True verbatim infinite loop (>=120 chars repeated 6+ times) IS caught
+        loop_chunk = 'This exact sentence is stuck in an infinite verbatim generation loop without making any forward progress at all in code. '
+        verbatim_loop = 'Real bug #1: arc sign inverted.\n' + ('x' * 1600) + (loop_chunk * 8)
+        self.assertEqual(svc._detect_stream_degeneration(verbatim_loop), 'verbatim_infinite_loop')
 
         def fake_loop_post(path, payload, timeout_s):
             return {
-                'choices': [{'message': {'content': spam_resp}, 'finish_reason': 'stop'}],
+                'choices': [{'message': {'content': verbatim_loop}, 'finish_reason': 'stop'}],
                 'usage': {'prompt_tokens': 300, 'completion_tokens': 4000},
             }
 
@@ -2408,7 +2414,7 @@ class UniversalInstallerTests(unittest.TestCase):
         )
         self.assertTrue(r_loop['ok'])
         self.assertEqual(r_loop['finish_reason'], 'anti_loop_guard')
-        self.assertEqual(r_loop['stopped_reason'], 'checklist_spam_loop')
+        self.assertEqual(r_loop['stopped_reason'], 'verbatim_infinite_loop')
         self.assertIn('Real bug #1', r_loop['response'])
         self.assertIn('[stopped by anti-loop guard]', r_loop['response'])
 
@@ -2434,8 +2440,17 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertTrue(r_stop['stopped_by_user'])
         self.assertEqual(r_stop['finish_reason'], 'stopped_by_user')
         self.assertIn('Partial finding before user stop.', r_stop['response'])
+
+        # Clear History resets idle buffer cleanly
+        clr = svc.clear_tiiny_delegate_history(live_path=d_live)
+        self.assertTrue(clr['ok'])
+        snap_after_clr = svc.get_tiiny_delegate_live(live_path=d_live)
+        self.assertIsNone(snap_after_clr['active'])
+        self.assertEqual(snap_after_clr['history'], [])
         self.assertIn('Stop Delegation', dp_js)
         self.assertIn('/delegate-live/stop', dp_js)
+        self.assertIn('Clear History', dp_js)
+        self.assertIn('/delegate-live/clear', dp_js)
 
 
 if __name__ == '__main__':

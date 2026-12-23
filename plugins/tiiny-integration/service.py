@@ -1005,19 +1005,43 @@ def _is_delegate_cancel_requested(cancel_path: Path, run_id: str, started_wall: 
 
 
 def _detect_stream_degeneration(text: str) -> str | None:
-    """Detect runaway checklist/repetition loops in a long specialist stream (zero false positives on short text)."""
+    """Ultra-strict verbatim infinite-loop detector (zero false positives on checkmarks, tables, or code).
+
+    Triggers ONLY when the exact same >=120-character non-trivial block repeats 6+ times consecutively
+    within the trailing 1500 characters (~720+ identical looped characters).
+    """
     if not text or len(text) < 2400:
         return None
-    tail = text[-1200:]
-    if tail.count('✓') >= 18 or tail.count('✅') >= 18:
-        return 'checklist_spam_loop'
-    for seg_len in (40, 80, 140):
-        seg = tail[-seg_len:]
-        if len(set(seg.strip())) < 6:
-            continue
-        if tail.count(seg) >= 4:
-            return f'repeated_block_loop_{seg_len}'
+    tail = text[-1500:]
+    seg = tail[-120:]
+    if len(set(seg.strip())) < 12:
+        return None
+    if tail.count(seg) >= 6:
+        return 'verbatim_infinite_loop'
     return None
+
+
+def clear_tiiny_delegate_history(*, live_path: Path | None = None) -> dict[str, Any]:
+    """Clear stored `tiiny_delegate` history buffer (preserving any currently running delegation)."""
+    path = resolve_delegate_live_path(live_path)
+    try:
+        state = _read_delegate_live_raw(path)
+        act = state.get('active')
+        keep_active = act if (isinstance(act, dict) and act.get('status') == 'running') else None
+        new_state = {
+            'schema': 1,
+            'updated_at': time.time(),
+            'active': keep_active,
+            'history': [],
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+        tmp.write_text(json.dumps(new_state, ensure_ascii=False), encoding='utf-8')
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        return {'ok': True, 'cleared': True, 'kept_running': bool(keep_active)}
+    except OSError as exc:
+        return {'ok': False, 'error': str(exc)}
 
 
 def _read_delegate_live_raw(path: Path) -> dict[str, Any]:
@@ -1289,11 +1313,6 @@ def delegate_tiiny_task(
             for k, v in eb.items():
                 wire_payload.setdefault(k, v)
         extra_hdrs = wire_payload.pop('extra_headers', None)
-
-        # Gentle anti-loop sampling defaults for models without a saved profile (prevents runaway repetition loops)
-        if store.get(chosen_id) is None:
-            wire_payload.setdefault('repetition_penalty', 1.08)
-            wire_payload.setdefault('presence_penalty', 0.35)
 
         try:
             tool_to = int(store.get_timeouts()['hermes_tool_timeout_seconds'])

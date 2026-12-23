@@ -264,6 +264,7 @@ function LiveDelegationSection({ rest }) {
   const [selectedRunId, setSelectedRunId] = useState('latest')
   const [showThinking, setShowThinking] = useState(true)
   const [stopping, setStopping] = useState(false)
+  const [clearing, setClearing] = useState(false)
 
   const liveQuery = useQuery({
     queryKey: DELEGATE_LIVE_KEY,
@@ -274,6 +275,19 @@ function LiveDelegationSection({ rest }) {
     },
     retry: 1
   })
+
+  const clearHistory = useCallback(async () => {
+    setClearing(true)
+    try {
+      await rest('/delegate-live/clear', { method: 'POST', body: '{}' })
+      setSelectedRunId('latest')
+      queryClient.invalidateQueries({ queryKey: DELEGATE_LIVE_KEY })
+    } catch (_err) {
+      // ignore transient UI error
+    } finally {
+      setClearing(false)
+    }
+  }, [rest, queryClient])
 
   const stopDelegation = useCallback(async runId => {
     setStopping(true)
@@ -343,15 +357,24 @@ function LiveDelegationSection({ rest }) {
                     : null)
             ]
           }),
-          runs.length > 1 ? jsxs('div', {
+          runs.length > 0 ? jsxs('div', {
             className: 'flex items-center gap-1.5 flex-wrap',
-            children: runs.slice(0, 5).map((r, idx) => jsx(Button, {
-              key: r.run_id || idx,
-              size: 'sm',
-              variant: (current && current.run_id === r.run_id) ? 'default' : 'outline',
-              onClick: () => setSelectedRunId(idx === 0 ? 'latest' : r.run_id),
-              children: `${idx === 0 && r.status === 'running' ? '● ' : ''}${shortModelName(r.model_used)} (${r.role_used || 'review'})`
-            }))
+            children: [
+              ...(runs.length > 1 ? runs.slice(0, 5).map((r, idx) => jsx(Button, {
+                key: r.run_id || idx,
+                size: 'sm',
+                variant: (current && current.run_id === r.run_id) ? 'default' : 'outline',
+                onClick: () => setSelectedRunId(idx === 0 ? 'latest' : r.run_id),
+                children: `${idx === 0 && r.status === 'running' ? '● ' : ''}${shortModelName(r.model_used)} (${r.role_used || 'review'})`
+              })) : []),
+              jsx(Button, {
+                size: 'sm',
+                variant: 'outline',
+                disabled: clearing,
+                onClick: clearHistory,
+                children: clearing ? 'Clearing...' : 'Clear History'
+              })
+            ]
           }) : null
         ]
       }),
