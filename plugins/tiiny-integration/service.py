@@ -1273,10 +1273,11 @@ def delegate_tiiny_task(
             or 'on' in chosen_rec.thinking_modes
             or any(m.startswith('level:') for m in chosen_rec.thinking_modes)
         )
-        default_max_tokens = 16384 if is_reasoning_model else 8192
+        default_max_tokens = 24576 if is_reasoning_model else 8192
         eff_max_tokens = default_max_tokens
         if isinstance(max_tokens, int) and not isinstance(max_tokens, bool):
-            eff_max_tokens = max(256, min(32768, max_tokens))
+            floor_tok = 16384 if is_reasoning_model else 256
+            eff_max_tokens = max(floor_tok, min(32768, max_tokens))
 
         eff_reasoning = str(reasoning_effort).strip().lower() if isinstance(reasoning_effort, str) and reasoning_effort.strip() else ''
         if not eff_reasoning and norm_role == 'reviewer' and 'level:low' in chosen_rec.thinking_modes:
@@ -1475,6 +1476,135 @@ def delegate_tiiny_task(
                     finish_reason = str(fr) if fr is not None else None
                     usage = resp_obj.get('usage') if isinstance(resp_obj, dict) and isinstance(resp_obj.get('usage'), dict) else None
 
+        # Automatic 1-step continuation: if a reasoning specialist exhausted max_tokens inside Thinking
+        # with an empty final response, ask the same already-resident model to write ONLY its concise final answer.
+        continued_from_reasoning = False
+        if (
+            finish_reason == 'length'
+            and not content
+            and reasoning_txt
+            and not stopped_by_user
+            and not anti_loop_reason
+        ):
+            continued_from_reasoning = True
+            live_entry['phase'] = 'finalizing'
+            live_entry['elapsed_seconds'] = round(time.monotonic() - start, 1)
+            live_entry['reasoning_text'] = reasoning_txt
+            _write_delegate_live_state(live_file, live_entry, finalize=False)
+
+            cont_payload: dict[str, Any] = {
+                'model': chosen_id,
+                'messages': [
+                    {'role': 'system', 'content': _DELEGATE_ROLE_PROMPTS[norm_role]},
+                    {
+                        'role': 'user',
+                        'content': (
+                            f'## Original Task\n{clean_task[:4000]}\n\n'
+                            f'## Your Completed Analysis Notes\n{reasoning_txt[-12000:]}\n\n'
+                            'You finished analyzing the problem. Now write ONLY your concise, actionable final answer '
+                            'and concrete fixes based on your notes above. Do not re-analyze from scratch.'
+                        ),
+                    },
+                ],
+                'max_tokens': 8192,
+                'stream': False,
+            }
+            if 'off' in chosen_rec.thinking_modes:
+                cont_payload['chat_template_kwargs'] = {'enable_thinking': False}
+            elif 'level:low' in chosen_rec.thinking_modes:
+                cont_payload['reasoning_effort'] = 'low'
+
+            if post_fn is not None:
+                c_resp = post_fn('/v1/chat/completions', cont_payload, min(req_timeout, 300.0))
+                c_choices = c_resp.get('choices') if isinstance(c_resp, dict) else None
+                c_c0 = c_choices[0] if (isinstance(c_choices, list) and c_choices and isinstance(c_choices[0], dict)) else {}
+                c_msg = c_c0.get('message') if isinstance(c_c0.get('message'), dict) else {}
+                cont_content = str(c_msg.get('content') or '').strip()
+                if cont_content:
+                    content = cont_content
+                    c_fr = c_c0.get('finish_reason')
+                    finish_reason = str(c_fr) if c_fr is not None else 'stop'
+            else:
+                cont_stream = dict(cont_payload)
+                cont_stream['stream'] = True
+                cont_stream['stream_options'] = {'include_usage': True}
+                c_bytes = json.dumps(cont_stream, ensure_ascii=False).encode('utf-8')
+                c_hdrs = {'Content-Type': 'application/json', 'Accept': 'text/event-stream, application/json'}
+                tok2 = getattr(gw, '_key', '')
+                if tok2:
+                    c_hdrs['Authorization'] = f'Bearer {tok2}'
+                elif hasattr(gw, '_headers'):
+                    try:
+                        ah2 = gw._headers().get('Authorization')
+                        if ah2:
+                            c_hdrs['Authorization'] = ah2
+                    except Exception:
+                        pass
+                c_req = urllib.request.Request(
+                    f'{gw.base_url.rstrip("/")}/v1/chat/completions',
+                    data=c_bytes,
+                    headers=c_hdrs,
+                    method='POST',
+                )
+                c_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                c_parts: list[str] = []
+                c_flush = time.monotonic()
+                c_cancel_chk = c_flush
+                c_fr_val: str | None = None
+                try:
+                    with c_opener.open(c_req, timeout=min(req_timeout, 360.0)) as c_resp_io:
+                        c_ct = str(c_resp_io.headers.get('Content-Type') or '').lower()
+                        if 'text/event-stream' in c_ct:
+                            for raw_l in c_resp_io:
+                                nm = time.monotonic()
+                                if (nm - c_cancel_chk) >= 0.25:
+                                    c_cancel_chk = nm
+                                    if _is_delegate_cancel_requested(cancel_file, run_id, started_wall):
+                                        stopped_by_user = True
+                                        c_fr_val = 'stopped_by_user'
+                                        break
+                                ln = raw_l.decode('utf-8', errors='replace').strip()
+                                if not ln or not ln.startswith('data:'):
+                                    continue
+                                ds = ln[5:].strip()
+                                if ds == '[DONE]':
+                                    break
+                                try:
+                                    ck = json.loads(ds)
+                                except Exception:
+                                    continue
+                                if not isinstance(ck, dict):
+                                    continue
+                                chl = ck.get('choices')
+                                if isinstance(chl, list) and chl and isinstance(chl[0], dict):
+                                    dlt = chl[0].get('delta') if isinstance(chl[0].get('delta'), dict) else {}
+                                    ctok = dlt.get('content')
+                                    if isinstance(ctok, str) and ctok:
+                                        c_parts.append(ctok)
+                                        live_entry['phase'] = 'writing'
+                                    if chl[0].get('finish_reason') is not None:
+                                        c_fr_val = str(chl[0]['finish_reason'])
+                                if (nm - c_flush) >= 0.4:
+                                    live_entry['elapsed_seconds'] = round(nm - start, 1)
+                                    live_entry['response_text'] = ''.join(c_parts)
+                                    _write_delegate_live_state(live_file, live_entry, finalize=False)
+                                    c_flush = nm
+                            cont_content = ''.join(c_parts).strip()
+                        else:
+                            c_obj = json.loads(c_resp_io.read(8 * 1024 * 1024).decode('utf-8'))
+                            c_chs = c_obj.get('choices') if isinstance(c_obj, dict) else None
+                            c00 = c_chs[0] if (isinstance(c_chs, list) and c_chs and isinstance(c_chs[0], dict)) else {}
+                            cont_content = str((c00.get('message') or {}).get('content') or '').strip()
+                            if c00.get('finish_reason') is not None:
+                                c_fr_val = str(c00['finish_reason'])
+                    if cont_content:
+                        content = cont_content
+                        finish_reason = c_fr_val or 'stop'
+                    elif stopped_by_user:
+                        finish_reason = 'stopped_by_user'
+                except Exception:
+                    pass
+
         if stopped_by_user:
             try:
                 cancel_file.unlink(missing_ok=True)
@@ -1491,6 +1621,7 @@ def delegate_tiiny_task(
         live_entry['truncated'] = was_truncated
         live_entry['stopped_by_user'] = stopped_by_user
         live_entry['stopped_reason'] = anti_loop_reason or ('user_stop' if stopped_by_user else None)
+        live_entry['continued_from_reasoning'] = continued_from_reasoning
         live_entry['reasoning_text'] = reasoning_txt
         live_entry['response_text'] = content
         live_entry['usage'] = usage
@@ -1507,6 +1638,7 @@ def delegate_tiiny_task(
             'finish_reason': finish_reason,
             'truncated': was_truncated,
             'stopped_by_user': stopped_by_user,
+            'continued_from_reasoning': continued_from_reasoning,
             'response': content,
             'files_included': files_included,
             'files_skipped': files_skipped,

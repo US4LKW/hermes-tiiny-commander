@@ -2305,13 +2305,14 @@ class UniversalInstallerTests(unittest.TestCase):
         )
         self.assertTrue(r_deep['ok'], r_deep)
         self.assertEqual(r_deep['model_used'], 'RecursiveSI/flint')
-        self.assertEqual(captured[-1]['max_tokens'], 16384)
+        self.assertEqual(captured[-1]['max_tokens'], 24576)
         self.assertFalse(r_deep['truncated'])
 
-        # 5. reviewer prefers controllable Qwen3.6-35B-A3B-Turbo (not always-on flint) + default low effort
+        # 5. reviewer prefers controllable Qwen3.6-35B-A3B-Turbo (not always-on flint) + default low effort + floor 16384 even if caller passed 6000
         r_rev = svc.delegate_tiiny_task(
             task='Quick code review',
             role='reviewer',
+            max_tokens=6000,
             caller_model='orcarouter/Qwen4-35B-A3B-Uncensored',
             client=FakeGw(),
             profile_path=d_prof,
@@ -2324,11 +2325,19 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertEqual(captured[-1].get('reasoning_effort'), 'low')
         self.assertEqual(captured[-1]['max_tokens'], 16384)
 
-        # 6. Truncation reporting when finish_reason == 'length' with empty content
-        def fake_trunc_post(path, payload, timeout_s):
+        # 6. Auto-continuation when finish_reason == 'length' with empty content -> writes concise final answer!
+        trunc_calls = {'n': 0}
+
+        def fake_trunc_then_finish(path, payload, timeout_s):
+            trunc_calls['n'] += 1
+            if trunc_calls['n'] == 1:
+                return {
+                    'choices': [{'message': {'content': '', 'reasoning_content': 'A' * 6500}, 'finish_reason': 'length'}],
+                    'usage': {'prompt_tokens': 500, 'completion_tokens': 24576},
+                }
             return {
-                'choices': [{'message': {'content': '', 'reasoning_content': 'A' * 6500}, 'finish_reason': 'length'}],
-                'usage': {'prompt_tokens': 500, 'completion_tokens': 16384},
+                'choices': [{'message': {'content': 'Final concise answer from continuation.'}, 'finish_reason': 'stop'}],
+                'usage': {'prompt_tokens': 900, 'completion_tokens': 40},
             }
 
         r_tr = svc.delegate_tiiny_task(
@@ -2339,13 +2348,14 @@ class UniversalInstallerTests(unittest.TestCase):
             profile_path=d_prof,
             config_path=d_cfg,
             live_path=d_live,
-            post_fn=fake_trunc_post,
+            post_fn=fake_trunc_then_finish,
         )
         self.assertTrue(r_tr['ok'])
-        self.assertTrue(r_tr['truncated'])
-        self.assertEqual(r_tr['finish_reason'], 'length')
-        self.assertEqual(len(r_tr['reasoning_summary']), 6500)
-        self.assertIn('warning', r_tr)
+        self.assertTrue(r_tr['continued_from_reasoning'])
+        self.assertFalse(r_tr['truncated'])
+        self.assertEqual(r_tr['finish_reason'], 'stop')
+        self.assertEqual(r_tr['response'], 'Final concise answer from continuation.')
+        self.assertEqual(trunc_calls['n'], 2)
 
         # 7. Live delegation store & WebApp Live Delegation Monitor markers
         live_snap = svc.get_tiiny_delegate_live(live_path=d_live)

@@ -247,10 +247,6 @@ _DELEGATE_SCHEMA: dict[str, Any] = {
                 'enum': ['auto', 'none', 'low', 'medium', 'high', 'xhigh'],
                 'description': 'Optional Thinking level override (auto-normalized to target model capabilities).',
             },
-            'max_tokens': {
-                'type': 'integer',
-                'description': 'Optional max output tokens (default 16384 for reasoning models / 8192 for non-reasoning, range 256-32768).',
-            },
         },
         'required': ['task'],
         'additionalProperties': False,
