@@ -1127,12 +1127,16 @@ def delegate_tiiny_task(
         else:
             body_bytes = json.dumps(wire_payload, ensure_ascii=False).encode('utf-8')
             hdrs = {'Content-Type': 'application/json', 'Accept': 'application/json'}
-            try:
-                tok = gw._load_key()
-                if tok:
-                    hdrs['Authorization'] = f'Bearer {tok}'
-            except Exception:
-                pass
+            tok = getattr(gw, '_key', '')
+            if not tok and hasattr(gw, '_headers'):
+                try:
+                    auth_h = gw._headers().get('Authorization')
+                    if auth_h:
+                        hdrs['Authorization'] = auth_h
+                except Exception:
+                    pass
+            elif tok:
+                hdrs['Authorization'] = f'Bearer {tok}'
             if isinstance(extra_hdrs, dict):
                 for hk, hv in extra_hdrs.items():
                     hdrs[str(hk)] = str(hv)
