@@ -2383,6 +2383,60 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertIn('think:none', p_out)
         self.assertLessEqual(len(p_out), 3200)
 
+        # 9. Anti-loop degeneration watchdog + default anti-loop sampling + Stop Delegation cancel signal
+        self.assertIsNone(svc._detect_stream_degeneration('Short normal text ✓ ✓'))
+        spam_resp = 'Real bug #1: arc sign inverted.\n' + ('`func_x` ✓ `func_y` ✓ ' * 160)
+        self.assertEqual(svc._detect_stream_degeneration(spam_resp), 'checklist_spam_loop')
+        self.assertEqual(captured[-1].get('repetition_penalty'), 1.08)
+        self.assertEqual(captured[-1].get('presence_penalty'), 0.35)
+
+        def fake_loop_post(path, payload, timeout_s):
+            return {
+                'choices': [{'message': {'content': spam_resp}, 'finish_reason': 'stop'}],
+                'usage': {'prompt_tokens': 300, 'completion_tokens': 4000},
+            }
+
+        r_loop = svc.delegate_tiiny_task(
+            task='Audit code',
+            role='deep_coding',
+            caller_model='orcarouter/Qwen4-35B-A3B-Uncensored',
+            client=FakeGw(),
+            profile_path=d_prof,
+            config_path=d_cfg,
+            live_path=d_live,
+            post_fn=fake_loop_post,
+        )
+        self.assertTrue(r_loop['ok'])
+        self.assertEqual(r_loop['finish_reason'], 'anti_loop_guard')
+        self.assertEqual(r_loop['stopped_reason'], 'checklist_spam_loop')
+        self.assertIn('Real bug #1', r_loop['response'])
+        self.assertIn('[stopped by anti-loop guard]', r_loop['response'])
+
+        # User Stop Delegation request returns partial findings cleanly with stopped_by_user=True
+        def fake_cancel_post(path, payload, timeout_s):
+            svc.request_cancel_tiiny_delegate(live_path=d_live)
+            return {
+                'choices': [{'message': {'content': 'Partial finding before user stop.'}, 'finish_reason': None}],
+                'usage': {'prompt_tokens': 200, 'completion_tokens': 80},
+            }
+
+        r_stop = svc.delegate_tiiny_task(
+            task='Audit code',
+            role='reviewer',
+            caller_model='orcarouter/Qwen4-35B-A3B-Uncensored',
+            client=FakeGw(),
+            profile_path=d_prof,
+            config_path=d_cfg,
+            live_path=d_live,
+            post_fn=fake_cancel_post,
+        )
+        self.assertTrue(r_stop['ok'])
+        self.assertTrue(r_stop['stopped_by_user'])
+        self.assertEqual(r_stop['finish_reason'], 'stopped_by_user')
+        self.assertIn('Partial finding before user stop.', r_stop['response'])
+        self.assertIn('Stop Delegation', dp_js)
+        self.assertIn('/delegate-live/stop', dp_js)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

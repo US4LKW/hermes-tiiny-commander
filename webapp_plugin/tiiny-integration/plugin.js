@@ -260,8 +260,10 @@ function ScrollableStreamBox({ text, placeholder, className, defaultHeight = 200
 }
 
 function LiveDelegationSection({ rest }) {
+  const queryClient = useQueryClient()
   const [selectedRunId, setSelectedRunId] = useState('latest')
   const [showThinking, setShowThinking] = useState(true)
+  const [stopping, setStopping] = useState(false)
 
   const liveQuery = useQuery({
     queryKey: DELEGATE_LIVE_KEY,
@@ -272,6 +274,22 @@ function LiveDelegationSection({ rest }) {
     },
     retry: 1
   })
+
+  const stopDelegation = useCallback(async runId => {
+    setStopping(true)
+    try {
+      await rest('/delegate-live/stop', {
+        method: 'POST',
+        body: JSON.stringify({ run_id: runId || null })
+      })
+      queryClient.invalidateQueries({ queryKey: DELEGATE_LIVE_KEY })
+      queryClient.invalidateQueries({ queryKey: STATUS_KEY })
+    } catch (_err) {
+      // ignore transient UI error; next poll reflects actual state
+    } finally {
+      setStopping(false)
+    }
+  }, [rest, queryClient])
 
   const data = liveQuery.data || null
   const active = (data && data.active) || null
@@ -311,7 +329,18 @@ function LiveDelegationSection({ rest }) {
                   ? `RUNNING · ${current.phase || 'working'} (${Math.round(current.elapsed_seconds || 0)}s)`
                   : `${String(current.status || 'done').toUpperCase()} (${current.elapsed_seconds != null ? `${current.elapsed_seconds}s` : '-'})`
               }) : jsx(Badge, { variant: 'outline', children: 'Idle' }),
-              current && current.truncated ? jsx(Badge, { variant: 'destructive', children: 'TRUNCATED (max_tokens)' }) : null
+              isRunning ? jsx(Button, {
+                size: 'sm',
+                variant: 'destructive',
+                disabled: stopping,
+                onClick: () => stopDelegation(current.run_id),
+                children: stopping ? 'Stopping...' : 'Stop Delegation'
+              }) : null,
+              current && current.finish_reason === 'anti_loop_guard'
+                ? jsx(Badge, { variant: 'destructive', children: 'ANTI-LOOP GUARD' })
+                : (current && current.truncated && !current.stopped_by_user
+                    ? jsx(Badge, { variant: 'destructive', children: 'TRUNCATED (max_tokens)' })
+                    : null)
             ]
           }),
           runs.length > 1 ? jsxs('div', {

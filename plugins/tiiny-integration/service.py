@@ -950,12 +950,74 @@ def _select_delegate_specialist(
 
 
 _DELEGATE_LIVE_FILENAME = 'tiiny-delegate-live.json'
+_DELEGATE_CANCEL_FILENAME = 'tiiny-delegate-cancel.json'
 _DELEGATE_LIVE_MAX_TEXT = 32000
 _DELEGATE_LIVE_MAX_HISTORY = 5
 
 
 def resolve_delegate_live_path(live_path: Path | None = None) -> Path:
     return Path(live_path) if live_path is not None else (resolve_hermes_home() / _DELEGATE_LIVE_FILENAME)
+
+
+def resolve_delegate_cancel_path(live_path: Path | None = None) -> Path:
+    lp = resolve_delegate_live_path(live_path)
+    return lp.parent / _DELEGATE_CANCEL_FILENAME
+
+
+def request_cancel_tiiny_delegate(*, run_id: str | None = None, live_path: Path | None = None) -> dict[str, Any]:
+    """Signal an active `tiiny_delegate` SSE stream to stop cleanly and return partial findings."""
+    lp = resolve_delegate_live_path(live_path)
+    cp = resolve_delegate_cancel_path(lp)
+    target_id = str(run_id or '').strip()
+    if not target_id:
+        st = _read_delegate_live_raw(lp)
+        act = st.get('active')
+        if isinstance(act, dict) and act.get('status') == 'running' and act.get('run_id'):
+            target_id = str(act['run_id'])
+        else:
+            target_id = '*'
+    try:
+        cp.parent.mkdir(parents=True, exist_ok=True)
+        payload = {'run_id': target_id, 'requested_at': time.time()}
+        tmp = cp.with_name(f'.{cp.name}.{os.getpid()}.tmp')
+        tmp.write_text(json.dumps(payload), encoding='utf-8')
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, cp)
+        return {'ok': True, 'cancel_requested': True, 'run_id': target_id}
+    except OSError as exc:
+        return {'ok': False, 'error': str(exc)}
+
+
+def _is_delegate_cancel_requested(cancel_path: Path, run_id: str, started_wall: float) -> bool:
+    if not cancel_path.is_file():
+        return False
+    try:
+        data = json.loads(cancel_path.read_text(encoding='utf-8'))
+        if not isinstance(data, dict):
+            return False
+        req_at = float(data.get('requested_at') or 0.0)
+        if req_at < (started_wall - 1.0):
+            return False
+        rid = str(data.get('run_id') or '*')
+        return rid in ('*', run_id)
+    except Exception:
+        return False
+
+
+def _detect_stream_degeneration(text: str) -> str | None:
+    """Detect runaway checklist/repetition loops in a long specialist stream (zero false positives on short text)."""
+    if not text or len(text) < 2400:
+        return None
+    tail = text[-1200:]
+    if tail.count('✓') >= 18 or tail.count('✅') >= 18:
+        return 'checklist_spam_loop'
+    for seg_len in (40, 80, 140):
+        seg = tail[-seg_len:]
+        if len(set(seg.strip())) < 6:
+            continue
+        if tail.count(seg) >= 4:
+            return f'repeated_block_loop_{seg_len}'
+    return None
 
 
 def _read_delegate_live_raw(path: Path) -> dict[str, Any]:
@@ -1228,11 +1290,23 @@ def delegate_tiiny_task(
                 wire_payload.setdefault(k, v)
         extra_hdrs = wire_payload.pop('extra_headers', None)
 
+        # Gentle anti-loop sampling defaults for models without a saved profile (prevents runaway repetition loops)
+        if store.get(chosen_id) is None:
+            wire_payload.setdefault('repetition_penalty', 1.08)
+            wire_payload.setdefault('presence_penalty', 0.35)
+
         try:
             tool_to = int(store.get_timeouts()['hermes_tool_timeout_seconds'])
         except Exception:
             tool_to = DEFAULT_HERMES_TOOL_TIMEOUT_SECONDS
         req_timeout = float(max(120, min(tool_to - 60, 1200)))
+
+        cancel_file = resolve_delegate_cancel_path(live_file)
+        try:
+            if cancel_file.is_file() and not _is_delegate_cancel_requested(cancel_file, run_id, started_wall):
+                cancel_file.unlink(missing_ok=True)
+        except OSError:
+            pass
 
         live_entry = {
             'run_id': run_id,
@@ -1262,6 +1336,8 @@ def delegate_tiiny_task(
         reasoning_txt = ''
         finish_reason: str | None = None
         usage: dict[str, Any] | None = None
+        stopped_by_user = False
+        anti_loop_reason: str | None = None
 
         if post_fn is not None:
             resp_obj = post_fn('/v1/chat/completions', wire_payload, req_timeout)
@@ -1273,6 +1349,15 @@ def delegate_tiiny_task(
             fr = c0.get('finish_reason')
             finish_reason = str(fr) if fr is not None else None
             usage = resp_obj.get('usage') if isinstance(resp_obj, dict) and isinstance(resp_obj.get('usage'), dict) else None
+            if _is_delegate_cancel_requested(cancel_file, run_id, started_wall):
+                stopped_by_user = True
+                finish_reason = 'stopped_by_user'
+            else:
+                anti_loop_reason = _detect_stream_degeneration(content) or _detect_stream_degeneration(reasoning_txt)
+                if anti_loop_reason:
+                    finish_reason = 'anti_loop_guard'
+                    if len(content) > 1600 and _detect_stream_degeneration(content):
+                        content = content[:-900].rstrip() + '\n... [stopped by anti-loop guard]'
         else:
             stream_payload = dict(wire_payload)
             stream_payload['stream'] = True
@@ -1297,10 +1382,19 @@ def delegate_tiiny_task(
             content_parts: list[str] = []
             reasoning_parts: list[str] = []
             last_flush = time.monotonic()
+            last_cancel_check = last_flush
+            last_loop_check_len = 0
             with opener.open(req, timeout=req_timeout) as resp:
                 ctype = str(resp.headers.get('Content-Type') or '').lower()
                 if 'text/event-stream' in ctype:
                     for raw_line in resp:
+                        now_m = time.monotonic()
+                        if (now_m - last_cancel_check) >= 0.25:
+                            last_cancel_check = now_m
+                            if _is_delegate_cancel_requested(cancel_file, run_id, started_wall):
+                                stopped_by_user = True
+                                finish_reason = 'stopped_by_user'
+                                break
                         line = raw_line.decode('utf-8', errors='replace').strip()
                         if not line or not line.startswith('data:'):
                             continue
@@ -1329,16 +1423,28 @@ def delegate_tiiny_task(
                                 live_entry['phase'] = 'writing'
                             if ch0.get('finish_reason') is not None:
                                 finish_reason = str(ch0['finish_reason'])
-                        now_m = time.monotonic()
+
+                        cur_r_text = ''.join(reasoning_parts)
+                        cur_c_text = ''.join(content_parts)
+                        tot_len = len(cur_r_text) + len(cur_c_text)
+                        if (tot_len - last_loop_check_len) >= 240:
+                            last_loop_check_len = tot_len
+                            anti_loop_reason = _detect_stream_degeneration(cur_c_text) or _detect_stream_degeneration(cur_r_text)
+                            if anti_loop_reason:
+                                finish_reason = 'anti_loop_guard'
+                                break
+
                         if (now_m - last_flush) >= 0.4:
                             live_entry['elapsed_seconds'] = round(now_m - start, 1)
-                            live_entry['reasoning_text'] = ''.join(reasoning_parts)
-                            live_entry['response_text'] = ''.join(content_parts)
+                            live_entry['reasoning_text'] = cur_r_text
+                            live_entry['response_text'] = cur_c_text
                             live_entry['usage'] = usage
                             _write_delegate_live_state(live_file, live_entry, finalize=False)
                             last_flush = now_m
                     content = ''.join(content_parts).strip()
                     reasoning_txt = ''.join(reasoning_parts).strip()
+                    if anti_loop_reason and len(content) > 1600 and _detect_stream_degeneration(content):
+                        content = content[:-900].rstrip() + '\n... [stopped by anti-loop guard]'
                 else:
                     resp_obj = json.loads(resp.read(16 * 1024 * 1024).decode('utf-8'))
                     choices = resp_obj.get('choices') if isinstance(resp_obj, dict) else None
@@ -1350,14 +1456,22 @@ def delegate_tiiny_task(
                     finish_reason = str(fr) if fr is not None else None
                     usage = resp_obj.get('usage') if isinstance(resp_obj, dict) and isinstance(resp_obj.get('usage'), dict) else None
 
-        elapsed_s = round(time.monotonic() - start, 2)
-        was_truncated = (finish_reason == 'length')
+        if stopped_by_user:
+            try:
+                cancel_file.unlink(missing_ok=True)
+            except OSError:
+                pass
 
-        live_entry['status'] = 'completed'
-        live_entry['phase'] = 'done'
+        elapsed_s = round(time.monotonic() - start, 2)
+        was_truncated = finish_reason in ('length', 'anti_loop_guard', 'stopped_by_user')
+
+        live_entry['status'] = 'stopped' if stopped_by_user else 'completed'
+        live_entry['phase'] = 'stopped' if stopped_by_user else 'done'
         live_entry['elapsed_seconds'] = elapsed_s
         live_entry['finish_reason'] = finish_reason
         live_entry['truncated'] = was_truncated
+        live_entry['stopped_by_user'] = stopped_by_user
+        live_entry['stopped_reason'] = anti_loop_reason or ('user_stop' if stopped_by_user else None)
         live_entry['reasoning_text'] = reasoning_txt
         live_entry['response_text'] = content
         live_entry['usage'] = usage
@@ -1373,14 +1487,27 @@ def delegate_tiiny_task(
             'elapsed_seconds': elapsed_s,
             'finish_reason': finish_reason,
             'truncated': was_truncated,
+            'stopped_by_user': stopped_by_user,
             'response': content,
             'files_included': files_included,
             'files_skipped': files_skipped,
         }
+        if anti_loop_reason:
+            out['stopped_reason'] = anti_loop_reason
         if reasoning_txt:
             cap = 12000 if (was_truncated or not content) else 4000
             out['reasoning_summary'] = reasoning_txt[:cap]
-        if was_truncated and not content:
+        if stopped_by_user:
+            out['warning'] = (
+                'Delegation was manually stopped by the user from Tiiny Lab; '
+                'partial findings collected before stop are returned in `response` / `reasoning_summary`.'
+            )
+        elif anti_loop_reason:
+            out['warning'] = (
+                f'Specialist stream was stopped early by anti-loop guard ({anti_loop_reason}) to save NPU time; '
+                'all clean findings collected before the loop are returned.'
+            )
+        elif was_truncated and not content:
             out['warning'] = (
                 f'Specialist hit max_tokens={eff_max_tokens} during reasoning before writing the final answer. '
                 'Partial findings are included in `reasoning_summary`; retry with a higher `max_tokens` or fewer files.'

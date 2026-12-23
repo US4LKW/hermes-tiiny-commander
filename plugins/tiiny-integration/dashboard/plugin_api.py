@@ -226,9 +226,23 @@ def api_set_auxiliary(body: AuxiliaryModelBody) -> dict[str, Any]:
     return res
 
 
+class DelegateStopBody(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    run_id: Optional[str] = None
+
+
 @router.get('/delegate-live')
 def api_get_delegate_live() -> dict[str, Any]:
     return _svc.get_tiiny_delegate_live()
+
+
+@router.post('/delegate-live/stop')
+def api_stop_delegate_live(body: Optional[DelegateStopBody] = None) -> dict[str, Any]:
+    rid = body.run_id if body is not None else None
+    res = _svc.request_cancel_tiiny_delegate(run_id=rid)
+    if not res.get('ok'):
+        raise HTTPException(status_code=500, detail=res.get('error', 'Failed to request stop'))
+    return res
 
 
 @router.post('/sync')
