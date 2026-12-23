@@ -2291,7 +2291,8 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertEqual(svc.read_default_model_from_config(d_cfg), 'orcarouter/Qwen4-35B-A3B-Uncensored')
         self.assertEqual(svc.read_default_reasoning_effort_from_config(d_cfg), 'low')
 
-        # 4. deep_coding routes to RecursiveSI/flint (distinct from caller & auxiliary)
+        # 4. deep_coding routes to RecursiveSI/flint with 16384 max_tokens; reviewer routes to fast controllable Qwen3.6 with low reasoning
+        d_live = self.tmp / 'tiiny-delegate-live.json'
         r_deep = svc.delegate_tiiny_task(
             task='Independent architecture audit',
             role='deep_coding',
@@ -2299,10 +2300,61 @@ class UniversalInstallerTests(unittest.TestCase):
             client=FakeGw(),
             profile_path=d_prof,
             config_path=d_cfg,
+            live_path=d_live,
             post_fn=fake_post,
         )
         self.assertTrue(r_deep['ok'], r_deep)
         self.assertEqual(r_deep['model_used'], 'RecursiveSI/flint')
+        self.assertEqual(captured[-1]['max_tokens'], 16384)
+        self.assertFalse(r_deep['truncated'])
+
+        # 5. reviewer prefers controllable Qwen3.6-35B-A3B-Turbo (not always-on flint) + default low effort
+        r_rev = svc.delegate_tiiny_task(
+            task='Quick code review',
+            role='reviewer',
+            caller_model='orcarouter/Qwen4-35B-A3B-Uncensored',
+            client=FakeGw(),
+            profile_path=d_prof,
+            config_path=d_cfg,
+            live_path=d_live,
+            post_fn=fake_post,
+        )
+        self.assertTrue(r_rev['ok'], r_rev)
+        self.assertEqual(r_rev['model_used'], 'Qwen/Qwen3.6-35B-A3B-Turbo')
+        self.assertEqual(captured[-1].get('reasoning_effort'), 'low')
+        self.assertEqual(captured[-1]['max_tokens'], 16384)
+
+        # 6. Truncation reporting when finish_reason == 'length' with empty content
+        def fake_trunc_post(path, payload, timeout_s):
+            return {
+                'choices': [{'message': {'content': '', 'reasoning_content': 'A' * 6500}, 'finish_reason': 'length'}],
+                'usage': {'prompt_tokens': 500, 'completion_tokens': 16384},
+            }
+
+        r_tr = svc.delegate_tiiny_task(
+            task='Deep audit',
+            role='deep_coding',
+            caller_model='orcarouter/Qwen4-35B-A3B-Uncensored',
+            client=FakeGw(),
+            profile_path=d_prof,
+            config_path=d_cfg,
+            live_path=d_live,
+            post_fn=fake_trunc_post,
+        )
+        self.assertTrue(r_tr['ok'])
+        self.assertTrue(r_tr['truncated'])
+        self.assertEqual(r_tr['finish_reason'], 'length')
+        self.assertEqual(len(r_tr['reasoning_summary']), 6500)
+        self.assertIn('warning', r_tr)
+
+        # 7. Live delegation store & WebApp Live Delegation Monitor markers
+        live_snap = svc.get_tiiny_delegate_live(live_path=d_live)
+        self.assertTrue(live_snap['ok'])
+        self.assertEqual(live_snap['active']['status'], 'completed')
+        self.assertGreaterEqual(len(live_snap['history']), 3)
+        dp_js = (RELEASE_ROOT / 'webapp_plugin/tiiny-integration/plugin.js').read_text(encoding='utf-8')
+        self.assertIn('Live Delegation Monitor', dp_js)
+        self.assertIn('/delegate-live', dp_js)
 
 
 if __name__ == '__main__':

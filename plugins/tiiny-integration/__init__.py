@@ -248,7 +248,7 @@ _DELEGATE_SCHEMA: dict[str, Any] = {
             },
             'max_tokens': {
                 'type': 'integer',
-                'description': 'Optional max output tokens (default 4096, range 256-16384).',
+                'description': 'Optional max output tokens (default 16384 for reasoning models / 8192 for non-reasoning, range 256-32768).',
             },
         },
         'required': ['task'],

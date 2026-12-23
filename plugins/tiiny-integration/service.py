@@ -242,9 +242,25 @@ def get_tiiny_status(
             or npu_limits['image_limit_percent']
         )
         hw_telemetry = health.get('hardware') if isinstance(health.get('hardware'), dict) else None
+        active_deleg: dict[str, Any] | None = None
+        try:
+            dlive = get_tiiny_delegate_live()
+            act = dlive.get('active') if isinstance(dlive, dict) else None
+            if isinstance(act, dict) and act.get('status') == 'running':
+                active_deleg = {
+                    'run_id': act.get('run_id'),
+                    'status': act.get('status'),
+                    'phase': act.get('phase'),
+                    'model_used': act.get('model_used'),
+                    'role_used': act.get('role_used'),
+                    'elapsed_seconds': act.get('elapsed_seconds'),
+                }
+        except Exception:
+            active_deleg = None
         return {
             'ok': True,
             'gateway_url': gw.base_url,
+            'active_delegation': active_deleg,
             'default_model': default_model,
             'default_reasoning_effort': default_reasoning_effort,
             'default_reasoning_options': default_reasoning_options,
@@ -910,8 +926,10 @@ def _select_delegate_specialist(
         npu = float(rec.npu_usage) if isinstance(rec.npu_usage, (int, float)) else 50.0
         ctx = int(rec.declared_input_limit or 0)
         has_reasoning = any(s.lower() == 'reasoning' for s in (rec.supported or ())) or len(rec.thinking_modes) > 2
+        is_controllable = ('off' in rec.thinking_modes or any(m.startswith('level:') for m in rec.thinking_modes))
         is_coder = ('coder' in low or 'code' in low)
         is_deep = ('flint' in low or 'sage' in low or 'occamy' in low)
+        is_always_deep = (('flint' in low or 'sage' in low) and not is_controllable)
         is_uncensored = any(tok in low for tok in ('uncensored', 'abliterated', 'heretic'))
         is_balanced = (npu <= 75.0 and not is_coder)
 
@@ -922,12 +940,90 @@ def _select_delegate_specialist(
         if role == 'uncensored':
             return (not is_uncensored, not is_balanced, -npu, -ctx, rec.model_id)
         if role == 'reviewer':
-            return (not is_balanced, not has_reasoning, not ('35b' in low or '27b' in low or is_deep), -npu, -ctx, rec.model_id)
+            # Prefer fast, effort-controllable balanced models for crisp reviews; reserve always-on deep models for deep_coding
+            return (not is_balanced, is_always_deep, not is_controllable, not has_reasoning, -npu, -ctx, rec.model_id)
         # general
-        return (not is_balanced, not has_reasoning, -ctx, -npu, rec.model_id)
+        return (not is_balanced, is_always_deep, not has_reasoning, -ctx, -npu, rec.model_id)
 
     pool.sort(key=_score)
     return [r.model_id for r in pool]
+
+
+_DELEGATE_LIVE_FILENAME = 'tiiny-delegate-live.json'
+_DELEGATE_LIVE_MAX_TEXT = 32000
+_DELEGATE_LIVE_MAX_HISTORY = 5
+
+
+def resolve_delegate_live_path(live_path: Path | None = None) -> Path:
+    return Path(live_path) if live_path is not None else (resolve_hermes_home() / _DELEGATE_LIVE_FILENAME)
+
+
+def _read_delegate_live_raw(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {'schema': 1, 'updated_at': 0.0, 'active': None, 'history': []}
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        if isinstance(data, dict):
+            return {
+                'schema': 1,
+                'updated_at': float(data.get('updated_at') or 0.0),
+                'active': data.get('active') if isinstance(data.get('active'), dict) else None,
+                'history': data.get('history') if isinstance(data.get('history'), list) else [],
+            }
+    except Exception:
+        pass
+    return {'schema': 1, 'updated_at': 0.0, 'active': None, 'history': []}
+
+
+def _write_delegate_live_state(path: Path, entry: dict[str, Any], *, finalize: bool = False) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        state = _read_delegate_live_raw(path)
+        clean_entry = dict(entry)
+        if isinstance(clean_entry.get('reasoning_text'), str) and len(clean_entry['reasoning_text']) > _DELEGATE_LIVE_MAX_TEXT:
+            clean_entry['reasoning_text'] = clean_entry['reasoning_text'][-_DELEGATE_LIVE_MAX_TEXT:]
+            clean_entry['reasoning_window_trimmed'] = True
+        if isinstance(clean_entry.get('response_text'), str) and len(clean_entry['response_text']) > _DELEGATE_LIVE_MAX_TEXT:
+            clean_entry['response_text'] = clean_entry['response_text'][-_DELEGATE_LIVE_MAX_TEXT:]
+            clean_entry['response_window_trimmed'] = True
+
+        state['updated_at'] = time.time()
+        state['active'] = clean_entry
+        if finalize:
+            hist = [h for h in state['history'] if isinstance(h, dict) and h.get('run_id') != clean_entry.get('run_id')]
+            hist.insert(0, clean_entry)
+            state['history'] = hist[:_DELEGATE_LIVE_MAX_HISTORY]
+
+        tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+        tmp.write_text(json.dumps(state, ensure_ascii=False), encoding='utf-8')
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def get_tiiny_delegate_live(*, live_path: Path | None = None) -> dict[str, Any]:
+    """Return the live streaming state of the current/latest `tiiny_delegate` run plus recent history."""
+    path = resolve_delegate_live_path(live_path)
+    state = _read_delegate_live_raw(path)
+    active = state.get('active')
+    now = time.time()
+    if isinstance(active, dict) and active.get('status') == 'running':
+        started_at = float(active.get('started_at') or 0.0)
+        if started_at > 0:
+            elapsed = max(0.0, round(now - started_at, 1))
+            active = dict(active)
+            active['elapsed_seconds'] = elapsed
+            if (now - float(state.get('updated_at') or started_at)) > 1800.0:
+                active['status'] = 'interrupted'
+                active['phase'] = 'interrupted'
+    return {
+        'ok': True,
+        'schema': 1,
+        'updated_at': state.get('updated_at') or 0.0,
+        'active': active,
+        'history': state.get('history') or [],
+    }
 
 
 def delegate_tiiny_task(
@@ -943,17 +1039,23 @@ def delegate_tiiny_task(
     client: GatewayClient | None = None,
     profile_path: Path | None = None,
     config_path: Path | None = None,
+    live_path: Path | None = None,
     post_fn: Any = None,
 ) -> dict[str, Any]:
     """Synchronously delegate a focused task (coding fix, independent audit, second opinion) to another Tiiny model.
 
     Designed specifically for single-NPU Tiiny Pocket Lab:
       - Blocks until the specialist completes (zero parallel NPU thrashing, zero mid-call bg-review collisions).
+      - Streams SSE tokens live to `~/.hermes/tiiny-delegate-live.json` so Tiiny Lab UI displays live Thinking & Response.
       - Forbids self-delegation (never picks the caller's own model).
       - Protects the reserved Auxiliary service model (e.g. Qwen3.5-9B-Turbo) from being selected for heavy work.
       - Uses cold `/catalog` capabilities & saved model profiles automatically (never loads models just to inspect them).
     """
     start = time.monotonic()
+    started_wall = time.time()
+    run_id = f'del_{time.strftime("%Y%m%d_%H%M%S")}_{secrets.token_hex(3)}'
+    live_file = resolve_delegate_live_path(live_path)
+    live_entry: dict[str, Any] | None = None
     try:
         clean_task = str(task or '').strip()
         if not clean_task:
@@ -1080,9 +1182,19 @@ def delegate_tiiny_task(
         if file_blocks:
             user_parts.append('## Attached Project Files\n' + '\n\n'.join(file_blocks))
 
-        eff_max_tokens = 4096
+        is_reasoning_model = (
+            any(s.lower() == 'reasoning' for s in (chosen_rec.supported or ()))
+            or 'on' in chosen_rec.thinking_modes
+            or any(m.startswith('level:') for m in chosen_rec.thinking_modes)
+        )
+        default_max_tokens = 16384 if is_reasoning_model else 8192
+        eff_max_tokens = default_max_tokens
         if isinstance(max_tokens, int) and not isinstance(max_tokens, bool):
-            eff_max_tokens = max(256, min(16384, max_tokens))
+            eff_max_tokens = max(256, min(32768, max_tokens))
+
+        eff_reasoning = str(reasoning_effort).strip().lower() if isinstance(reasoning_effort, str) and reasoning_effort.strip() else ''
+        if not eff_reasoning and norm_role == 'reviewer' and 'level:low' in chosen_rec.thinking_modes:
+            eff_reasoning = 'low'
 
         payload: dict[str, Any] = {
             'model': chosen_id,
@@ -1093,8 +1205,8 @@ def delegate_tiiny_task(
             'max_tokens': eff_max_tokens,
             'stream': False,
         }
-        if isinstance(reasoning_effort, str) and reasoning_effort.strip():
-            payload['reasoning_effort'] = reasoning_effort.strip().lower()
+        if eff_reasoning:
+            payload['reasoning_effort'] = eff_reasoning
 
         # Apply saved model profile & Thinking wire translation cleanly (session_id=None -> never alters model.default!)
         from .llm_middleware import rewrite_tiiny_request
@@ -1122,11 +1234,51 @@ def delegate_tiiny_task(
             tool_to = DEFAULT_HERMES_TOOL_TIMEOUT_SECONDS
         req_timeout = float(max(120, min(tool_to - 60, 1200)))
 
+        live_entry = {
+            'run_id': run_id,
+            'status': 'running',
+            'phase': 'loading',
+            'model_used': chosen_id,
+            'role_used': norm_role,
+            'caller_model': eff_caller or None,
+            'npu_usage_percent': chosen_rec.npu_usage,
+            'task': clean_task[:4000],
+            'context_chars': len(clean_ctx),
+            'files_included': files_included,
+            'files_skipped': files_skipped,
+            'max_tokens': eff_max_tokens,
+            'started_at': started_wall,
+            'elapsed_seconds': 0.0,
+            'finish_reason': None,
+            'truncated': False,
+            'reasoning_text': '',
+            'response_text': '',
+            'usage': None,
+            'error': None,
+        }
+        _write_delegate_live_state(live_file, live_entry, finalize=False)
+
+        content = ''
+        reasoning_txt = ''
+        finish_reason: str | None = None
+        usage: dict[str, Any] | None = None
+
         if post_fn is not None:
             resp_obj = post_fn('/v1/chat/completions', wire_payload, req_timeout)
+            choices = resp_obj.get('choices') if isinstance(resp_obj, dict) else None
+            c0 = choices[0] if (isinstance(choices, list) and choices and isinstance(choices[0], dict)) else {}
+            msg = c0.get('message') if isinstance(c0.get('message'), dict) else {}
+            content = str(msg.get('content') or '').strip()
+            reasoning_txt = str(msg.get('reasoning_content') or msg.get('reasoning') or '').strip()
+            fr = c0.get('finish_reason')
+            finish_reason = str(fr) if fr is not None else None
+            usage = resp_obj.get('usage') if isinstance(resp_obj, dict) and isinstance(resp_obj.get('usage'), dict) else None
         else:
-            body_bytes = json.dumps(wire_payload, ensure_ascii=False).encode('utf-8')
-            hdrs = {'Content-Type': 'application/json', 'Accept': 'application/json'}
+            stream_payload = dict(wire_payload)
+            stream_payload['stream'] = True
+            stream_payload['stream_options'] = {'include_usage': True}
+            body_bytes = json.dumps(stream_payload, ensure_ascii=False).encode('utf-8')
+            hdrs = {'Content-Type': 'application/json', 'Accept': 'text/event-stream, application/json'}
             tok = getattr(gw, '_key', '')
             if not tok and hasattr(gw, '_headers'):
                 try:
@@ -1142,28 +1294,97 @@ def delegate_tiiny_task(
                     hdrs[str(hk)] = str(hv)
             req = urllib.request.Request(f'{gw.base_url.rstrip("/")}/v1/chat/completions', data=body_bytes, headers=hdrs, method='POST')
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            content_parts: list[str] = []
+            reasoning_parts: list[str] = []
+            last_flush = time.monotonic()
             with opener.open(req, timeout=req_timeout) as resp:
-                resp_obj = json.loads(resp.read(16 * 1024 * 1024).decode('utf-8'))
+                ctype = str(resp.headers.get('Content-Type') or '').lower()
+                if 'text/event-stream' in ctype:
+                    for raw_line in resp:
+                        line = raw_line.decode('utf-8', errors='replace').strip()
+                        if not line or not line.startswith('data:'):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == '[DONE]':
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                        except Exception:
+                            continue
+                        if not isinstance(chunk, dict):
+                            continue
+                        if isinstance(chunk.get('usage'), dict):
+                            usage = chunk['usage']
+                        ch_list = chunk.get('choices')
+                        if isinstance(ch_list, list) and ch_list and isinstance(ch_list[0], dict):
+                            ch0 = ch_list[0]
+                            delta = ch0.get('delta') if isinstance(ch0.get('delta'), dict) else {}
+                            r_tok = delta.get('reasoning_content') or delta.get('reasoning')
+                            if isinstance(r_tok, str) and r_tok:
+                                reasoning_parts.append(r_tok)
+                                live_entry['phase'] = 'thinking'
+                            c_tok = delta.get('content')
+                            if isinstance(c_tok, str) and c_tok:
+                                content_parts.append(c_tok)
+                                live_entry['phase'] = 'writing'
+                            if ch0.get('finish_reason') is not None:
+                                finish_reason = str(ch0['finish_reason'])
+                        now_m = time.monotonic()
+                        if (now_m - last_flush) >= 0.4:
+                            live_entry['elapsed_seconds'] = round(now_m - start, 1)
+                            live_entry['reasoning_text'] = ''.join(reasoning_parts)
+                            live_entry['response_text'] = ''.join(content_parts)
+                            live_entry['usage'] = usage
+                            _write_delegate_live_state(live_file, live_entry, finalize=False)
+                            last_flush = now_m
+                    content = ''.join(content_parts).strip()
+                    reasoning_txt = ''.join(reasoning_parts).strip()
+                else:
+                    resp_obj = json.loads(resp.read(16 * 1024 * 1024).decode('utf-8'))
+                    choices = resp_obj.get('choices') if isinstance(resp_obj, dict) else None
+                    c0 = choices[0] if (isinstance(choices, list) and choices and isinstance(choices[0], dict)) else {}
+                    msg = c0.get('message') if isinstance(c0.get('message'), dict) else {}
+                    content = str(msg.get('content') or '').strip()
+                    reasoning_txt = str(msg.get('reasoning_content') or msg.get('reasoning') or '').strip()
+                    fr = c0.get('finish_reason')
+                    finish_reason = str(fr) if fr is not None else None
+                    usage = resp_obj.get('usage') if isinstance(resp_obj, dict) and isinstance(resp_obj.get('usage'), dict) else None
 
-        choices = resp_obj.get('choices') if isinstance(resp_obj, dict) else None
-        msg = choices[0].get('message') if (isinstance(choices, list) and choices and isinstance(choices[0], dict)) else {}
-        content = str((msg or {}).get('content') or '').strip()
-        reasoning_txt = str((msg or {}).get('reasoning_content') or (msg or {}).get('reasoning') or '').strip()
-        usage = resp_obj.get('usage') if isinstance(resp_obj, dict) else None
+        elapsed_s = round(time.monotonic() - start, 2)
+        was_truncated = (finish_reason == 'length')
+
+        live_entry['status'] = 'completed'
+        live_entry['phase'] = 'done'
+        live_entry['elapsed_seconds'] = elapsed_s
+        live_entry['finish_reason'] = finish_reason
+        live_entry['truncated'] = was_truncated
+        live_entry['reasoning_text'] = reasoning_txt
+        live_entry['response_text'] = content
+        live_entry['usage'] = usage
+        _write_delegate_live_state(live_file, live_entry, finalize=True)
 
         out: dict[str, Any] = {
             'ok': True,
+            'run_id': run_id,
             'model_used': chosen_id,
             'role_used': norm_role,
             'caller_model': eff_caller or None,
             'npu_usage_percent': chosen_rec.npu_usage,
-            'elapsed_seconds': round(time.monotonic() - start, 2),
+            'elapsed_seconds': elapsed_s,
+            'finish_reason': finish_reason,
+            'truncated': was_truncated,
             'response': content,
             'files_included': files_included,
             'files_skipped': files_skipped,
         }
         if reasoning_txt:
-            out['reasoning_summary'] = reasoning_txt[:4000]
+            cap = 12000 if (was_truncated or not content) else 4000
+            out['reasoning_summary'] = reasoning_txt[:cap]
+        if was_truncated and not content:
+            out['warning'] = (
+                f'Specialist hit max_tokens={eff_max_tokens} during reasoning before writing the final answer. '
+                'Partial findings are included in `reasoning_summary`; retry with a higher `max_tokens` or fewer files.'
+            )
         if isinstance(usage, dict):
             out['usage'] = usage
         return out
@@ -1173,17 +1394,33 @@ def delegate_tiiny_task(
             detail = exc.read(1024).decode('utf-8', errors='replace').strip()
         except Exception:
             pass
+        err_msg = f'HTTP {exc.code}: {detail or exc.reason}'
+        if live_entry is not None:
+            live_entry['status'] = 'error'
+            live_entry['phase'] = 'error'
+            live_entry['elapsed_seconds'] = round(time.monotonic() - start, 2)
+            live_entry['error'] = err_msg
+            _write_delegate_live_state(live_file, live_entry, finalize=True)
         return {
             'ok': False,
+            'run_id': run_id,
             'error_code': exc.code,
-            'error': f'HTTP {exc.code}: {detail or exc.reason}',
+            'error': err_msg,
             'elapsed_seconds': round(time.monotonic() - start, 2),
         }
     except (GatewayError, OSError, ValueError) as exc:
+        err_msg = str(exc)
+        if live_entry is not None:
+            live_entry['status'] = 'error'
+            live_entry['phase'] = 'error'
+            live_entry['elapsed_seconds'] = round(time.monotonic() - start, 2)
+            live_entry['error'] = err_msg
+            _write_delegate_live_state(live_file, live_entry, finalize=True)
         return {
             'ok': False,
+            'run_id': run_id,
             'error_code': getattr(exc, 'code', type(exc).__name__),
-            'error': str(exc),
+            'error': err_msg,
             'elapsed_seconds': round(time.monotonic() - start, 2),
         }
 

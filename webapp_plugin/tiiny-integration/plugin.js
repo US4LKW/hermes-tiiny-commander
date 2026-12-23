@@ -33,6 +33,13 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 const PLUGIN_ID = 'tiiny-integration'
 const STATUS_KEY = ['tiiny-integration', 'status']
 const MODELS_KEY = ['tiiny-integration', 'models']
+const DELEGATE_LIVE_KEY = ['tiiny-integration', 'delegate-live']
+
+function shortModelName(mid) {
+  if (!mid || typeof mid !== 'string') return '?'
+  const parts = mid.split('/')
+  return parts[parts.length - 1] || mid
+}
 
 function numOrNull(v) {
   if (v === '' || v === null || v === undefined) return null
@@ -83,9 +90,13 @@ function TiinyStatusPill({ rest }) {
   const modeLabel = status.residency_mode === 'single_model' ? 'Single-Model' : 'Multi-Model Fit'
   const phaseLabel = gw.active ? `Busy (${gw.phase || 'active'}${gw.queued ? `, Q:${gw.queued}` : ''})` : 'Idle'
   const resModels = status.resident_models || []
-  const pillText = hasUtil
+  const actDel = status.active_delegation && status.active_delegation.status === 'running' ? status.active_delegation : null
+  const basePillText = hasUtil
     ? `Tiiny NPU ${utilPct}% · RAM ${ramPct}%`
     : `Tiiny RAM ${ramPct}% · ${gw.active ? 'Busy' : 'Idle'}`
+  const pillText = actDel
+    ? `Delegate · ${shortModelName(actDel.model_used)} (${actDel.phase || 'running'} ${Math.round(actDel.elapsed_seconds || 0)}s) · NPU ${utilPct !== null ? `${utilPct}%` : `${ramPct}%`}`
+    : basePillText
 
   const auxSummary = aux.paused_by_single_model
     ? 'Paused (Single-Model mode)'
@@ -184,7 +195,14 @@ function TiinyStatusPill({ rest }) {
                     jsx('span', { className: 'opacity-70', children: 'Auxiliary: ' }),
                     jsx('span', { className: 'font-mono text-[11px]', children: auxSummary })
                   ]
-                })
+                }),
+                actDel ? jsxs('div', {
+                  className: 'truncate text-amber-500 font-medium',
+                  children: [
+                    jsx('span', { children: 'Active Delegate: ' }),
+                    jsx('span', { className: 'font-mono text-[11px]', children: `${actDel.model_used} (${actDel.role_used}, ${actDel.phase} ${Math.round(actDel.elapsed_seconds || 0)}s)` })
+                  ]
+                }) : null
               ]
             }),
             jsx('div', { className: 'pt-0.5 text-[10px] opacity-65', children: 'Click to open Tiiny Lab control panel' })
@@ -206,6 +224,191 @@ function SectionCard({ children, className }) {
   return jsx('div', {
     className: cn('rounded-xl border border-(--ui-border) bg-(--ui-surface) p-4 shadow-xs', className),
     children
+  })
+}
+
+function LiveDelegationSection({ rest }) {
+  const [selectedRunId, setSelectedRunId] = useState('latest')
+  const [showThinking, setShowThinking] = useState(true)
+
+  const liveQuery = useQuery({
+    queryKey: DELEGATE_LIVE_KEY,
+    queryFn: () => rest('/delegate-live'),
+    refetchInterval: query => {
+      const d = query && query.state && query.state.data
+      return d && d.active && d.active.status === 'running' ? 1_500 : 5_000
+    },
+    retry: 1
+  })
+
+  const data = liveQuery.data || null
+  const active = (data && data.active) || null
+  const history = (data && Array.isArray(data.history) ? data.history : [])
+  const runs = []
+  if (active) runs.push(active)
+  for (const h of history) {
+    if (h && h.run_id && !runs.some(r => r.run_id === h.run_id)) {
+      runs.push(h)
+    }
+  }
+
+  const current = selectedRunId === 'latest'
+    ? (runs[0] || null)
+    : (runs.find(r => r.run_id === selectedRunId) || runs[0] || null)
+
+  const isRunning = Boolean(current && current.status === 'running')
+  const usage = (current && current.usage) || null
+  const filesInc = (current && Array.isArray(current.files_included) ? current.files_included : [])
+  const reasoningTxt = (current && current.reasoning_text) || ''
+  const responseTxt = (current && current.response_text) || ''
+
+  return jsxs(SectionCard, {
+    className: cn('space-y-3', isRunning && 'ring-1 ring-amber-500/50'),
+    children: [
+      jsxs('div', {
+        className: 'flex items-center justify-between gap-2 flex-wrap',
+        children: [
+          jsxs('div', {
+            className: 'flex items-center gap-2 flex-wrap',
+            children: [
+              jsx(StatusDot, { tone: isRunning ? 'warning' : (current && current.status === 'error' ? 'error' : 'success'), size: 'sm' }),
+              jsx('span', { className: 'font-semibold text-sm', children: 'Live Delegation Monitor' }),
+              current ? jsx(Badge, {
+                variant: isRunning ? 'default' : (current.status === 'error' ? 'destructive' : 'secondary'),
+                children: isRunning
+                  ? `RUNNING · ${current.phase || 'working'} (${Math.round(current.elapsed_seconds || 0)}s)`
+                  : `${String(current.status || 'done').toUpperCase()} (${current.elapsed_seconds != null ? `${current.elapsed_seconds}s` : '-'})`
+              }) : jsx(Badge, { variant: 'outline', children: 'Idle' }),
+              current && current.truncated ? jsx(Badge, { variant: 'destructive', children: 'TRUNCATED (max_tokens)' }) : null
+            ]
+          }),
+          runs.length > 1 ? jsxs('div', {
+            className: 'flex items-center gap-1.5 flex-wrap',
+            children: runs.slice(0, 5).map((r, idx) => jsx(Button, {
+              key: r.run_id || idx,
+              size: 'sm',
+              variant: (current && current.run_id === r.run_id) ? 'default' : 'outline',
+              onClick: () => setSelectedRunId(idx === 0 ? 'latest' : r.run_id),
+              children: `${idx === 0 && r.status === 'running' ? '● ' : ''}${shortModelName(r.model_used)} (${r.role_used || 'review'})`
+            }))
+          }) : null
+        ]
+      }),
+
+      !current ? jsx('div', {
+        className: 'text-xs text-(--ui-text-secondary)',
+        children: 'No active delegation yet. When Hermes calls `tiiny_delegate`, the task, attached files, live Thinking, and streaming specialist response will appear here in real time.'
+      }) : jsxs('div', {
+        className: 'space-y-3',
+        children: [
+          jsxs('div', {
+            className: 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs rounded-lg border border-(--ui-border) bg-muted/20 p-2.5',
+            children: [
+              jsxs('div', {
+                className: 'truncate',
+                children: [
+                  jsx('span', { className: 'text-(--ui-text-secondary)', children: 'Specialist: ' }),
+                  jsx('span', { className: 'font-mono font-medium', children: current.model_used || '-' })
+                ]
+              }),
+              jsxs('div', {
+                className: 'truncate',
+                children: [
+                  jsx('span', { className: 'text-(--ui-text-secondary)', children: 'Role / Caller: ' }),
+                  jsx('span', { className: 'font-mono', children: `${current.role_used || '-'} ← ${shortModelName(current.caller_model)}` })
+                ]
+              }),
+              jsxs('div', {
+                children: [
+                  jsx('span', { className: 'text-(--ui-text-secondary)', children: 'Max Tokens / Finish: ' }),
+                  jsx('span', { className: 'font-mono', children: `${current.max_tokens || '-'} / ${current.finish_reason || (isRunning ? 'streaming' : '-')}` })
+                ]
+              }),
+              jsxs('div', {
+                children: [
+                  jsx('span', { className: 'text-(--ui-text-secondary)', children: 'Usage: ' }),
+                  jsx('span', {
+                    className: 'font-mono',
+                    children: usage
+                      ? `${usage.prompt_tokens || 0} in / ${usage.completion_tokens || 0} out`
+                      : (isRunning ? `${reasoningTxt.length + responseTxt.length} chars streamed` : '-')
+                  })
+                ]
+              })
+            ]
+          }),
+
+          jsxs('div', {
+            className: 'space-y-1',
+            children: [
+              jsx('div', { className: 'text-xs font-medium text-(--ui-text-secondary)', children: 'Task Sent to Specialist' }),
+              jsx('div', {
+                className: 'rounded-md border border-(--ui-border) bg-background/60 p-2.5 text-xs whitespace-pre-wrap max-h-28 overflow-y-auto',
+                children: current.task || '-'
+              }),
+              filesInc.length > 0 ? jsxs('div', {
+                className: 'flex items-center gap-1.5 flex-wrap pt-1',
+                children: [
+                  jsx('span', { className: 'text-[11px] text-(--ui-text-secondary)', children: `Files (${filesInc.length}):` }),
+                  ...filesInc.map(f => jsx(Badge, {
+                    key: f.path,
+                    variant: 'outline',
+                    className: 'font-mono text-[10px]',
+                    children: `${shortModelName(f.path)} (${Math.round((f.chars || 0) / 100) / 10}K)`
+                  }))
+                ]
+              }) : null
+            ]
+          }),
+
+          current.error ? jsx('div', {
+            className: 'rounded-md border border-red-500/40 bg-red-500/10 p-2.5 text-xs text-red-400 font-mono',
+            children: `Error: ${current.error}`
+          }) : null,
+
+          (reasoningTxt || (isRunning && current.phase === 'thinking')) ? jsxs('div', {
+            className: 'space-y-1',
+            children: [
+              jsxs('div', {
+                className: 'flex items-center justify-between gap-2',
+                children: [
+                  jsx('span', {
+                    className: 'text-xs font-medium text-(--ui-text-secondary)',
+                    children: `Specialist Thinking (${reasoningTxt.length} chars)${isRunning && current.phase === 'thinking' ? ' · streaming...' : ''}`
+                  }),
+                  jsx(Button, {
+                    size: 'sm',
+                    variant: 'outline',
+                    onClick: () => setShowThinking(v => !v),
+                    children: showThinking ? 'Hide Thinking' : 'Show Thinking'
+                  })
+                ]
+              }),
+              showThinking ? jsx('pre', {
+                className: 'rounded-md border border-(--ui-border) bg-muted/30 p-2.5 text-[11px] font-mono whitespace-pre-wrap break-words max-h-60 overflow-y-auto text-(--ui-text-secondary)',
+                children: reasoningTxt || 'Waiting for reasoning tokens...'
+              }) : null
+            ]
+          }) : null,
+
+          jsxs('div', {
+            className: 'space-y-1',
+            children: [
+              jsx('div', {
+                className: 'text-xs font-medium text-(--ui-text-secondary)',
+                children: `Specialist Response (${responseTxt.length} chars)${isRunning && current.phase === 'writing' ? ' · streaming...' : ''}`
+              }),
+              jsx('pre', {
+                className: 'rounded-md border border-(--ui-border) bg-background p-3 text-xs font-mono whitespace-pre-wrap break-words max-h-80 overflow-y-auto',
+                children: responseTxt || (isRunning
+                  ? (current.phase === 'loading' ? 'Loading specialist model into NPU...' : 'Model is reasoning; final answer will stream here...')
+                  : '(No final response text returned)')
+              })
+            ]
+          })
+        ]
+      })
+    ]
   })
 }
 
@@ -905,6 +1108,9 @@ function TiinyLabPage({ rest }) {
             })
           ]
         }) : null,
+
+        // Live Delegation Monitor (real-time task, Thinking, and streaming specialist response)
+        jsx(LiveDelegationSection, { rest }),
 
         // Model filter tabs
         jsxs('div', {

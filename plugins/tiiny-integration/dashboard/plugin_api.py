@@ -226,6 +226,11 @@ def api_set_auxiliary(body: AuxiliaryModelBody) -> dict[str, Any]:
     return res
 
 
+@router.get('/delegate-live')
+def api_get_delegate_live() -> dict[str, Any]:
+    return _svc.get_tiiny_delegate_live()
+
+
 @router.post('/sync')
 def api_sync(body: SyncBody) -> dict[str, Any]:
     res = _svc.sync_tiiny_models(apply=body.apply)
