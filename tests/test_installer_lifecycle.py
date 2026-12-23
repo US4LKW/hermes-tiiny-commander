@@ -2356,6 +2356,33 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertIn('Live Delegation Monitor', dp_js)
         self.assertIn('/delegate-live', dp_js)
 
+        # 8. System prompt shows compact per-model `think:*` and `[aux]` tags within 3200-char cap
+        ps_mod = importlib.import_module('tiiny-integration.prompt_section')
+        p_out = ps_mod.build_tiiny_prompt_section(
+            status_fn=lambda: {
+                'ok': True,
+                'residency_mode': 'multi_fit',
+                'resident_models': [],
+                'auxiliary': {'effective_active': True, 'model': 'Qwen/Qwen3.5-9B-Turbo'},
+                'gateway_health': {'version': '0.8.4', 'resident_allocated_percent': 0, 'npu_limit_percent': 95, 'available_headroom_percent': 95},
+            },
+            models_fn=lambda: {
+                'ok': True,
+                'models': [
+                    {'model_id': 'Qwen/Qwen3.5-9B-Turbo', 'npu_usage': 24.0, 'declared_input_limit': 262144, 'routes': ['text'], 'thinking_modes': ['default', 'off', 'on'], 'supported': ['Reasoning']},
+                    {'model_id': 'orcarouter/Qwen4-35B-A3B-Uncensored', 'npu_usage': 48.0, 'declared_input_limit': 262144, 'routes': ['text'], 'thinking_modes': ['default', 'off', 'on', 'level:low', 'level:high', 'level:xhigh'], 'supported': ['Reasoning']},
+                    {'model_id': 'RecursiveSI/flint', 'npu_usage': 52.0, 'declared_input_limit': 262144, 'routes': ['text'], 'thinking_modes': ['default', 'on'], 'supported': ['Reasoning']},
+                    {'model_id': 'Qwen/Qwen3-Coder-Next', 'npu_usage': 94.0, 'declared_input_limit': 131072, 'routes': ['text'], 'thinking_modes': ['default', 'off'], 'supported': ['Tool Use']},
+                ],
+            },
+            docker_ready=True,
+        )
+        self.assertIn('think:off|on) [aux]', p_out)
+        self.assertIn('think:off|low|high|xhigh', p_out)
+        self.assertIn('think:always', p_out)
+        self.assertIn('think:none', p_out)
+        self.assertLessEqual(len(p_out), 3200)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

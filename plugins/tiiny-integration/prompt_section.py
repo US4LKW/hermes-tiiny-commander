@@ -33,6 +33,26 @@ def is_docker_sandbox_ready() -> bool:
         return False
 
 
+_LEVEL_ORDER = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+
+
+def _format_thinking_tag(m: dict[str, Any]) -> str:
+    modes = [str(x) for x in (m.get('thinking_modes') or [])]
+    supported = [str(x).lower() for x in (m.get('supported') or [])]
+    can_off = 'off' in modes
+    can_on = 'on' in modes
+    raw_levels = [t[6:] for t in modes if t.startswith('level:')]
+    levels = [lv for lv in _LEVEL_ORDER if lv in raw_levels] + [lv for lv in sorted(raw_levels) if lv not in _LEVEL_ORDER]
+    if levels:
+        parts = (['off'] if can_off else []) + levels
+        return 'think:' + '|'.join(parts)
+    if can_off and can_on:
+        return 'think:off|on'
+    if can_on or ('reasoning' in supported and not can_off):
+        return 'think:always'
+    return 'think:none'
+
+
 def _infer_role_hint(model_id: str, npu: float | None, routes: list[str], resident: bool) -> str:
     low = model_id.lower()
     tags: list[str] = []
@@ -101,8 +121,11 @@ def build_tiiny_prompt_section(
         if not any(r in (m.get('routes') or []) for r in ('text', 'image_generate', 'prompt_enhance'))
     ]
 
+    aux_info = st.get('auxiliary') if isinstance(st.get('auxiliary'), dict) else {}
+    reserved_aux = str(aux_info.get('model') or '') if aux_info.get('effective_active') else ''
+
     if chat_models:
-        lines.append('- Chat models (use `tiiny_model_info` for full details):')
+        lines.append('- Chat models (`tiiny_model_info` for details; `think:*` = controllable `reasoning_effort`):')
         for m in chat_models:
             mid = m.get('model_id', '')
             npu = m.get('npu_usage')
@@ -110,8 +133,10 @@ def build_tiiny_prompt_section(
             ctx = m.get('declared_input_limit')
             ctx_s = f'{round(ctx / 1024)}K' if isinstance(ctx, int) and ctx > 0 else '?'
             hint = _infer_role_hint(mid, npu, m.get('routes') or [], bool(m.get('resident')))
+            th_tag = _format_thinking_tag(m)
+            aux_tag = ' [aux]' if (reserved_aux and mid == reserved_aux) else ''
             prof = ' [prof]' if m.get('profile') else ''
-            lines.append(f'  * `{mid}` ({npu_s},{ctx_s}; {hint}){prof}')
+            lines.append(f'  * `{mid}` ({npu_s},{ctx_s}; {hint}; {th_tag}){aux_tag}{prof}')
 
     if img_models:
         img_str = ', '.join(
@@ -139,7 +164,7 @@ def build_tiiny_prompt_section(
     rules_block = '\n'.join([
         '- Orchestration & Safety Rules:',
         '  1. Respect explicit user model/Thinking choices; if unspecified, pick best installed fit via `tiiny_models`/`tiiny_model_info`.',
-        '  2. Single-NPU Synchronous Delegation (`tiiny_delegate`): Tiiny executes one model at a time (no parallel subagents). Handle routine work yourself, but evaluate your own limits and call `tiiny_delegate` proactively when: (a) stuck on a bug/error after 2 attempts -> `role="coding"`, (b) finishing non-trivial code/architecture and needing an independent review/audit -> `role="reviewer"` or `role="deep_coding"`, (c) needing a second opinion -> `role="general"`. Pass relevant `files` and error logs in `context`; `tiiny_delegate` blocks until done, forbids self-delegation, and never touches the reserved Auxiliary service model.',
+        '  2. Single-NPU Synchronous Delegation (`tiiny_delegate`): Tiiny executes one model at a time (no parallel subagents). Handle routine work yourself, but evaluate your own limits and call `tiiny_delegate` proactively when: (a) stuck on a bug/error after 2 attempts -> `role="coding"`, (b) finishing non-trivial code/architecture and needing an independent review/audit -> `role="reviewer"` or `role="deep_coding"`, (c) needing a second opinion -> `role="general"`. You may also pick a specific `model` and `reasoning_effort` (`"none"` for fast no-thinking replies where `think:off` is listed, or `"low"`/`"high"`/`"xhigh"` per `think:*`). Pass relevant `files` and error logs in `context`; `tiiny_delegate` blocks until done, forbids self-delegation, and never touches `[aux]`.',
         sandbox_rule,
         '  4. For images, prefer `tiiny_image_generate` (supports model & `PE-T2I`/`PE-I2I` choice) and ALWAYS include the returned `MEDIA:<path>` on its own standalone line in your final reply so chat renders the image inline.',
         '  5. KV-Cache Hygiene: For multi-line debug/test scripts, prefer writing a temporary file in `/tmp/` with `write_file` and running it (`node /tmp/...`, `python3 /tmp/...`) rather than inline `node -e` / `python3 -c` to avoid unnecessary approval round-trips and keep NPU KV-cache warm.',
