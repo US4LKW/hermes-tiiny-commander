@@ -1732,6 +1732,11 @@ def delegate_tiiny_task(
             'commands_run': [],
             'reasoning_text': '',
             'response_text': '',
+            'reasoning_tokens': 0,
+            'response_tokens': 0,
+            'reasoning_total_chars': 0,
+            'response_total_chars': 0,
+            'tokens_per_sec': 0.0,
             'usage': None,
             'error': None,
         }
@@ -1746,6 +1751,9 @@ def delegate_tiiny_task(
         max_steps = 12 if specialist_tools else 1
         steps_used = 0
         all_reasoning_parts: list[str] = []
+        total_reasoning_tokens = 0
+        total_response_tokens = 0
+        first_token_at: float | None = None
 
         for step_idx in range(1, max_steps + 1):
             steps_used = step_idx
@@ -1838,11 +1846,17 @@ def delegate_tiiny_task(
                                 delta = ch0.get('delta') if isinstance(ch0.get('delta'), dict) else {}
                                 r_tok = delta.get('reasoning_content') or delta.get('reasoning')
                                 if isinstance(r_tok, str) and r_tok:
+                                    if first_token_at is None:
+                                        first_token_at = now_m
                                     reasoning_parts.append(r_tok)
+                                    total_reasoning_tokens += 1
                                     live_entry['phase'] = 'thinking'
                                 c_tok = delta.get('content')
                                 if isinstance(c_tok, str) and c_tok:
+                                    if first_token_at is None:
+                                        first_token_at = now_m
                                     content_parts.append(c_tok)
+                                    total_response_tokens += 1
                                     live_entry['phase'] = 'writing'
                                 d_tcs = delta.get('tool_calls')
                                 if isinstance(d_tcs, list):
@@ -1877,9 +1891,17 @@ def delegate_tiiny_task(
                                     break
 
                             if (now_m - last_flush) >= 0.4:
+                                full_r = '\n\n'.join(all_reasoning_parts + ([cur_r_text] if cur_r_text else []))
+                                gen_dt = max(0.1, (now_m - first_token_at)) if first_token_at is not None else max(0.1, now_m - start)
+                                tot_streamed_tok = total_reasoning_tokens + total_response_tokens
                                 live_entry['elapsed_seconds'] = round(now_m - start, 1)
-                                live_entry['reasoning_text'] = ('\n\n'.join(all_reasoning_parts + ([cur_r_text] if cur_r_text else [])))
+                                live_entry['reasoning_text'] = full_r
                                 live_entry['response_text'] = cur_c_text
+                                live_entry['reasoning_tokens'] = total_reasoning_tokens
+                                live_entry['response_tokens'] = total_response_tokens
+                                live_entry['reasoning_total_chars'] = len(full_r)
+                                live_entry['response_total_chars'] = len(cur_c_text)
+                                live_entry['tokens_per_sec'] = round(tot_streamed_tok / gen_dt, 1) if tot_streamed_tok > 0 else 0.0
                                 live_entry['usage'] = usage
                                 _write_delegate_live_state(live_file, live_entry, finalize=False)
                                 last_flush = now_m
@@ -2118,6 +2140,12 @@ def delegate_tiiny_task(
         live_entry['stopped_by_user'] = stopped_by_user
         live_entry['stopped_reason'] = anti_loop_reason or ('user_stop' if stopped_by_user else None)
         live_entry['continued_from_reasoning'] = continued_from_reasoning
+        final_gen_dt = max(0.1, (time.monotonic() - first_token_at)) if first_token_at is not None else max(0.1, elapsed_s)
+        final_out_toks = (
+            int(usage['completion_tokens'])
+            if isinstance(usage, dict) and isinstance(usage.get('completion_tokens'), int) and usage['completion_tokens'] > 0
+            else (total_reasoning_tokens + total_response_tokens or max(1, (len(reasoning_txt) + len(content)) // 4) if (reasoning_txt or content) else 0)
+        )
         live_entry['steps_used'] = steps_used
         live_entry['tool_trace'] = list(tool_trace)
         live_entry['files_created'] = sorted(files_created_set)
@@ -2125,6 +2153,11 @@ def delegate_tiiny_task(
         live_entry['commands_run'] = list(commands_run_list)
         live_entry['reasoning_text'] = reasoning_txt
         live_entry['response_text'] = content
+        live_entry['reasoning_tokens'] = total_reasoning_tokens or (len(reasoning_txt) // 4)
+        live_entry['response_tokens'] = total_response_tokens or (len(content) // 4)
+        live_entry['reasoning_total_chars'] = len(reasoning_txt)
+        live_entry['response_total_chars'] = len(content)
+        live_entry['tokens_per_sec'] = round(final_out_toks / final_gen_dt, 1) if final_out_toks > 0 else 0.0
         live_entry['usage'] = usage
         _write_delegate_live_state(live_file, live_entry, finalize=True)
 

@@ -328,6 +328,15 @@ function LiveDelegationSection({ rest, delegateToolsMode, onChangeDelegateToolsM
   const filesModified = (current && Array.isArray(current.files_modified) ? current.files_modified : [])
   const reasoningTxt = (current && current.reasoning_text) || ''
   const responseTxt = (current && current.response_text) || ''
+  const reasoningTok = (current && typeof current.reasoning_tokens === 'number' && current.reasoning_tokens > 0)
+    ? current.reasoning_tokens
+    : Math.round(reasoningTxt.length / 4)
+  const responseTok = (current && typeof current.response_tokens === 'number' && current.response_tokens > 0)
+    ? current.response_tokens
+    : Math.round(responseTxt.length / 4)
+  const tokPerSec = (current && typeof current.tokens_per_sec === 'number' && current.tokens_per_sec > 0)
+    ? current.tokens_per_sec
+    : null
   const effMode = delegateToolsMode || 'consult_only'
 
   return jsxs(SectionCard, {
@@ -445,12 +454,12 @@ function LiveDelegationSection({ rest, delegateToolsMode, onChangeDelegateToolsM
               }),
               jsxs('div', {
                 children: [
-                  jsx('span', { className: 'text-(--ui-text-secondary)', children: 'Usage: ' }),
+                  jsx('span', { className: 'text-(--ui-text-secondary)', children: 'Usage / Speed: ' }),
                   jsx('span', {
                     className: 'font-mono',
                     children: usage
-                      ? `${usage.prompt_tokens || 0} in / ${usage.completion_tokens || 0} out`
-                      : (isRunning ? `${reasoningTxt.length + responseTxt.length} chars streamed` : '-')
+                      ? `${usage.prompt_tokens || 0} in / ${usage.completion_tokens || 0} out${tokPerSec ? ` (${tokPerSec} tok/s)` : ''}`
+                      : (isRunning ? `~${reasoningTok + responseTok} tok${tokPerSec ? ` (${tokPerSec} tok/s)` : ''}` : '-')
                   })
                 ]
               })
@@ -517,7 +526,7 @@ function LiveDelegationSection({ rest, delegateToolsMode, onChangeDelegateToolsM
                 children: [
                   jsx('span', {
                     className: 'text-xs font-medium text-(--ui-text-secondary)',
-                    children: `Specialist Thinking (${reasoningTxt.length} chars)${isRunning && current.phase === 'thinking' ? ' · streaming...' : ''}`
+                    children: `Specialist Thinking (~${reasoningTok.toLocaleString()} tok${isRunning && current.phase === 'thinking' && tokPerSec ? ` · ${tokPerSec} tok/s` : ''})${isRunning && current.phase === 'thinking' ? ' · streaming...' : ''}`
                   }),
                   jsx(Button, {
                     size: 'sm',
@@ -541,7 +550,7 @@ function LiveDelegationSection({ rest, delegateToolsMode, onChangeDelegateToolsM
             children: [
               jsx('div', {
                 className: 'text-xs font-medium text-(--ui-text-secondary)',
-                children: `Specialist Response (${responseTxt.length} chars)${isRunning && current.phase === 'writing' ? ' · streaming...' : ''}`
+                children: `Specialist Response (~${responseTok.toLocaleString()} tok${isRunning && current.phase === 'writing' && tokPerSec ? ` · ${tokPerSec} tok/s` : ''})${isRunning && current.phase === 'writing' ? ' · streaming...' : ''}`
               }),
               jsx(ScrollableStreamBox, {
                 text: responseTxt,

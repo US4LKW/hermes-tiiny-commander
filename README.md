@@ -156,6 +156,30 @@ hermes update
 
 ---
 
+## Using Synchronous Delegation (`tiiny_delegate`) & Tiiny Lab Features
+
+`tiiny_delegate` is **completely optional** — your main model handles normal work on its own, and calls a second local specialist model only when needed (or when you ask for it in a prompt).
+
+### Prompt Examples (In-Chat)
+- **Independent review during autonomous work:**
+  > *"Build the backend and tests autonomously. Before finishing, ask another strong specialist model via `tiiny_delegate` to audit the code for bugs and edge cases, then fix any confirmed issues."*
+- **Targeted specialist & Thinking control:**
+  > *"Delegate a quick sanity check of `server/parser.py` to `Qwen/Qwen3.6-35B-A3B-Turbo` with `reasoning_effort="none"` (fast, no thinking), or send this stubborn algorithm bug to `role="coding"`."*
+- **Local image generation / editing:**
+  > *"Generate a 1K technical diagram using `flux-3-image-klein` with `enhance="true"`, then inspect the result."*
+
+### Specialist Tools Mode (Tiiny Lab Dropdown — Instant, No Restart)
+Open **Tiiny Lab** (`:9120/tiiny`) → **Live Delegation Monitor** → **Specialist Tools Mode**:
+- **`Consult Only` (Default):** Safe text-only advice and code review (zero disk writes).
+- **`Read-Only Tools`:** Specialist can autonomously call `read_file`, `list_dir`, and `grep_files` to verify symbols and cross-file references without editing anything.
+- **`Full Agent Tools`:** Specialist can read, edit/create files (`edit_file`, `write_file`), and run verification commands (`run_command`, 60s timeout) strictly sandboxed inside the project folder. An exact audit trail (`files_created`, `files_modified`, `commands_run`) is returned to the main model so it always knows what changed.
+
+### Live Delegation Monitor & Controls
+- Watch real-time **Specialist Thinking**, **Specialist Tool Activity**, and **Specialist Response** with live token counts & speed (`tok/s`), scrollable/resizable sticky-autoscroll panels, **Stop Delegation** (returns partial findings cleanly and frees the NPU in ~1s), and **Clear History**.
+- All input/output budgets automatically scale to the chosen model's real `declared_input_limit` (safe even for compact 16K–32K models).
+
+---
+
 ## Useful CLI Commands
 
 ```bash
