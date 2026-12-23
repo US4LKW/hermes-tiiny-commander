@@ -1873,12 +1873,16 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertFalse(old_unit.exists())
         self.assertIn(['disable', '--now', 'hermes-dashboard.service'], calls)
 
-        # 3. README documents v2.0.0 unified WebApp AND frozen legacy v1.0.0 tarball install
+        # 3. README documents v2.0.0 unified WebApp, User Guide manual, and no retired v1.0.0 links
         readme = (RELEASE_ROOT / 'README.md').read_text(encoding='utf-8')
         self.assertIn('v2.0.0', readme)
-        self.assertIn('releases/download/v1.0.0/hermes-tiiny-commander-v1.0.0.tar.gz', readme)
-        self.assertIn('desktop-plugins/tiiny-integration/plugin.js', readme)
-        self.assertIn('KV-Cache Protection', readme)
+        self.assertIn('docs/USER_GUIDE.md', readme)
+        self.assertNotIn('v1.0.0', readme)
+        self.assertTrue((RELEASE_ROOT / 'docs/USER_GUIDE.md').is_file())
+        self.assertIn('Tiiny Lab', readme)
+        self.assertIn('Auxiliary KV-Cache Shield', readme)
+        self.assertIn('tiiny_delegate', readme)
+        self.assertIn('Live Delegation Monitor', readme)
 
         # 4. Live NPU hardware telemetry in portable_gateway.py strips serial number `sn` & computes mem_percent
         import importlib.util
