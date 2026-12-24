@@ -1108,10 +1108,23 @@ function TiinyLabPage({ rest }) {
                         : `${allocPct}% / ${limitPct}% chat (${gw.image_npu_limit_percent ?? 85}% image · ${gw.available_headroom_percent ?? 0}% free)`
                     }),
                     jsx('div', {
-                      className: 'h-1.5 w-full overflow-hidden rounded-full bg-(--ui-border)',
+                      style: {
+                        height: '8px',
+                        width: '100%',
+                        maxWidth: '560px',
+                        borderRadius: '9999px',
+                        background: '#16a34a',
+                        border: '1px solid rgba(255,255,255,0.12)',
+                        overflow: 'hidden'
+                      },
                       children: jsx('div', {
-                        className: cn('h-full rounded-full transition-all', (hwRamPct ?? allocPct) >= limitPct - 5 ? 'bg-amber-500' : 'bg-emerald-500'),
-                        style: { width: `${Math.min(100, hwRamPct ?? allocPct)}%` }
+                        style: {
+                          height: '100%',
+                          width: `${Math.min(100, Math.max(0, hwRamPct ?? allocPct))}%`,
+                          background: '#ef4444',
+                          borderRadius: '9999px 0 0 9999px',
+                          transition: 'width 0.3s ease'
+                        }
                       })
                     }),
                     hw && (typeof hw.cpu_percent === 'number' || typeof hw.sys_mem_percent === 'number') ? jsx('div', {
@@ -1126,16 +1139,25 @@ function TiinyLabPage({ rest }) {
                       children: [
                         jsx('div', {
                           className: 'text-xs text-(--ui-text-secondary) tabular-nums',
-                          children: `Tiiny Storage: ${hw.storage.used_gb.toFixed(1)} / ${hw.storage.total_gb.toFixed(1)} GB (${Math.round(hw.storage.used_percent || 0)}% · ${hw.storage.free_gb.toFixed(1)} GB free)`
+                          children: `Tiiny Storage: ${hw.storage.used_gb.toFixed(1)} / ${hw.storage.total_gb.toFixed(1)} GB (${Math.round(hw.storage.used_percent || 0)}% used · ${hw.storage.free_gb.toFixed(1)} GB available)`
                         }),
                         jsx('div', {
-                          className: 'h-1.5 w-full overflow-hidden rounded-full bg-(--ui-border)',
+                          style: {
+                            height: '8px',
+                            width: '100%',
+                            maxWidth: '560px',
+                            borderRadius: '9999px',
+                            background: '#16a34a',
+                            border: '1px solid rgba(255,255,255,0.12)',
+                            overflow: 'hidden'
+                          },
                           children: jsx('div', {
                             style: {
                               height: '100%',
                               width: `${Math.min(100, Math.max(0, hw.storage.used_percent || 0))}%`,
-                              background: (hw.storage.used_percent || 0) >= 85 ? '#f59e0b' : '#3b82f6',
-                              borderRadius: '9999px'
+                              background: '#ef4444',
+                              borderRadius: '9999px 0 0 9999px',
+                              transition: 'width 0.3s ease'
                             }
                           })
                         })
