@@ -2626,6 +2626,12 @@ class UniversalInstallerTests(unittest.TestCase):
         rt.clear_live_progress()
         self.assertIsNone(rt.live_progress)
 
+        # Verify service.py forwards firmware/external_busy/live_progress in gateway_health
+        svc_src = (RELEASE_ROOT / 'plugins' / 'tiiny-integration' / 'service.py').read_text(encoding='utf-8')
+        self.assertIn("'device_firmware_version': health.get('device_firmware_version')", svc_src)
+        self.assertIn("'external_busy': bool(health.get('external_busy'))", svc_src)
+        self.assertIn("'live_progress': health.get('live_progress')", svc_src)
+
         # Verify plugin.js contains firmware header, external busy UI, and live progress indicators
         pjs = (RELEASE_ROOT / 'webapp_plugin' / 'tiiny-integration' / 'plugin.js').read_text(encoding='utf-8')
         self.assertIn('Tiiny AI Pocket LAB', pjs)
