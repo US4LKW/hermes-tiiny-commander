@@ -1269,10 +1269,33 @@ def make_handler(rt: GatewayRuntime) -> type[BaseHTTPRequestHandler]:
             hdrs = {'Content-Type': 'application/json', 'Accept': 'text/event-stream'}
             if rt.api_key:
                 hdrs['Authorization'] = f'Bearer {rt.api_key}'
+            stream_done = threading.Event()
+            client_aborted = threading.Event()
+
+            def _watch_client() -> None:
+                while not stream_done.wait(0.4):
+                    if _client_disconnected(self.connection):
+                        client_aborted.set()
+                        LOG.warning('Client disconnected during streaming %s; aborting upstream to free NPU!', path)
+                        try:
+                            up_sock = getattr(conn, 'sock', None)
+                            if up_sock is not None:
+                                try:
+                                    up_sock.shutdown(socket.SHUT_RDWR)
+                                except Exception:
+                                    pass
+                            conn.close()
+                        except Exception:
+                            pass
+                        return
+
+            watcher = threading.Thread(target=_watch_client, daemon=True, name='tiiny-stream-watch')
+            watcher.start()
             try:
                 conn.request('POST', path, body=raw_body, headers=hdrs)
                 up = conn.getresponse()
                 if up.status == 502 and not _retried_unlock and rt.maybe_unlock_device_on_502():
+                    stream_done.set()
                     conn.close()
                     self._proxy_stream(path, raw_body, _retried_unlock=True)
                     return
@@ -1287,7 +1310,12 @@ def make_handler(rt: GatewayRuntime) -> type[BaseHTTPRequestHandler]:
                         break
                     self.wfile.write(chunk)
                     self.wfile.flush()
+            except Exception:
+                if client_aborted.is_set():
+                    return
+                raise
             finally:
+                stream_done.set()
                 try:
                     conn.close()
                 except Exception:
