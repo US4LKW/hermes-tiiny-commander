@@ -261,6 +261,9 @@ class GatewayRuntime:
         self._fw_lock = threading.Lock()
         self._fw_fetched_at = 0.0
         self._fw_version: str | None = None
+        self._storage_lock = threading.Lock()
+        self._storage_fetched_at = 0.0
+        self._storage_cache: dict[str, Any] | None = None
 
     def _find_hermes_cli(self) -> str | None:
         found = shutil.which('hermes')
@@ -483,6 +486,37 @@ class GatewayRuntime:
                 self._fw_version = ver
             return self._fw_version
 
+    def fetch_device_storage(self) -> dict[str, Any] | None:
+        """Fetch Tiiny Pocket Lab storage stats from `/api/v1/sys/storage` (60s TTL cache)."""
+        now = time.monotonic()
+        with self._storage_lock:
+            if self._storage_fetched_at > 0 and (now - self._storage_fetched_at) < 60.0:
+                return self._storage_cache
+        storage: dict[str, Any] | None = None
+        try:
+            code, raw = self.upstream_json('/api/v1/sys/storage', timeout_s=2.5)
+            if code == 200 and isinstance(raw, dict):
+                data = raw.get('data') if isinstance(raw.get('data'), dict) else raw
+                total_b = data.get('total_bytes')
+                used_b = data.get('used_bytes')
+                rem_b = data.get('remaining_bytes')
+                if isinstance(total_b, (int, float)) and total_b > 0 and isinstance(used_b, (int, float)):
+                    gib = 1024.0 ** 3
+                    free_b = rem_b if isinstance(rem_b, (int, float)) else max(0.0, float(total_b) - float(used_b))
+                    storage = {
+                        'used_gb': round(float(used_b) / gib, 1),
+                        'total_gb': round(float(total_b) / gib, 1),
+                        'free_gb': round(float(free_b) / gib, 1),
+                        'used_percent': round(100.0 * float(used_b) / float(total_b), 1),
+                    }
+        except Exception:
+            storage = None
+        with self._storage_lock:
+            self._storage_fetched_at = time.monotonic()
+            if storage is not None:
+                self._storage_cache = storage
+            return self._storage_cache
+
     @staticmethod
     def _parse_active_occupants(raw_occ: Any) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -599,6 +633,7 @@ class GatewayRuntime:
                     'cpu_percent': round(float(cpu_obj['total_percent']), 1) if isinstance(cpu_obj.get('total_percent'), (int, float)) else None,
                     'sys_mem_percent': round(float(sys_mem_obj['usage_percent']), 1) if isinstance(sys_mem_obj.get('usage_percent'), (int, float)) else None,
                     'npu_status': str(npu_obj.get('status') or '') or None,
+                    'storage': self.fetch_device_storage(),
                 }
         except Exception:
             telemetry = None

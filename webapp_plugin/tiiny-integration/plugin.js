@@ -199,12 +199,23 @@ function TiinyStatusPill({ rest }) {
               ]
             }) : null,
             jsxs('div', {
-              className: 'grid grid-cols-2 gap-x-3 gap-y-0.5 tabular-nums',
+              className: 'space-y-0.5 tabular-nums',
               children: [
                 jsxs('div', {
+                  className: 'grid grid-cols-2 gap-x-3',
                   children: [
-                    jsx('span', { className: 'opacity-70', children: 'NPU Load: ' }),
-                    jsx('span', { className: 'font-semibold', children: utilPct !== null ? `${utilPct}%` : (gw.active ? 'Active' : '0%') })
+                    jsxs('div', {
+                      children: [
+                        jsx('span', { className: 'opacity-70', children: 'NPU Load: ' }),
+                        jsx('span', { className: 'font-semibold', children: utilPct !== null ? `${utilPct}%` : (gw.active ? 'Active' : '0%') })
+                      ]
+                    }),
+                    hw && typeof hw.cpu_percent === 'number' ? jsxs('div', {
+                      children: [
+                        jsx('span', { className: 'opacity-70', children: 'Device CPU: ' }),
+                        jsx('span', { className: 'font-medium', children: `${Math.round(hw.cpu_percent)}%` })
+                      ]
+                    }) : null
                   ]
                 }),
                 jsxs('div', {
@@ -213,21 +224,24 @@ function TiinyStatusPill({ rest }) {
                     jsx('span', {
                       className: 'font-semibold',
                       children: hasMem && hw.mem_used_mb != null && hw.mem_total_mb != null
-                        ? `${ramPct}% (${fmtGb(hw.mem_used_mb)}/${fmtGb(hw.mem_total_mb)} GB)`
+                        ? `${fmtGb(hw.mem_used_mb)} / ${fmtGb(hw.mem_total_mb)} GB (${ramPct}%)`
                         : `${alloc}% / ${limit}%`
                     })
                   ]
                 }),
-                hw && typeof hw.cpu_percent === 'number' ? jsxs('div', {
-                  children: [
-                    jsx('span', { className: 'opacity-70', children: 'Device CPU: ' }),
-                    jsx('span', { className: 'font-medium', children: `${Math.round(hw.cpu_percent)}%` })
-                  ]
-                }) : null,
                 hw && typeof hw.sys_mem_percent === 'number' ? jsxs('div', {
                   children: [
                     jsx('span', { className: 'opacity-70', children: 'Sys RAM: ' }),
                     jsx('span', { className: 'font-medium', children: `${Math.round(hw.sys_mem_percent)}%` })
+                  ]
+                }) : null,
+                hw && hw.storage && typeof hw.storage.used_gb === 'number' && typeof hw.storage.total_gb === 'number' ? jsxs('div', {
+                  children: [
+                    jsx('span', { className: 'opacity-70', children: 'Tiiny Storage: ' }),
+                    jsx('span', {
+                      className: 'font-medium',
+                      children: `${hw.storage.used_gb.toFixed(1)} / ${hw.storage.total_gb.toFixed(1)} GB (${Math.round(hw.storage.used_percent || 0)}%)`
+                    })
                   ]
                 }) : null
               ]
@@ -1086,11 +1100,11 @@ function TiinyLabPage({ rest }) {
                 jsxs('div', {
                   className: 'space-y-1.5',
                   children: [
-                    jsx('div', { className: 'text-xs text-(--ui-text-secondary)', children: 'Live NPU Load & RAM-NPU' }),
+                    jsx('div', { className: 'text-xs text-(--ui-text-secondary)', children: 'Live NPU, System & Storage' }),
                     jsx('div', {
                       className: 'font-medium tabular-nums',
                       children: hwUtilPct !== null && hwRamPct !== null
-                        ? `NPU ${hwUtilPct}% · RAM ${hwRamPct}% (${fmtGb(hw.mem_used_mb)}/${fmtGb(hw.mem_total_mb)} GB · limit ${limitPct}%)`
+                        ? `NPU ${hwUtilPct}% · NPU RAM ${fmtGb(hw.mem_used_mb)} / ${fmtGb(hw.mem_total_mb)} GB (${hwRamPct}% · limit ${limitPct}%)`
                         : `${allocPct}% / ${limitPct}% chat (${gw.image_npu_limit_percent ?? 85}% image · ${gw.available_headroom_percent ?? 0}% free)`
                     }),
                     jsx('div', {
@@ -1099,7 +1113,34 @@ function TiinyLabPage({ rest }) {
                         className: cn('h-full rounded-full transition-all', (hwRamPct ?? allocPct) >= limitPct - 5 ? 'bg-amber-500' : 'bg-emerald-500'),
                         style: { width: `${Math.min(100, hwRamPct ?? allocPct)}%` }
                       })
-                    })
+                    }),
+                    hw && (typeof hw.cpu_percent === 'number' || typeof hw.sys_mem_percent === 'number') ? jsx('div', {
+                      className: 'text-xs text-(--ui-text-secondary) tabular-nums',
+                      children: [
+                        typeof hw.cpu_percent === 'number' ? `Device CPU ${Math.round(hw.cpu_percent)}%` : null,
+                        typeof hw.sys_mem_percent === 'number' ? `Sys RAM ${Math.round(hw.sys_mem_percent)}%` : null
+                      ].filter(Boolean).join(' · ')
+                    }) : null,
+                    hw && hw.storage && typeof hw.storage.used_gb === 'number' && typeof hw.storage.total_gb === 'number' ? jsxs('div', {
+                      className: 'space-y-1 pt-0.5',
+                      children: [
+                        jsx('div', {
+                          className: 'text-xs text-(--ui-text-secondary) tabular-nums',
+                          children: `Tiiny Storage: ${hw.storage.used_gb.toFixed(1)} / ${hw.storage.total_gb.toFixed(1)} GB (${Math.round(hw.storage.used_percent || 0)}% · ${hw.storage.free_gb.toFixed(1)} GB free)`
+                        }),
+                        jsx('div', {
+                          className: 'h-1.5 w-full overflow-hidden rounded-full bg-(--ui-border)',
+                          children: jsx('div', {
+                            style: {
+                              height: '100%',
+                              width: `${Math.min(100, Math.max(0, hw.storage.used_percent || 0))}%`,
+                              background: (hw.storage.used_percent || 0) >= 85 ? '#f59e0b' : '#3b82f6',
+                              borderRadius: '9999px'
+                            }
+                          })
+                        })
+                      ]
+                    }) : null
                   ]
                 }),
                 jsxs('div', {
