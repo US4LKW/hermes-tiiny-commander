@@ -77,6 +77,45 @@ def _is_primary_chat_session(session_id: str | None, hermes_home: Path) -> bool:
     return sid.startswith('local-')
 
 
+def _is_reserved_auxiliary_model(target_model: str, store: Any) -> bool:
+    """Return True iff `target_model` is the currently enabled reserved Auxiliary KV-cache shield model."""
+    try:
+        aux_cfg = store.get_auxiliary_settings() if hasattr(store, 'get_auxiliary_settings') else None
+    except Exception:
+        return False
+    return bool(
+        isinstance(aux_cfg, dict)
+        and aux_cfg.get('enabled')
+        and aux_cfg.get('model')
+        and str(aux_cfg.get('model')).strip() == target_model
+    )
+
+
+def _session_recorded_model(session_id: str | None, hermes_home: Path) -> str | None:
+    """Return the `sessions.model` stored in state.db for `session_id`, or None if unavailable."""
+    sid = str(session_id or '').strip()
+    if not sid:
+        return None
+    db_path = hermes_home / 'state.db'
+    if not db_path.is_file():
+        return None
+    conn = None
+    try:
+        conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=0.5)
+        row = conn.execute('SELECT model FROM sessions WHERE id = ?', (sid,)).fetchone()
+        if row and isinstance(row[0], str) and row[0].strip():
+            return row[0].strip()
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return None
+
+
 def _maybe_remember_last_chat_model(
     target_model: str,
     *,
@@ -92,12 +131,18 @@ def _maybe_remember_last_chat_model(
             return
         if not hasattr(store, 'get_remember_last_chat_model') or not store.get_remember_last_chat_model():
             return
+        if _is_reserved_auxiliary_model(target_model, store):
+            return
         if rec is None or not rec.installed_ready:
             return
         if 'text' not in rec.routes or 'prompt_enhance' in rec.routes:
             return
         hhome = config_path.parent if config_path is not None else resolve_hermes_home()
-        if not _is_primary_chat_session(session_id, hhome):
+        sess_model = _session_recorded_model(session_id, hhome)
+        is_bg_aux_call = (not _is_primary_chat_session(session_id, hhome)) or (
+            bool(sess_model) and sess_model != target_model
+        )
+        if is_bg_aux_call:
             return
         cfg_p = config_path or (hhome / 'config.yaml')
         if not cfg_p.is_file() or cfg_p.is_symlink():
@@ -146,6 +191,8 @@ def _maybe_remember_reasoning_effort(
             return
         if not hasattr(store, 'get_remember_reasoning_effort') or not store.get_remember_reasoning_effort():
             return
+        if _is_reserved_auxiliary_model(target_model, store):
+            return
         if rec is None or not rec.installed_ready:
             return
         if 'text' not in rec.routes or 'prompt_enhance' in rec.routes:
@@ -154,7 +201,11 @@ def _maybe_remember_reasoning_effort(
         if not info['supported']:
             return
         hhome = config_path.parent if config_path is not None else resolve_hermes_home()
-        if not _is_primary_chat_session(session_id, hhome):
+        sess_model = _session_recorded_model(session_id, hhome)
+        is_bg_aux_call = (not _is_primary_chat_session(session_id, hhome)) or (
+            bool(sess_model) and sess_model != target_model
+        )
+        if is_bg_aux_call:
             return
 
         extra_body = request.get('extra_body') if isinstance(request.get('extra_body'), dict) else {}
@@ -392,7 +443,11 @@ def rewrite_tiiny_request(
         and rec is not None
     ):
         hhome = config_path.parent if config_path is not None else resolve_hermes_home()
-        if not _is_primary_chat_session(session_id, hhome):
+        sess_model = _session_recorded_model(session_id, hhome)
+        is_bg_aux_call = (not _is_primary_chat_session(session_id, hhome)) or (
+            bool(sess_model) and sess_model != target_model
+        )
+        if is_bg_aux_call:
             if not rec.resident:
                 resident_ids = reg.resident_models()
                 resident_npu = sum(float(reg.records[m].npu_usage or 0.0) for m in resident_ids if m in reg.records)

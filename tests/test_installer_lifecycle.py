@@ -1790,6 +1790,27 @@ class UniversalInstallerTests(unittest.TestCase):
         )
         self.assertEqual(svc.read_default_model_from_config(def_cfg), 'Qwen/Qwen3-Coder-Next')
 
+        # Reserved auxiliary model MUST NOT overwrite model.default or agent.reasoning_effort
+        # even when Hermes background_review shares the parent's primary `local-...` session_id!
+        pstore_def.set_auxiliary_settings(enabled=True, model='Qwen/Qwen3.5-9B-Turbo', keep_resident=True)
+        svc.set_default_reasoning_effort_in_config(def_cfg, 'low', registry=reg_def)
+        mw.rewrite_tiiny_request(
+            {
+                'model': 'Qwen/Qwen3.5-9B-Turbo',
+                'reasoning_effort': 'none',
+                'messages': [{'role': 'user', 'content': 'background review'}],
+            },
+            model='Qwen/Qwen3.5-9B-Turbo',
+            base_url='http://127.0.0.1:8767/v1',
+            session_id='local-primary-1',
+            profile_store=pstore_def,
+            registry=reg_def,
+            config_path=def_cfg,
+        )
+        self.assertEqual(svc.read_default_model_from_config(def_cfg), 'Qwen/Qwen3-Coder-Next')
+        self.assertEqual(svc.read_default_reasoning_effort_from_config(def_cfg), 'low')
+        pstore_def.set_auxiliary_settings(enabled=False)
+
         # Disabling remember_last_chat_model pins default model even on primary switch
         svc.manage_default_model(remember_last_chat_model=False, profile_path=def_prof, config_path=def_cfg)
         mw.rewrite_tiiny_request(
