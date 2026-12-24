@@ -53,6 +53,8 @@ DEFAULT_AUXILIARY_KEEP_RESIDENT = True
 VALID_REASONING_EFFORT_VALUES = frozenset(('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'))
 VALID_DELEGATE_TOOLS_MODES = frozenset(('consult_only', 'read_only', 'full_agent'))
 DEFAULT_DELEGATE_TOOLS_MODE = 'consult_only'
+VALID_EXTERNAL_BUSY_POLICIES = frozenset(('notify_fast', 'wait_queue'))
+DEFAULT_EXTERNAL_BUSY_POLICY = 'notify_fast'
 
 
 def _validate_npu_limit(value: Any, *, code: str) -> float:
@@ -292,6 +294,7 @@ class ModelProfileStore:
             'auxiliary_keep_resident': DEFAULT_AUXILIARY_KEEP_RESIDENT,
             'auxiliary_reasoning_effort': None,
             'delegate_tools_mode': DEFAULT_DELEGATE_TOOLS_MODE,
+            'external_busy_policy': DEFAULT_EXTERNAL_BUSY_POLICY,
         }
         if not self.path.exists():
             return {'schema': 1, 'gateway_settings': dict(default_gw), 'models': {}}
@@ -353,6 +356,8 @@ class ModelProfileStore:
             aux_reason = raw_aux_reason.strip().lower()
         raw_del_mode = str(gw_set.get('delegate_tools_mode', DEFAULT_DELEGATE_TOOLS_MODE) or '').strip().lower()
         del_mode = raw_del_mode if raw_del_mode in VALID_DELEGATE_TOOLS_MODES else DEFAULT_DELEGATE_TOOLS_MODE
+        raw_ext_pol = str(gw_set.get('external_busy_policy', DEFAULT_EXTERNAL_BUSY_POLICY) or '').strip().lower()
+        ext_pol = raw_ext_pol if raw_ext_pol in VALID_EXTERNAL_BUSY_POLICIES else DEFAULT_EXTERNAL_BUSY_POLICY
         return {
             'schema': 1,
             'gateway_settings': {
@@ -368,6 +373,7 @@ class ModelProfileStore:
                 'auxiliary_keep_resident': aux_keep,
                 'auxiliary_reasoning_effort': aux_reason,
                 'delegate_tools_mode': del_mode,
+                'external_busy_policy': ext_pol,
             },
             'models': copy.deepcopy(raw['models']),
         }
@@ -435,6 +441,18 @@ class ModelProfileStore:
             'reasoning_effort': gw.get('auxiliary_reasoning_effort'),
         }
 
+    def get_external_busy_policy(self) -> str:
+        val = str(self._load_doc()['gateway_settings'].get('external_busy_policy', DEFAULT_EXTERNAL_BUSY_POLICY)).strip().lower()
+        return val if val in VALID_EXTERNAL_BUSY_POLICIES else DEFAULT_EXTERNAL_BUSY_POLICY
+
+    def set_external_busy_policy(self, policy: str) -> str:
+        norm = str(policy or '').strip().lower()
+        need(norm in VALID_EXTERNAL_BUSY_POLICIES, f'INVALID_EXTERNAL_BUSY_POLICY:{norm}')
+        doc = self._load_doc()
+        doc['gateway_settings']['external_busy_policy'] = norm
+        self._write_locked(doc)
+        return norm
+
     def set_auxiliary_settings(
         self,
         *,
@@ -471,6 +489,18 @@ class ModelProfileStore:
             'keep_resident': bool(gw.get('auxiliary_keep_resident', DEFAULT_AUXILIARY_KEEP_RESIDENT)),
             'reasoning_effort': gw.get('auxiliary_reasoning_effort'),
         }
+
+    def get_external_busy_policy(self) -> str:
+        val = str(self._load_doc()['gateway_settings'].get('external_busy_policy', DEFAULT_EXTERNAL_BUSY_POLICY)).strip().lower()
+        return val if val in VALID_EXTERNAL_BUSY_POLICIES else DEFAULT_EXTERNAL_BUSY_POLICY
+
+    def set_external_busy_policy(self, policy: str) -> str:
+        norm = str(policy or '').strip().lower()
+        need(norm in VALID_EXTERNAL_BUSY_POLICIES, f'INVALID_EXTERNAL_BUSY_POLICY:{norm}')
+        doc = self._load_doc()
+        doc['gateway_settings']['external_busy_policy'] = norm
+        self._write_locked(doc)
+        return norm
 
     def _write_locked(self, doc: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

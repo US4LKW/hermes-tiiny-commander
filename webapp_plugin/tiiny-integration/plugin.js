@@ -70,7 +70,7 @@ function TiinyStatusPill({ rest }) {
   const { data: status } = useQuery({
     queryKey: STATUS_KEY,
     queryFn: () => rest('/status'),
-    refetchInterval: 5_000,
+    refetchInterval: 3_000,
     retry: 1
   })
 
@@ -79,24 +79,45 @@ function TiinyStatusPill({ rest }) {
   const gw = status.gateway_health || {}
   const hw = status.hardware || null
   const aux = status.auxiliary || {}
+  const fwVer = gw.device_firmware_version ? String(gw.device_firmware_version).trim() : ''
+  const extBusy = Boolean(gw.external_busy)
+  const extOcc = Array.isArray(gw.external_occupants) ? gw.external_occupants : []
+  const liveProg = gw.live_progress && gw.live_progress.active ? gw.live_progress : null
   const alloc = Math.round(gw.resident_allocated_percent || 0)
   const limit = Math.round(gw.npu_limit_percent || 95)
   const hasUtil = hw && typeof hw.util_percent === 'number'
   const hasMem = hw && typeof hw.mem_percent === 'number'
   const utilPct = hasUtil ? Math.round(hw.util_percent) : null
   const ramPct = hasMem ? Math.round(hw.mem_percent) : alloc
-  const isBusy = Boolean(gw.active || (utilPct !== null && utilPct >= 15))
-  const tone = !gw.ok ? 'error' : (isBusy || ramPct >= limit - 5 ? 'warning' : 'success')
+  const isBusy = Boolean(gw.active || extBusy || liveProg || (utilPct !== null && utilPct >= 15))
+  const tone = !gw.ok ? 'error' : (extBusy || isBusy || ramPct >= limit - 5 ? 'warning' : 'success')
   const modeLabel = status.residency_mode === 'single_model' ? 'Single-Model' : 'Multi-Model Fit'
-  const phaseLabel = gw.active ? `Busy (${gw.phase || 'active'}${gw.queued ? `, Q:${gw.queued}` : ''})` : 'Idle'
+  const phaseLabel = extBusy
+    ? `External Busy (${extOcc[0]?.display_type || extOcc[0]?.app_id || 'Other App'})`
+    : (liveProg
+        ? `${liveProg.phase === 'loading' ? 'Loading' : (liveProg.phase === 'image' ? 'Rendering Image' : (liveProg.phase === 'waiting_external' ? 'Waiting External' : liveProg.phase))}${liveProg.percent != null ? ` ${Math.round(liveProg.percent)}%` : ''}`
+        : (gw.active ? `Busy (${gw.phase || 'active'}${gw.queued ? `, Q:${gw.queued}` : ''})` : 'Idle'))
   const resModels = status.resident_models || []
   const actDel = status.active_delegation && status.active_delegation.status === 'running' ? status.active_delegation : null
+  const hwSuffix = hasUtil ? `NPU ${utilPct}% · RAM ${ramPct}%` : `RAM ${ramPct}%`
   const basePillText = hasUtil
     ? `Tiiny NPU ${utilPct}% · RAM ${ramPct}%`
     : `Tiiny RAM ${ramPct}% · ${gw.active ? 'Busy' : 'Idle'}`
-  const pillText = actDel
-    ? `Delegate · ${shortModelName(actDel.model_used)} (${actDel.phase || 'running'} ${Math.round(actDel.elapsed_seconds || 0)}s) · NPU ${utilPct !== null ? `${utilPct}%` : `${ramPct}%`}`
-    : basePillText
+  let pillText = basePillText
+  if (actDel) {
+    pillText = `Delegate · ${shortModelName(actDel.model_used)} (${actDel.phase || 'running'} ${Math.round(actDel.elapsed_seconds || 0)}s) · ${hwSuffix}`
+  } else if (liveProg) {
+    const pctTag = liveProg.percent != null ? ` ${Math.round(liveProg.percent)}%` : ''
+    if (liveProg.phase === 'loading') {
+      pillText = `Loading ${shortModelName(liveProg.model)}${pctTag} · ${hwSuffix}`
+    } else if (liveProg.phase === 'image') {
+      pillText = `Rendering image${pctTag} · ${hwSuffix}`
+    } else if (liveProg.phase === 'waiting_external') {
+      pillText = `Waiting External · ${hwSuffix}`
+    }
+  } else if (extBusy) {
+    pillText = `Tiiny External Busy · ${hwSuffix}`
+  }
 
   const auxSummary = aux.paused_by_single_model
     ? 'Paused (Single-Model mode)'
@@ -111,6 +132,7 @@ function TiinyStatusPill({ rest }) {
         children: jsxs('button', {
           type: 'button',
           onClick: () => host.navigate('/tiiny'),
+          style: extBusy ? { color: '#f59e0b' } : undefined,
           className: cn(
             'inline-flex h-full items-center gap-1.5 rounded-none px-2 text-[0.6875rem] tabular-nums transition-colors',
             'text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground'
@@ -130,12 +152,52 @@ function TiinyStatusPill({ rest }) {
           className: 'space-y-1.5',
           children: [
             jsxs('div', {
-              className: 'flex items-center justify-between gap-2 border-b border-current/15 pb-1 font-semibold',
+              className: 'border-b border-current/15 pb-1.5 space-y-0.5',
               children: [
-                jsx('span', { children: 'Tiiny Pocket Lab' }),
-                jsx('span', { className: 'opacity-80 font-normal', children: `${phaseLabel} · ${modeLabel}` })
+                jsx('div', {
+                  className: 'font-semibold',
+                  children: fwVer ? `Tiiny AI Pocket LAB v${fwVer}` : 'Tiiny AI Pocket LAB'
+                }),
+                jsx('div', {
+                  className: 'opacity-80 font-normal text-[11px]',
+                  style: extBusy ? { color: '#d97706', fontWeight: 600 } : undefined,
+                  children: `${phaseLabel} · ${modeLabel}`
+                })
               ]
             }),
+            extBusy && extOcc.length ? jsxs('div', {
+              className: 'rounded border px-2 py-1 space-y-0.5',
+              style: { borderColor: 'rgba(245, 158, 11, 0.45)', background: 'rgba(245, 158, 11, 0.12)' },
+              children: [
+                jsx('div', { className: 'font-semibold text-[11px]', style: { color: '#d97706' }, children: 'Occupied by Another Agent / App:' }),
+                ...extOcc.slice(0, 3).map((o, idx) => jsx('div', {
+                  key: idx,
+                  className: 'font-mono text-[11px] truncate',
+                  children: `• ${o.display_type || o.app_id || 'External'}${o.model_name ? ` · ${shortModelName(o.model_name)}` : ''} (${o.modality || 'task'})`
+                }))
+              ]
+            }) : null,
+            liveProg ? jsxs('div', {
+              className: 'rounded border border-current/15 px-2 py-1 space-y-1',
+              children: [
+                jsxs('div', {
+                  className: 'flex items-center justify-between gap-2 text-[11px]',
+                  children: [
+                    jsx('span', {
+                      className: 'font-medium truncate',
+                      children: `${liveProg.phase === 'loading' ? 'Loading' : (liveProg.phase === 'image' ? 'Rendering' : 'Activity')}: ${shortModelName(liveProg.model)}`
+                    }),
+                    liveProg.percent != null ? jsx('span', { className: 'font-semibold tabular-nums', children: `${Math.round(liveProg.percent)}%` }) : null
+                  ]
+                }),
+                liveProg.percent != null ? jsx('div', {
+                  style: { height: '5px', width: '100%', borderRadius: '9999px', background: 'rgba(128,128,128,0.25)', overflow: 'hidden' },
+                  children: jsx('div', {
+                    style: { height: '100%', width: `${Math.max(2, Math.min(100, liveProg.percent))}%`, background: '#3b82f6', borderRadius: '9999px', transition: 'width 0.25s ease' }
+                  })
+                }) : null
+              ]
+            }) : null,
             jsxs('div', {
               className: 'grid grid-cols-2 gap-x-3 gap-y-0.5 tabular-nums',
               children: [
@@ -788,10 +850,24 @@ function TiinyLabPage({ rest }) {
     })
   }
 
+  function updateExternalBusyPolicy(nextPolicy) {
+    postAction('/external-busy-policy', { external_busy_policy: nextPolicy }, res => {
+      const desc = res.external_busy_policy === 'wait_queue'
+        ? 'Wait in Queue — Hermes will wait until the external task finishes.'
+        : 'Notify & Reject (4s grace) — Hermes will report immediately when another app occupies Tiiny.'
+      setNotice(`External Busy Policy: ${desc}`)
+    })
+  }
+
   const gw = (status && status.gateway_health) || {}
   const hw = (status && status.hardware) || null
   const ch = (status && status.config_health) || {}
   const aux = (status && status.auxiliary) || {}
+  const fwVer = gw.device_firmware_version ? String(gw.device_firmware_version).trim() : ''
+  const extBusy = Boolean(gw.external_busy)
+  const extOcc = Array.isArray(gw.external_occupants) ? gw.external_occupants : []
+  const liveProg = gw.live_progress && gw.live_progress.active ? gw.live_progress : null
+  const externalBusyPolicy = (status && status.external_busy_policy) || gw.external_busy_policy || 'notify_fast'
   const residencyMode = (status && status.residency_mode) || 'multi_fit'
   const defaultModel = (status && status.default_model) || ''
   const defaultReasoning = (status && status.default_reasoning_effort) || ''
@@ -853,7 +929,7 @@ function TiinyLabPage({ rest }) {
                   className: 'flex flex-wrap items-center gap-2',
                   children: [
                     jsx(Codicon, { name: 'server', size: '1.1rem' }),
-                    jsx('h1', { className: 'text-xl font-semibold tracking-tight', children: 'Tiiny Pocket Lab' }),
+                    jsx('h1', { className: 'text-xl font-semibold tracking-tight', children: fwVer ? `Tiiny AI Pocket LAB v${fwVer}` : 'Tiiny AI Pocket LAB' }),
                     jsx(Badge, { variant: 'outline', children: 'Native WebApp' }),
                     jsx(Badge, { variant: 'secondary', children: 'llm_request Middleware Active' })
                   ]
@@ -903,27 +979,105 @@ function TiinyLabPage({ rest }) {
                 jsxs('div', {
                   className: 'flex items-center gap-2',
                   children: [
-                    jsx(StatusDot, { tone: gw.ok ? 'success' : 'error', size: 'sm' }),
+                    jsx(StatusDot, { tone: !gw.ok ? 'error' : (extBusy || gw.active || liveProg ? 'warning' : 'success'), size: 'sm' }),
                     jsx('span', { className: 'text-sm font-semibold', children: `Tiiny Gateway v${gw.version || '?'}` }),
-                    jsx(Badge, { variant: gw.ok ? 'default' : 'destructive', children: gw.ok ? `IDLE / OK (${gw.phase || 'idle'})` : 'UNHEALTHY' })
+                    jsx(Badge, {
+                      variant: !gw.ok ? 'destructive' : (extBusy ? 'outline' : 'default'),
+                      style: extBusy ? { borderColor: 'rgba(245, 158, 11, 0.6)', color: '#f59e0b' } : undefined,
+                      children: !gw.ok
+                        ? 'UNHEALTHY'
+                        : (extBusy
+                            ? 'EXTERNAL BUSY'
+                            : (liveProg
+                                ? `${(liveProg.phase || 'WORKING').toUpperCase()}${liveProg.percent != null ? ` ${Math.round(liveProg.percent)}%` : ''}`
+                                : (gw.active ? `BUSY (${gw.phase || 'active'})` : 'IDLE / OK')))
+                    })
                   ]
                 }),
                 jsxs('div', {
-                  className: 'flex items-center gap-2',
+                  className: 'flex flex-wrap items-center gap-3',
                   children: [
-                    jsx('span', { className: 'text-xs text-(--ui-text-secondary)', children: 'NPU Mode:' }),
-                    jsx(SegmentedControl, {
-                      value: residencyMode,
-                      onChange: val => { if (!busy && val !== residencyMode) switchMode(val) },
-                      options: [
-                        { id: 'multi_fit', label: 'Multi-Model Fit' },
-                        { id: 'single_model', label: 'Single-Model Only' }
+                    jsxs('div', {
+                      className: 'flex items-center gap-2',
+                      children: [
+                        jsx('span', { className: 'text-xs text-(--ui-text-secondary)', children: 'NPU Mode:' }),
+                        jsx(SegmentedControl, {
+                          value: residencyMode,
+                          onChange: val => { if (!busy && val !== residencyMode) switchMode(val) },
+                          options: [
+                            { id: 'multi_fit', label: 'Multi-Model Fit' },
+                            { id: 'single_model', label: 'Single-Model Only' }
+                          ]
+                        })
+                      ]
+                    }),
+                    jsxs('div', {
+                      className: 'flex items-center gap-2',
+                      children: [
+                        jsx('span', { className: 'text-xs text-(--ui-text-secondary)', children: 'External Busy:' }),
+                        jsx(SegmentedControl, {
+                          value: externalBusyPolicy,
+                          onChange: val => { if (!busy && val !== externalBusyPolicy) updateExternalBusyPolicy(val) },
+                          options: [
+                            { id: 'notify_fast', label: 'Notify (4s)' },
+                            { id: 'wait_queue', label: 'Wait' }
+                          ]
+                        })
                       ]
                     })
                   ]
                 })
               ]
             }),
+
+            // Live External Client Banner (when another app / agent occupies Tiiny NPU)
+            extBusy && extOcc.length ? jsxs('div', {
+              className: 'rounded-lg border px-3 py-2.5 text-xs space-y-1.5',
+              style: { borderColor: 'rgba(245, 158, 11, 0.5)', background: 'rgba(245, 158, 11, 0.10)' },
+              children: [
+                jsxs('div', {
+                  className: 'flex flex-wrap items-center justify-between gap-2',
+                  children: [
+                    jsx('span', { className: 'font-semibold', style: { color: '#f59e0b' }, children: 'Tiiny NPU is currently occupied by another agent / app' }),
+                    jsx('span', { className: 'text-(--ui-text-secondary)', children: externalBusyPolicy === 'notify_fast' ? 'New Hermes chats will report busy after 4s grace' : 'New Hermes chats will wait in queue' })
+                  ]
+                }),
+                jsxs('div', {
+                  className: 'space-y-0.5 font-mono text-[11px]',
+                  children: extOcc.map((o, idx) => {
+                    const elSec = o.started_at ? Math.max(0, Math.round(Date.now() / 1000 - o.started_at)) : null
+                    return jsx('div', {
+                      key: idx,
+                      children: `• ${o.display_type || o.app_id || 'External'}${o.model_name ? ` · ${o.model_name}` : ''} (${o.modality || 'task'}${elSec != null && elSec < 86400 ? ` · ${elSec}s` : ''})`
+                    })
+                  })
+                })
+              ]
+            }) : null,
+
+            // Live Model Loading / Image Render Progress Banner
+            liveProg ? jsxs('div', {
+              className: 'rounded-lg border border-blue-500/35 bg-blue-500/10 px-3 py-2.5 text-xs space-y-1.5',
+              children: [
+                jsxs('div', {
+                  className: 'flex items-center justify-between gap-2',
+                  children: [
+                    jsx('span', {
+                      className: 'font-semibold',
+                      children: `${liveProg.phase === 'loading' ? 'Loading model into NPU' : (liveProg.phase === 'image' ? 'Rendering image' : 'Waiting for external task')}: ${liveProg.model || ''}`
+                    }),
+                    liveProg.percent != null ? jsx('span', { className: 'font-mono font-semibold tabular-nums', children: `${Math.round(liveProg.percent)}%` }) : null
+                  ]
+                }),
+                liveProg.message ? jsx('div', { className: 'text-[11px] text-(--ui-text-secondary)', children: liveProg.message }) : null,
+                liveProg.percent != null ? jsx('div', {
+                  style: { height: '6px', width: '100%', borderRadius: '9999px', background: 'rgba(128,128,128,0.25)', overflow: 'hidden' },
+                  children: jsx('div', {
+                    style: { height: '100%', width: `${Math.max(2, Math.min(100, liveProg.percent))}%`, background: '#3b82f6', borderRadius: '9999px', transition: 'width 0.25s ease' }
+                  })
+                }) : null
+              ]
+            }) : null,
 
             // Telemetry grid
             jsxs('div', {

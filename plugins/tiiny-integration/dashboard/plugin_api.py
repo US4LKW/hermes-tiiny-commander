@@ -236,6 +236,11 @@ class DelegateModeBody(BaseModel):
     delegate_tools_mode: str
 
 
+class ExternalBusyPolicyBody(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    external_busy_policy: str
+
+
 @router.get('/delegate-mode')
 def api_get_delegate_mode() -> dict[str, Any]:
     return _svc.manage_delegate_tools_mode()
@@ -246,6 +251,19 @@ def api_set_delegate_mode(body: DelegateModeBody) -> dict[str, Any]:
     res = _svc.manage_delegate_tools_mode(mode=body.delegate_tools_mode)
     if not res.get('ok'):
         raise HTTPException(status_code=422, detail=res.get('error', 'Invalid delegate tools mode'))
+    return res
+
+
+@router.get('/external-busy-policy')
+def api_get_external_busy_policy() -> dict[str, Any]:
+    return _svc.manage_external_busy_policy()
+
+
+@router.post('/external-busy-policy')
+def api_set_external_busy_policy(body: ExternalBusyPolicyBody) -> dict[str, Any]:
+    res = _svc.manage_external_busy_policy(policy=body.external_busy_policy)
+    if not res.get('ok'):
+        raise HTTPException(status_code=422, detail=res.get('error', 'Invalid external busy policy'))
     return res
 
 

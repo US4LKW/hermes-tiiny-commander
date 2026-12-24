@@ -40,6 +40,7 @@ from .core.model_profiles import (
     DEFAULT_AUXILIARY_ENABLED,
     DEFAULT_AUXILIARY_KEEP_RESIDENT,
     DEFAULT_DELEGATE_TOOLS_MODE,
+    DEFAULT_EXTERNAL_BUSY_POLICY,
     DEFAULT_HERMES_TOOL_TIMEOUT_SECONDS,
     DEFAULT_IMAGE_TIMEOUT_SECONDS,
     DEFAULT_NPU_CHAT_LIMIT_PERCENT,
@@ -48,6 +49,7 @@ from .core.model_profiles import (
     DEFAULT_REMEMBER_REASONING_EFFORT,
     ModelProfileStore,
     VALID_DELEGATE_TOOLS_MODES,
+    VALID_EXTERNAL_BUSY_POLICIES,
     recommended_preset_for_model,
 )
 
@@ -265,6 +267,7 @@ def get_tiiny_status(
             'gateway_url': gw.base_url,
             'active_delegation': active_deleg,
             'delegate_tools_mode': store.get_delegate_tools_mode(),
+            'external_busy_policy': store.get_external_busy_policy(),
             'default_model': default_model,
             'default_reasoning_effort': default_reasoning_effort,
             'default_reasoning_options': default_reasoning_options,
@@ -1078,6 +1081,42 @@ def manage_delegate_tools_mode(
             'delegate_tools_mode': saved,
             'valid_modes': sorted(VALID_DELEGATE_TOOLS_MODES),
             'default': DEFAULT_DELEGATE_TOOLS_MODE,
+            'updated': True,
+        }
+    except (OSError, ValueError) as exc:
+        return {'ok': False, 'error_code': type(exc).__name__, 'error': str(exc)}
+
+
+def manage_external_busy_policy(
+    *,
+    policy: str | None = None,
+    profile_path: Path | None = None,
+) -> dict[str, Any]:
+    """Read or update external NPU busy behavior (`notify_fast` [default] or `wait_queue`)."""
+    try:
+        store = resolve_profile_store(profile_path)
+        if policy is None:
+            cur = store.get_external_busy_policy()
+            return {
+                'ok': True,
+                'external_busy_policy': cur,
+                'valid_policies': sorted(VALID_EXTERNAL_BUSY_POLICIES),
+                'default': DEFAULT_EXTERNAL_BUSY_POLICY,
+                'updated': False,
+            }
+        norm = str(policy).strip().lower()
+        if norm not in VALID_EXTERNAL_BUSY_POLICIES:
+            return {
+                'ok': False,
+                'error_code': 'INVALID_EXTERNAL_BUSY_POLICY',
+                'error': f'Invalid policy {policy!r}. Expected one of: notify_fast, wait_queue.',
+            }
+        saved = store.set_external_busy_policy(norm)
+        return {
+            'ok': True,
+            'external_busy_policy': saved,
+            'valid_policies': sorted(VALID_EXTERNAL_BUSY_POLICIES),
+            'default': DEFAULT_EXTERNAL_BUSY_POLICY,
             'updated': True,
         }
     except (OSError, ValueError) as exc:

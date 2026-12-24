@@ -2559,6 +2559,81 @@ class UniversalInstallerTests(unittest.TestCase):
         # Reset back to consult_only default
         svc.manage_delegate_tools_mode(mode='consult_only', profile_path=d_prof)
 
+    def test_20_external_busy_live_progress_and_firmware_version(self) -> None:
+        """Verify firmware version, external_busy occupants/policy, live_progress, and UI wiring."""
+        import importlib.util
+        sys.path.insert(0, str(RELEASE_ROOT / 'gateway'))
+        import portable_gateway as pg  # type: ignore
+
+        pkg_name = 'tiiny_integration_t20'
+        pkg_dir = RELEASE_ROOT / 'plugins' / 'tiiny-integration'
+        spec = importlib.util.spec_from_file_location(pkg_name, pkg_dir / '__init__.py', submodule_search_locations=[str(pkg_dir)])
+        pkg_mod = importlib.util.module_from_spec(spec)
+        sys.modules[pkg_name] = pkg_mod
+        svc_spec = importlib.util.spec_from_file_location(f'{pkg_name}.service', pkg_dir / 'service.py')
+        svc = importlib.util.module_from_spec(svc_spec)
+        sys.modules[f'{pkg_name}.service'] = svc
+        svc_spec.loader.exec_module(svc)
+
+        prof = self.tmp / 'ext_busy_profiles.json'
+        # Default policy is notify_fast
+        r0 = svc.manage_external_busy_policy(profile_path=prof)
+        self.assertTrue(r0['ok'])
+        self.assertEqual(r0['external_busy_policy'], 'notify_fast')
+        r1 = svc.manage_external_busy_policy(policy='wait_queue', profile_path=prof)
+        self.assertTrue(r1['ok'])
+        self.assertEqual(r1['external_busy_policy'], 'wait_queue')
+        self.assertFalse(svc.manage_external_busy_policy(policy='bogus', profile_path=prof)['ok'])
+        svc.manage_external_busy_policy(policy='notify_fast', profile_path=prof)
+
+        # Occupants parser extracts active tasks and ignores idle entries
+        sample_occ = [
+            {
+                'app_id': 'API',
+                'activate_model': [
+                    {
+                        'model_name': 'Qwen/Qwen3.5-9B-Turbo',
+                        'active_request_count': 1,
+                        'active_tasks': [
+                            {'task_type': 'API', 'app_id': 'API', 'modality': 'chat', 'started_at': 1700000000.0, 'display_type': 'TiinyApp'}
+                        ],
+                    },
+                    {
+                        'model_name': 'Idle/Model',
+                        'active_request_count': 0,
+                        'active_tasks': [],
+                    },
+                ],
+            }
+        ]
+        parsed = pg.GatewayRuntime._parse_active_occupants(sample_occ)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]['display_type'], 'TiinyApp')
+        self.assertEqual(parsed[0]['model_name'], 'Qwen/Qwen3.5-9B-Turbo')
+        self.assertEqual(parsed[0]['modality'], 'chat')
+
+        # Live progress & health_dict contract
+        rt = pg.GatewayRuntime(
+            device_url='http://127.0.0.1:1',
+            api_key='',
+            client_keys=set(),
+            state_dir=self.tmp / 'gw_state_20',
+            profile_path=prof,
+        )
+        rt.set_live_progress('loading', 'Qwen/Qwen3-Coder-Next', percent=65.4, message='Loading weights')
+        self.assertEqual(rt.live_progress['percent'], 65.4)
+        self.assertEqual(rt.live_progress['phase'], 'loading')
+        rt.clear_live_progress()
+        self.assertIsNone(rt.live_progress)
+
+        # Verify plugin.js contains firmware header, external busy UI, and live progress indicators
+        pjs = (RELEASE_ROOT / 'webapp_plugin' / 'tiiny-integration' / 'plugin.js').read_text(encoding='utf-8')
+        self.assertIn('Tiiny AI Pocket LAB', pjs)
+        self.assertIn('Tiiny External Busy', pjs)
+        self.assertIn('/external-busy-policy', pjs)
+        self.assertIn('Rendering image', pjs)
+        self.assertIn('Loading model into NPU', pjs)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

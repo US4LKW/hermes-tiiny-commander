@@ -242,6 +242,7 @@ class GatewayRuntime:
         self._cached_limits: tuple[float, float] = (self.npu_limit, self.image_npu_limit)
         self._cached_residency_mode: str = 'multi_fit'
         self._cached_image_timeout_s: float = 1500.0
+        self._cached_external_busy_policy: str = 'notify_fast'
         self.journal = ReceiptJournal(state_dir)
         self.npu_lock = threading.Lock()
         self.state_lock = threading.Lock()
@@ -250,11 +251,16 @@ class GatewayRuntime:
         self.phase = 'idle'
         self.request_id: str | None = None
         self.uncertain = False
+        self.live_progress: dict[str, Any] | None = None
         self._unlock_lock = threading.Lock()
         self._last_unlock_at = 0.0
         self._hw_lock = threading.Lock()
         self._hw_fetched_at = 0.0
         self._hw_cache: dict[str, Any] | None = None
+        self._occ_cache: list[dict[str, Any]] = []
+        self._fw_lock = threading.Lock()
+        self._fw_fetched_at = 0.0
+        self._fw_version: str | None = None
 
     def _find_hermes_cli(self) -> str | None:
         found = shutil.which('hermes')
@@ -366,6 +372,7 @@ class GatewayRuntime:
                 img_lim = self.image_npu_limit
                 res_mode = 'multi_fit'
                 img_to = 1500.0
+                ext_pol = 'notify_fast'
                 if isinstance(gw, dict):
                     c = gw.get('npu_chat_limit_percent')
                     if isinstance(c, (int, float)) and not isinstance(c, bool) and 50.0 <= float(c) <= 100.0:
@@ -379,15 +386,21 @@ class GatewayRuntime:
                     ito = gw.get('image_generation_timeout_seconds')
                     if isinstance(ito, (int, float)) and not isinstance(ito, bool) and 120.0 <= float(ito) <= 3600.0:
                         img_to = float(int(round(float(ito))))
+                    ep = str(gw.get('external_busy_policy') or '').strip().lower()
+                    if ep in ('notify_fast', 'wait_queue'):
+                        ext_pol = ep
                 if (chat_lim, img_lim) != self._cached_limits:
                     LOG.info('Applied live NPU limits: chat=%.1f%% image=%.1f%%', chat_lim, img_lim)
                 if res_mode != self._cached_residency_mode:
                     LOG.info('Applied live NPU residency mode: %s', res_mode)
                 if img_to != self._cached_image_timeout_s:
                     LOG.info('Applied live image generation timeout: %.0fs', img_to)
+                if ext_pol != self._cached_external_busy_policy:
+                    LOG.info('Applied live external busy policy: %s', ext_pol)
                 self._cached_limits = (chat_lim, img_lim)
                 self._cached_residency_mode = res_mode
                 self._cached_image_timeout_s = img_to
+                self._cached_external_busy_policy = ext_pol
                 self._limits_stat = sig
                 return chat_lim, img_lim, res_mode, img_to
             except FileNotFoundError:
@@ -395,6 +408,7 @@ class GatewayRuntime:
                 self._cached_limits = (self.npu_limit, self.image_npu_limit)
                 self._cached_residency_mode = 'multi_fit'
                 self._cached_image_timeout_s = 1500.0
+                self._cached_external_busy_policy = 'notify_fast'
                 return self.npu_limit, self.image_npu_limit, 'multi_fit', 1500.0
             except Exception:
                 return (
@@ -408,6 +422,100 @@ class GatewayRuntime:
         """Return live `(chat_limit_percent, image_limit_percent)`, auto-reloading from profile store with zero restart."""
         chat_lim, img_lim, _, _ = self.get_effective_gateway_settings()
         return chat_lim, img_lim
+
+    def get_effective_external_busy_policy(self) -> str:
+        self.get_effective_gateway_settings()
+        with self._limits_lock:
+            return self._cached_external_busy_policy
+
+    def set_live_progress(
+        self,
+        phase: str,
+        model: str,
+        *,
+        percent: float | None = None,
+        message: str = '',
+    ) -> None:
+        now = time.time()
+        with self.state_lock:
+            prev_started = (
+                self.live_progress.get('started_at')
+                if isinstance(self.live_progress, dict)
+                and self.live_progress.get('phase') == phase
+                and self.live_progress.get('model') == model
+                else now
+            )
+            pct_val = round(max(0.0, min(100.0, float(percent))), 1) if isinstance(percent, (int, float)) else None
+            self.live_progress = {
+                'active': True,
+                'phase': str(phase),
+                'model': str(model),
+                'percent': pct_val,
+                'message': str(message or '')[:200],
+                'started_at': prev_started,
+                'updated_at': now,
+            }
+
+    def clear_live_progress(self) -> None:
+        with self.state_lock:
+            self.live_progress = None
+
+    def fetch_device_firmware_version(self) -> str | None:
+        """Fetch Tiiny Pocket Lab firmware/service version from `/upgrade/api/v2/device` (5-min TTL cache)."""
+        now = time.monotonic()
+        with self._fw_lock:
+            if self._fw_fetched_at > 0 and (now - self._fw_fetched_at) < 300.0:
+                return self._fw_version
+        ver: str | None = None
+        try:
+            code, raw = self.upstream_json('/upgrade/api/v2/device', timeout_s=2.0)
+            if code == 200 and isinstance(raw, dict):
+                data = raw.get('data') if isinstance(raw.get('data'), dict) else raw
+                vers = data.get('versions') if isinstance(data.get('versions'), dict) else {}
+                cur = str(vers.get('current') or '').strip()
+                if cur:
+                    ver = cur
+        except Exception:
+            ver = None
+        with self._fw_lock:
+            self._fw_fetched_at = time.monotonic()
+            if ver:
+                self._fw_version = ver
+            return self._fw_version
+
+    @staticmethod
+    def _parse_active_occupants(raw_occ: Any) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        if not isinstance(raw_occ, list):
+            return out
+        for entry in raw_occ:
+            if not isinstance(entry, dict):
+                continue
+            app_id = str(entry.get('app_id') or 'External').strip() or 'External'
+            act_models = entry.get('activate_model')
+            if not isinstance(act_models, list):
+                continue
+            for am in act_models:
+                if not isinstance(am, dict):
+                    continue
+                req_cnt = int(am.get('active_request_count') or 0)
+                tasks = am.get('active_tasks') if isinstance(am.get('active_tasks'), list) else []
+                if req_cnt <= 0 and not tasks:
+                    continue
+                mname = str(am.get('model_name') or am.get('model_id') or '').strip()
+                t0 = tasks[0] if (tasks and isinstance(tasks[0], dict)) else {}
+                modality = str(t0.get('modality') or '').strip() or 'inference'
+                disp = str(t0.get('display_type') or t0.get('app_id') or app_id).strip() or app_id
+                started = t0.get('started_at') if isinstance(t0.get('started_at'), (int, float)) else am.get('started_at')
+                out.append({
+                    'app_id': app_id,
+                    'display_type': disp,
+                    'model_name': mname,
+                    'modality': modality,
+                    'active_request_count': max(req_cnt, len(tasks)),
+                    'started_at': float(started) if isinstance(started, (int, float)) else None,
+                })
+        return out
 
     def _find_tiiny_cli(self) -> str | None:
         found = shutil.which('tiiny')
@@ -455,13 +563,15 @@ class GatewayRuntime:
         token = auth_header[7:].strip()
         return any(hmac.compare_digest(token, k) for k in self.client_keys)
 
-    def fetch_hardware_telemetry(self) -> dict[str, Any] | None:
-        """Fetch live sanitized hardware metrics from TiinyOS `/api/v1/npu/status` (2.5s TTL cache, strips serials)."""
+    def fetch_hardware_telemetry(self, *, force: bool = False) -> dict[str, Any] | None:
+        """Fetch live sanitized hardware metrics and active NPU occupants from `/api/v1/npu/status` (2.5s TTL cache)."""
         now = time.monotonic()
-        with self._hw_lock:
-            if (now - self._hw_fetched_at) < 2.5:
-                return self._hw_cache
+        if not force:
+            with self._hw_lock:
+                if (now - self._hw_fetched_at) < 2.5:
+                    return self._hw_cache
         telemetry: dict[str, Any] | None = None
+        occupants: list[dict[str, Any]] = []
         try:
             code, raw = self.upstream_json('/api/v1/npu/status', timeout_s=2.5)
             if code == 200 and isinstance(raw, dict):
@@ -476,6 +586,7 @@ class GatewayRuntime:
                 cpu_obj = raw.get('cpu') if isinstance(raw.get('cpu'), dict) else {}
                 sys_mem_obj = raw.get('memory') if isinstance(raw.get('memory'), dict) else {}
                 npu_obj = raw.get('npu') if isinstance(raw.get('npu'), dict) else {}
+                occupants = self._parse_active_occupants(raw.get('occupants'))
                 telemetry = {
                     'hm_smi_available': bool(raw.get('hm_smi_available')),
                     'util_percent': round(float(util), 1) if isinstance(util, (int, float)) else None,
@@ -491,25 +602,44 @@ class GatewayRuntime:
                 }
         except Exception:
             telemetry = None
+            occupants = []
         with self._hw_lock:
             self._hw_fetched_at = time.monotonic()
             self._hw_cache = telemetry
+            self._occ_cache = occupants
         return telemetry
+
+    def get_external_occupants(self, *, fresh: bool = False) -> list[dict[str, Any]]:
+        if fresh:
+            self.fetch_hardware_telemetry(force=True)
+        with self._hw_lock:
+            return list(self._occ_cache)
 
     def health_dict(self) -> dict[str, Any]:
         chat_lim, img_lim, res_mode, img_to = self.get_effective_gateway_settings()
+        ext_pol = self.get_effective_external_busy_policy()
         hw = self.fetch_hardware_telemetry()
+        fw = self.fetch_device_firmware_version()
+        with self._hw_lock:
+            occ_snapshot = list(self._occ_cache)
         with self.state_lock:
+            ext_occ = [] if self.active else occ_snapshot
+            lp = dict(self.live_progress) if isinstance(self.live_progress, dict) else None
             return {
                 'ok': True,
                 'version': VERSION,
                 'portable_version': PORTABLE_TAG,
+                'device_firmware_version': fw,
                 'residency_mode': res_mode,
                 'phase': self.phase,
                 'active': self.active,
                 'queued': self.queued,
                 'request_id': self.request_id,
                 'uncertain': self.uncertain,
+                'external_busy': bool(ext_occ),
+                'external_occupants': ext_occ,
+                'external_busy_policy': ext_pol,
+                'live_progress': lp,
                 'npu_limit_percent': chat_lim,
                 'external_wait_seconds': 300,
                 'image_npu_limit_percent': img_lim,
@@ -818,22 +948,234 @@ class GatewayRuntime:
             self._evict_models_sync(victims, wait_s=20.0)
 
         LOG.info('Loading installed Tiiny model into NPU: %s (%.1f%%, ceiling %.1f%%)...', model_id, target_npu, budget_limit)
-        lcode, lresp = self.upstream_json(f'/api/v1/models/{enc}/launch', payload={'model_id': model_id}, timeout_s=180.0)
-        if lcode not in (200, 201, 202):
-            msg = (lresp.get('detail') or lresp.get('message') or str(lresp)) if isinstance(lresp, dict) else str(lresp)
-            return False, False, 502, f'Failed to launch model "{model_id}" (HTTP {lcode}): {msg[:300]}'
+        self.set_live_progress('loading', model_id, 0.0, 'Starting model...')
+        try:
+            stream_ok, stream_err = self._launch_model_stream(enc, model_id, timeout_s=180.0)
+            if not stream_ok:
+                if stream_err:
+                    LOG.debug('launch/stream fallback for %s (%s); using standard /launch', model_id, stream_err)
+                lcode, lresp = self.upstream_json(f'/api/v1/models/{enc}/launch', payload={'model_id': model_id}, timeout_s=180.0)
+                if lcode not in (200, 201, 202):
+                    msg = (lresp.get('detail') or lresp.get('message') or str(lresp)) if isinstance(lresp, dict) else str(lresp)
+                    return False, False, 502, f'Failed to launch model "{model_id}" (HTTP {lcode}): {msg[:300]}'
 
-        # Wait until model appears in running list (usually instant right after /launch returns)
-        deadline = time.monotonic() + 120.0
-        while time.monotonic() < deadline:
-            if model_id in self._running_model_ids():
-                if is_image:
-                    # Brief settle for freshly launched diffusion runtime before first inference
-                    time.sleep(1.0)
-                LOG.info('Tiiny model ready in NPU: %s', model_id)
-                return True, True, 200, ''
-            time.sleep(0.5)
-        return False, True, 504, f'Timed out waiting for model "{model_id}" to become running on Tiiny NPU.'
+            # Wait until model appears in running list (usually instant right after /launch returns)
+            deadline = time.monotonic() + 120.0
+            while time.monotonic() < deadline:
+                if model_id in self._running_model_ids():
+                    self.set_live_progress('loading', model_id, 100.0, 'Model ready')
+                    if is_image:
+                        # Brief settle for freshly launched diffusion runtime before first inference
+                        time.sleep(1.0)
+                    LOG.info('Tiiny model ready in NPU: %s', model_id)
+                    return True, True, 200, ''
+                time.sleep(0.5)
+            return False, True, 504, f'Timed out waiting for model "{model_id}" to become running on Tiiny NPU.'
+        finally:
+            self.clear_live_progress()
+
+    def _launch_model_stream(self, enc_model_id: str, model_id: str, *, timeout_s: float = 180.0) -> tuple[bool, str]:
+        """Try TiinyOS `POST /api/v1/models/{id}/launch/stream` SSE for live load %; returns `(ok, fallback_reason)`."""
+        u = urllib.parse.urlsplit(self.device_url)
+        conn_cls = http.client.HTTPSConnection if u.scheme == 'https' else http.client.HTTPConnection
+        conn = conn_cls(u.hostname, u.port or (443 if u.scheme == 'https' else 80), timeout=timeout_s)
+        hdrs = {'Content-Type': 'application/json', 'Accept': 'text/event-stream'}
+        if self.api_key:
+            hdrs['Authorization'] = f'Bearer {self.api_key}'
+        body = json.dumps({'model_id': model_id}, ensure_ascii=False).encode('utf-8')
+        try:
+            conn.request('POST', f'/api/v1/models/{enc_model_id}/launch/stream', body=body, headers=hdrs)
+            resp = conn.getresponse()
+            if resp.status not in (200, 201, 202):
+                return False, f'HTTP {resp.status}'
+            cur_event = ''
+            saw_done = False
+            while True:
+                raw_line = resp.readline(65536)
+                if not raw_line:
+                    break
+                line = raw_line.decode('utf-8', errors='replace').strip()
+                if not line:
+                    continue
+                if line.startswith('event:'):
+                    cur_event = line[6:].strip().lower()
+                    continue
+                if line.startswith('data:'):
+                    payload_txt = line[5:].strip()
+                    if not payload_txt or payload_txt == '[DONE]':
+                        saw_done = True
+                        continue
+                    try:
+                        obj = json.loads(payload_txt)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    pct = obj.get('progress')
+                    if not isinstance(pct, (int, float)) and isinstance(obj.get('result'), dict):
+                        pct = obj['result'].get('progress')
+                    msg = str(obj.get('startup_message') or obj.get('stage') or obj.get('status') or '').strip()
+                    if isinstance(pct, (int, float)):
+                        self.set_live_progress('loading', model_id, float(pct), msg or 'Loading model...')
+                    elif msg:
+                        self.set_live_progress('loading', model_id, None, msg)
+                    if cur_event == 'error' or str(obj.get('status') or '').lower() == 'error':
+                        return False, str(obj.get('message') or obj.get('error') or 'stream error')
+                    if cur_event == 'done' or str(obj.get('status') or '').lower() == 'running':
+                        saw_done = True
+            return (True, '') if saw_done else (False, 'incomplete_stream')
+        except Exception as exc:
+            return False, type(exc).__name__
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def upstream_image_stream_cancellable(
+        self,
+        *,
+        payload: dict[str, Any],
+        timeout_s: float = 1500.0,
+        client_sock: Any = None,
+        model_id: str = '',
+    ) -> tuple[int, Any, bool]:
+        """Try TiinyOS `POST /v1/image/generate/stream` for live render % with automatic fallback to `/v1/images/generations`."""
+        u = urllib.parse.urlsplit(self.device_url)
+        conn_cls = http.client.HTTPSConnection if u.scheme == 'https' else http.client.HTTPConnection
+        conn = conn_cls(u.hostname, u.port or (443 if u.scheme == 'https' else 80), timeout=timeout_s)
+        raw_req = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        hdrs = {'Content-Type': 'application/json', 'Accept': 'text/event-stream'}
+        if self.api_key:
+            hdrs['Authorization'] = f'Bearer {self.api_key}'
+
+        self.set_live_progress('image', model_id or 'image', 0.0, 'Rendering image...')
+        done = threading.Event()
+        result: dict[str, Any] = {}
+
+        def _worker() -> None:
+            try:
+                conn.request('POST', '/v1/image/generate/stream', body=raw_req, headers=hdrs)
+                resp = conn.getresponse()
+                if resp.status in (404, 405, 501):
+                    result['fallback'] = f'HTTP {resp.status}'
+                    return
+                if resp.status != 200:
+                    raw = resp.read(65536).decode('utf-8', errors='replace')
+                    try:
+                        parsed = json.loads(raw) if raw else {}
+                    except Exception:
+                        parsed = {'error': {'message': raw[:500]}}
+                    result['status'] = resp.status
+                    result['body'] = parsed
+                    return
+                ct = (resp.getheader('Content-Type') or '').lower()
+                if 'application/json' in ct:
+                    raw = resp.read(MAX_REQ_BYTES + 1).decode('utf-8', errors='replace')
+                    result['status'] = 200
+                    result['body'] = json.loads(raw) if raw else {}
+                    return
+                final_obj: Any = None
+                while True:
+                    raw_line = resp.readline(MAX_REQ_BYTES + 1)
+                    if not raw_line:
+                        break
+                    line = raw_line.decode('utf-8', errors='replace').strip()
+                    if not line.startswith('data:'):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str or data_str == '[DONE]':
+                        continue
+                    try:
+                        obj = json.loads(data_str)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    # Extract live render percentage from common Tiiny SSE shapes
+                    pct = obj.get('progress')
+                    if not isinstance(pct, (int, float)):
+                        pct = obj.get('percent')
+                    if isinstance(pct, (int, float)):
+                        pct_val = float(pct) * 100.0 if 0.0 < float(pct) <= 1.0 and obj.get('progress') is not None else float(pct)
+                    elif isinstance(obj.get('step'), (int, float)) and isinstance(obj.get('total_steps'), (int, float)) and obj['total_steps'] > 0:
+                        pct_val = 100.0 * float(obj['step']) / float(obj['total_steps'])
+                    else:
+                        pct_val = None
+                    msg = str(obj.get('message') or obj.get('stage') or obj.get('status') or '').strip()
+                    if pct_val is not None or msg:
+                        self.set_live_progress('image', model_id or 'image', pct_val, msg or 'Rendering image...')
+                    if isinstance(obj.get('data'), list) and obj['data']:
+                        final_obj = obj
+                    elif isinstance(obj.get('result'), dict) and isinstance(obj['result'].get('data'), list):
+                        final_obj = obj['result']
+                    elif isinstance(obj.get('error'), (dict, str)) and not final_obj:
+                        result['status'] = 500
+                        result['body'] = obj if isinstance(obj.get('error'), dict) else {'error': {'message': str(obj.get('error'))}}
+                if final_obj is not None:
+                    result['status'] = 200
+                    result['body'] = final_obj
+                elif 'status' not in result:
+                    result['fallback'] = 'no_image_data_in_stream'
+            except Exception as exc:
+                result['exc'] = exc
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                done.set()
+
+        t = threading.Thread(target=_worker, daemon=True, name='tiiny-image-stream')
+        t.start()
+
+        aborted = False
+        deadline = time.monotonic() + float(timeout_s)
+        try:
+            while not done.wait(0.4):
+                if _client_disconnected(client_sock):
+                    aborted = True
+                    LOG.warning('Client disconnected during streaming image gen (%s); aborting upstream!', model_id or '?')
+                    try:
+                        up_sock = getattr(conn, 'sock', None)
+                        if up_sock is not None:
+                            try:
+                                up_sock.shutdown(socket.SHUT_RDWR)
+                            except Exception:
+                                pass
+                        conn.close()
+                    except Exception:
+                        pass
+                    return 499, {'error': {'message': 'Client disconnected'}}, True
+                if time.monotonic() >= deadline:
+                    aborted = True
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    return 504, {'error': {'message': f'Image generation timed out after {int(timeout_s)}s'}}, True
+        finally:
+            self.clear_live_progress()
+
+        if result.get('fallback'):
+            LOG.debug('image/generate/stream fallback (%s); using standard /v1/images/generations', result['fallback'])
+            return self.upstream_json_cancellable(
+                '/v1/images/generations',
+                payload=payload,
+                timeout_s=timeout_s,
+                client_sock=client_sock,
+                model_id=model_id,
+            )
+        if 'exc' in result:
+            LOG.debug('image/generate/stream error (%s); falling back to /v1/images/generations', type(result['exc']).__name__)
+            return self.upstream_json_cancellable(
+                '/v1/images/generations',
+                payload=payload,
+                timeout_s=timeout_s,
+                client_sock=client_sock,
+                model_id=model_id,
+            )
+        return int(result.get('status', 502)), result.get('body', {}), aborted
 
     def _build_thinking_modes(self, thinking_meta: Any) -> dict[str, Any]:
         modes: dict[str, dict[str, Any]] = {'default': {'wire_fields': {}}}
@@ -1174,6 +1516,55 @@ def make_handler(rt: GatewayRuntime) -> type[BaseHTTPRequestHandler]:
                 rt.queued += 1
             try:
                 with rt.npu_lock:
+                    # Check whether Tiiny NPU is currently occupied by an external client (TiinyOS App, CLI, Blender, etc.)
+                    ext_occ = rt.get_external_occupants(fresh=True)
+                    if ext_occ:
+                        ext_pol = rt.get_effective_external_busy_policy()
+                        grace_s = 4.0 if ext_pol == 'notify_fast' else 300.0
+                        wait_deadline = time.monotonic() + grace_s
+                        while ext_occ and time.monotonic() < wait_deadline:
+                            if _client_disconnected(self.connection):
+                                with rt.state_lock:
+                                    rt.queued = max(0, rt.queued - 1)
+                                if track_receipt:
+                                    rt.journal.settle(op_token, status='cancelled', http_status=499)
+                                return
+                            if ext_pol == 'wait_queue':
+                                first = ext_occ[0]
+                                rt.set_live_progress(
+                                    'waiting_external',
+                                    first.get('model_name') or first.get('app_id') or 'External',
+                                    None,
+                                    f"Waiting for external {first.get('display_type') or first.get('app_id')} task...",
+                                )
+                            time.sleep(0.5)
+                            ext_occ = rt.get_external_occupants(fresh=True)
+                        rt.clear_live_progress()
+                        if ext_occ:
+                            with rt.state_lock:
+                                rt.queued = max(0, rt.queued - 1)
+                            desc_parts = [
+                                f"{o.get('display_type') or o.get('app_id') or 'External'}"
+                                + (f" · {o['model_name']}" if o.get('model_name') else '')
+                                + (f" ({o['modality']})" if o.get('modality') else '')
+                                for o in ext_occ[:3]
+                            ]
+                            occ_summary = '; '.join(desc_parts)
+                            busy_msg = (
+                                f'Tiiny AI Pocket Lab is currently busy with an external task ({occ_summary}). '
+                                'Please wait until it finishes or cancel the task in the other app, then try again.'
+                            )
+                            if track_receipt:
+                                rt.journal.settle(op_token, status='settled', http_status=503)
+                            self._send_json(503, {
+                                'error': {
+                                    'message': busy_msg,
+                                    'type': 'tiiny_external_busy',
+                                    'external_occupants': ext_occ,
+                                }
+                            })
+                            return
+
                     with rt.state_lock:
                         rt.queued = max(0, rt.queued - 1)
                         rt.active = True
@@ -1207,13 +1598,21 @@ def make_handler(rt: GatewayRuntime) -> type[BaseHTTPRequestHandler]:
                             # timeout (default 1500s / 25 min); client-disconnect detection still aborts in ~0.4s on Stop.
                             _, _, _, live_img_timeout = rt.get_effective_gateway_settings()
                             req_timeout = live_img_timeout if path == '/v1/images/generations' else 300.0
-                            code, resp_obj, aborted_upstream = rt.upstream_json_cancellable(
-                                path,
-                                payload=body,
-                                timeout_s=req_timeout,
-                                client_sock=self.connection,
-                                model_id=model_id,
-                            )
+                            if path == '/v1/images/generations':
+                                code, resp_obj, aborted_upstream = rt.upstream_image_stream_cancellable(
+                                    payload=body,
+                                    timeout_s=req_timeout,
+                                    client_sock=self.connection,
+                                    model_id=model_id,
+                                )
+                            else:
+                                code, resp_obj, aborted_upstream = rt.upstream_json_cancellable(
+                                    path,
+                                    payload=body,
+                                    timeout_s=req_timeout,
+                                    client_sock=self.connection,
+                                    model_id=model_id,
+                                )
                             if (
                                 not aborted_upstream
                                 and path == '/v1/images/generations'
