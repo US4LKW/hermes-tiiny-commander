@@ -1302,3 +1302,70 @@ def uninstall_full_with_hermes(log: LogFn) -> dict[str, Any]:
         'hermes_preserved': False,
         'tiiny_cli_preserved': True,
     }
+
+
+OPTIONAL_DOC_TOOLS_PACKAGES: tuple[str, ...] = (
+    'pypdf',
+    'pdfplumber',
+    'python-docx',
+    'python-pptx',
+    'openpyxl',
+)
+
+
+def install_optional_doc_tools(log: LogFn) -> dict[str, Any]:
+    """Install lightweight user-space Python document tools (PDF, Word, Excel, PowerPoint) without sudo."""
+    pip_cmd: list[str] | None = None
+    pip3_bin = shutil.which('pip3')
+    if pip3_bin:
+        pip_cmd = [pip3_bin]
+    else:
+        try:
+            chk = subprocess.run(
+                [sys.executable, '-m', 'pip', '--version'],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+            )
+            if chk.returncode == 0:
+                pip_cmd = [sys.executable, '-m', 'pip']
+        except Exception:
+            pip_cmd = None
+
+    if not pip_cmd:
+        msg = 'pip3 / python3 -m pip not found; skipping optional Python document tools.'
+        log(f'WARNING: {msg}')
+        return {'ok': False, 'skipped': True, 'packages': list(OPTIONAL_DOC_TOOLS_PACKAGES), 'error': msg}
+
+    # Detect PEP 668 `--break-system-packages` support (Debian 12+/13, Ubuntu 24.04+)
+    extra_flags: list[str] = []
+    try:
+        hp = subprocess.run(
+            [*pip_cmd, 'install', '--help'],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+        )
+        if '--break-system-packages' in (hp.stdout or ''):
+            extra_flags.append('--break-system-packages')
+    except Exception:
+        pass
+
+    cmd = [*pip_cmd, 'install', '--user', *extra_flags, *OPTIONAL_DOC_TOOLS_PACKAGES]
+    log(f'Installing optional Python document tools into user space (~/.local, no sudo): {", ".join(OPTIONAL_DOC_TOOLS_PACKAGES)}...')
+    try:
+        rc = _run_stream(cmd, log, timeout=300)
+        if rc == 0:
+            log('Optional Python document tools installed cleanly (PDF, Word, Excel, PowerPoint).')
+            return {'ok': True, 'skipped': False, 'packages': list(OPTIONAL_DOC_TOOLS_PACKAGES)}
+        msg = f'pip install exited with code {rc} (continuing core installation).'
+        log(f'WARNING: {msg}')
+        return {'ok': False, 'skipped': False, 'packages': list(OPTIONAL_DOC_TOOLS_PACKAGES), 'error': msg}
+    except Exception as exc:
+        msg = f'Optional document tools install failed: {exc} (continuing core installation).'
+        log(f'WARNING: {msg}')
+        return {'ok': False, 'skipped': False, 'packages': list(OPTIONAL_DOC_TOOLS_PACKAGES), 'error': msg}

@@ -2640,6 +2640,16 @@ class UniversalInstallerTests(unittest.TestCase):
         self.assertIn('Rendering image', pjs)
         self.assertIn('Loading model into NPU', pjs)
 
+        # Verify optional Python document tools wiring in Console & Web installers (default OFF)
+        cui_src = (RELEASE_ROOT / 'installer' / 'console_ui.py').read_text(encoding='utf-8')
+        wui_src = (RELEASE_ROOT / 'installer' / 'web_ui.py').read_text(encoding='utf-8')
+        hm_src = (RELEASE_ROOT / 'installer' / 'hermes_mgr.py').read_text(encoding='utf-8')
+        self.assertIn('Install lightweight Python document tools: PDF/Word/Excel/PPTX? [y/N]', cui_src)
+        self.assertIn('id="chk-doc-tools"', wui_src)
+        self.assertNotIn('id="chk-doc-tools" checked', wui_src)
+        self.assertIn('install_doc_tools', wui_src)
+        self.assertIn('OPTIONAL_DOC_TOOLS_PACKAGES', hm_src)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

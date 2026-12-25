@@ -334,6 +334,7 @@ def run_console_wizard(
     *,
     preset_mode: str | None = None,
     non_interactive: bool = False,
+    install_doc_tools: bool = False,
 ) -> int:
     """Run the complete interactive English Console installer/updater/repair/uninstaller."""
     def _on_signal(_sig: int, _frame: Any) -> None:
@@ -570,6 +571,21 @@ def run_console_wizard(
                 return 0
             web_access_mode = picked_access
 
+            if not non_interactive and not install_doc_tools:
+                _hdr('Stage 2.7 — Optional Lightweight Python Document Tools')
+                print('Adds local PDF, Word (.docx), Excel (.xlsx), and PowerPoint (.pptx) Python libraries:')
+                print('  - Packages: pypdf, pdfplumber, python-docx, python-pptx, openpyxl (~25 MB, user-space, no sudo)')
+                print('  - Default is No — skip if you only need coding & image generation.\n')
+                ans = _ask_choice(
+                    'Install lightweight Python document tools: PDF/Word/Excel/PPTX? [y/N]',
+                    ['y', 'yes', 'n', 'no'],
+                    default='n',
+                )
+                if ans == 'quit':
+                    print('Installation cancelled before making changes.')
+                    return 0
+                install_doc_tools = ans in ('y', 'yes')
+
         _hdr(f'Executing Operation: {mode.upper()}')
 
         step_order: list[str] = []
@@ -609,6 +625,7 @@ def run_console_wizard(
             cleanup_sandbox_on_uninstall=cleanup_sandbox,
             uninstall_docker_engine=uninstall_docker,
             web_access_mode=web_access_mode,
+            install_doc_tools=install_doc_tools,
         )
 
         if mode == 'uninstall':

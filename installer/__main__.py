@@ -19,6 +19,7 @@ def main(argv: list[str] | None = None) -> int:
     ui_grp.add_argument('--web', action='store_true', help='Launch remote-safe Web Installer server directly')
     parser.add_argument('--port', type=int, default=8787, help='Preferred TCP port for Web Installer (default: 8787)')
     parser.add_argument('--mode', choices=['install', 'update', 'repair', 'uninstall'], default=None, help='Pre-select operation mode')
+    parser.add_argument('--install-doc-tools', dest='install_doc_tools', action='store_true', help='Also install lightweight Python document tools (PDF, Word, Excel, PPTX) in user space')
     parser.add_argument('--yes', '--non-interactive', dest='non_interactive', action='store_true', help='Run Console mode without prompts')
     args = parser.parse_args(argv)
 
@@ -29,7 +30,11 @@ def main(argv: list[str] | None = None) -> int:
         return web_ui.run_web_wizard(release_root, journal, preferred_port=args.port)
     if args.console or args.non_interactive:
         return console_ui.run_console_wizard(
-            release_root, journal, preset_mode=args.mode, non_interactive=args.non_interactive
+            release_root,
+            journal,
+            preset_mode=args.mode,
+            non_interactive=args.non_interactive,
+            install_doc_tools=args.install_doc_tools,
         )
 
     # Interactive mode choice at startup
@@ -59,7 +64,13 @@ def main(argv: list[str] | None = None) -> int:
     if choice in ('3', 'q', 'quit', 'exit'):
         print('Exited without changes.')
         return 0
-    return console_ui.run_console_wizard(release_root, journal, preset_mode=args.mode, non_interactive=False)
+    return console_ui.run_console_wizard(
+        release_root,
+        journal,
+        preset_mode=args.mode,
+        non_interactive=False,
+        install_doc_tools=args.install_doc_tools,
+    )
 
 
 if __name__ == '__main__':

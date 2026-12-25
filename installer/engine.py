@@ -424,6 +424,7 @@ def execute_install_pipeline(
     cleanup_sandbox_on_uninstall: bool = False,
     uninstall_docker_engine: bool = False,
     web_access_mode: str = 'preserve',
+    install_doc_tools: bool = False,
     on_terminal_prompt: Callable[[str | None], None] | None = None,
 ) -> dict[str, Any]:
     """Execute stages 3..7 (or uninstall) atomically, updating durable state.json at each boundary."""
@@ -499,8 +500,10 @@ def execute_install_pipeline(
         ('gateway', 'Local Tiiny Gateway (127.0.0.1:8767)'),
         ('plugins', 'Hermes-Tiiny Plugins (tiiny-integration & image_gen/tiiny)'),
         ('config', 'Safe Configuration & Dynamic Model Sync'),
-        ('verify', 'Final Live Health & Zero-Core-Patch Verification'),
     ])
+    if install_doc_tools:
+        steps_plan.append(('doc_tools', 'Optional Python Document Tools (PDF, Word, Excel, PowerPoint)'))
+    steps_plan.append(('verify', 'Final Live Health & Zero-Core-Patch Verification'))
     step_desc = dict(steps_plan)
     # Pre-register all steps as pending so Web & Console UIs display the full roadmap immediately
     for sid, sdesc in steps_plan:
@@ -586,6 +589,24 @@ def execute_install_pipeline(
             state.completed_steps.append('config')
         journal.save(state)
         on_step('config', 'done', 'config.yaml synced & dynamic model profiles applied')
+
+        # Optional Stage 6.5: Lightweight user-space Python document tools (PDF/Word/Excel/PPTX)
+        if install_doc_tools:
+            state.current_step = 'doc_tools'
+            journal.save(state)
+            on_step('doc_tools', 'running', step_desc['doc_tools'])
+            doc_res = hermes_mgr.install_optional_doc_tools(log)
+            summary['doc_tools'] = doc_res
+            if 'doc_tools' not in state.completed_steps:
+                state.completed_steps.append('doc_tools')
+            journal.save(state)
+            on_step(
+                'doc_tools',
+                'done',
+                'Python document tools installed (PDF, Word, Excel, PowerPoint)'
+                if doc_res.get('ok')
+                else f'Skipped/partial ({doc_res.get("error") or "see log"})',
+            )
 
         # Stage 7: Restart, live verification & atomic COMMITTED_COMPLETE
         state.current_step = 'verify'

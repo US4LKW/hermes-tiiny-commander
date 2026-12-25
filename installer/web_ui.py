@@ -315,6 +315,13 @@ tiiny status   # confirm Connected: True and Activated: True</pre>
     </div>
     <div id="models-summary" class="muted" style="font-size:0.86rem;margin-bottom:4px"></div>
     <div id="models-list-box" class="models-scroll"></div>
+    <label style="display:flex;align-items:flex-start;gap:10px;margin:12px 0 6px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;cursor:pointer;font-size:0.86rem">
+      <input type="checkbox" id="chk-doc-tools" style="margin-top:3px" />
+      <span>
+        <strong>Optional: Install lightweight Python document tools (PDF, Word, Excel, PowerPoint)</strong><br />
+        <span class="muted">Installs <code>pypdf</code>, <code>pdfplumber</code>, <code>python-docx</code>, <code>python-pptx</code>, <code>openpyxl</code> into user space (~25 MB, no sudo). Off by default.</span>
+      </span>
+    </label>
     <div class="btn-row">
       <button class="primary" onclick="afterModelsPreview()">Continue Installation with These Models</button>
       <button onclick="finishAndStop('Paused so you can download more models in TiinyOS first. Re-run the installer anytime to continue.')">Exit Now to Download More Models First</button>
@@ -941,6 +948,7 @@ async function startPipeline(removeProfiles = false, uninstallScope = "integrati
     showOk("Terminal notice: system-wide Docker removal will ask for your sudo password inside the launching terminal.");
   }
   try {
+    const chkDoc = document.getElementById("chk-doc-tools");
     await api("/api/run", {
       mode: STATE.mode,
       device_ip: STATE.device_ip,
@@ -949,6 +957,7 @@ async function startPipeline(removeProfiles = false, uninstallScope = "integrati
       cleanup_sandbox: cleanupSandbox,
       uninstall_docker_engine: uninstallDocker,
       web_access_mode: STATE.web_access_mode || "preserve",
+      install_doc_tools: Boolean(chkDoc && chkDoc.checked),
     });
     if (POLL_TIMER) clearInterval(POLL_TIMER);
     POLL_TIMER = setInterval(pollJob, 1000);
@@ -1205,6 +1214,7 @@ class WebInstallerSession:
         cleanup_sandbox: bool = False,
         uninstall_docker_engine: bool = False,
         web_access_mode: str = 'preserve',
+        install_doc_tools: bool = False,
     ) -> None:
         with self.lock:
             if self.job['running']:
@@ -1235,6 +1245,7 @@ class WebInstallerSession:
                     cleanup_sandbox_on_uninstall=cleanup_sandbox,
                     uninstall_docker_engine=uninstall_docker_engine,
                     web_access_mode=web_access_mode,
+                    install_doc_tools=install_doc_tools,
                     on_terminal_prompt=self.set_terminal_action,
                 )
                 with self.lock:
@@ -1362,6 +1373,7 @@ def make_web_handler(session: WebInstallerSession) -> type[BaseHTTPRequestHandle
                         cleanup_sandbox=bool(body.get('cleanup_sandbox', False)),
                         uninstall_docker_engine=bool(body.get('uninstall_docker_engine', False)),
                         web_access_mode=raw_access,
+                        install_doc_tools=bool(body.get('install_doc_tools', False)),
                     )
                     self._json(200, {'ok': True})
                 elif path == '/api/finish':
