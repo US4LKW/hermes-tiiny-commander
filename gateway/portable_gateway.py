@@ -435,7 +435,6 @@ class GatewayRuntime:
         self,
         phase: str,
         model: str,
-        *,
         percent: float | None = None,
         message: str = '',
     ) -> None:

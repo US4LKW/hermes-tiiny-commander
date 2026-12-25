@@ -2623,6 +2623,10 @@ class UniversalInstallerTests(unittest.TestCase):
         rt.set_live_progress('loading', 'Qwen/Qwen3-Coder-Next', percent=65.4, message='Loading weights')
         self.assertEqual(rt.live_progress['percent'], 65.4)
         self.assertEqual(rt.live_progress['phase'], 'loading')
+        # Also verify positional call signature used by ensure_model_loaded / stream helpers
+        rt.set_live_progress('loading', 'Qwen/Qwen3-Coder-Next', 0.0, 'Starting model...')
+        self.assertEqual(rt.live_progress['percent'], 0.0)
+        self.assertEqual(rt.live_progress['message'], 'Starting model...')
         rt.clear_live_progress()
         self.assertIsNone(rt.live_progress)
 
