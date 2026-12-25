@@ -881,7 +881,7 @@ function TiinyLabPage({ rest }) {
   const extBusy = Boolean(gw.external_busy)
   const extOcc = Array.isArray(gw.external_occupants) ? gw.external_occupants : []
   const liveProg = gw.live_progress && gw.live_progress.active ? gw.live_progress : null
-  const externalBusyPolicy = (status && status.external_busy_policy) || gw.external_busy_policy || 'notify_fast'
+  const externalBusyPolicy = (status && status.external_busy_policy) || gw.external_busy_policy || 'wait_queue'
   const residencyMode = (status && status.residency_mode) || 'multi_fit'
   const defaultModel = (status && status.default_model) || ''
   const defaultReasoning = (status && status.default_reasoning_effort) || ''
@@ -1005,39 +1005,6 @@ function TiinyLabPage({ rest }) {
                             : (liveProg
                                 ? `${(liveProg.phase || 'WORKING').toUpperCase()}${liveProg.percent != null ? ` ${Math.round(liveProg.percent)}%` : ''}`
                                 : (gw.active ? `BUSY (${gw.phase || 'active'})` : 'IDLE / OK')))
-                    })
-                  ]
-                }),
-                jsxs('div', {
-                  className: 'flex flex-wrap items-center gap-3',
-                  children: [
-                    jsxs('div', {
-                      className: 'flex items-center gap-2',
-                      children: [
-                        jsx('span', { className: 'text-xs text-(--ui-text-secondary)', children: 'NPU Mode:' }),
-                        jsx(SegmentedControl, {
-                          value: residencyMode,
-                          onChange: val => { if (!busy && val !== residencyMode) switchMode(val) },
-                          options: [
-                            { id: 'multi_fit', label: 'Multi-Model Fit' },
-                            { id: 'single_model', label: 'Single-Model Only' }
-                          ]
-                        })
-                      ]
-                    }),
-                    jsxs('div', {
-                      className: 'flex items-center gap-2',
-                      children: [
-                        jsx('span', { className: 'text-xs text-(--ui-text-secondary)', children: 'External Busy:' }),
-                        jsx(SegmentedControl, {
-                          value: externalBusyPolicy,
-                          onChange: val => { if (!busy && val !== externalBusyPolicy) updateExternalBusyPolicy(val) },
-                          options: [
-                            { id: 'notify_fast', label: 'Notify (4s)' },
-                            { id: 'wait_queue', label: 'Wait' }
-                          ]
-                        })
-                      ]
                     })
                   ]
                 })
@@ -1177,6 +1144,103 @@ function TiinyLabPage({ rest }) {
                     jsx('div', {
                       className: 'font-medium mt-0.5',
                       children: `${ch.status || 'unchecked'} (dead=${ch.confirmed_dead_count || 0}, profiles=${status.saved_profiles_count || 0})`
+                    })
+                  ]
+                })
+              ]
+            }),
+
+            // NPU Residency Mode & External Busy Behavior (mutually exclusive toggle switches)
+            jsxs('div', {
+              className: 'border-t border-(--ui-border) pt-3 space-y-3',
+              children: [
+                jsxs('div', {
+                  className: 'space-y-1.5',
+                  children: [
+                    jsx(FieldLabel, { children: 'NPU Residency Mode' }),
+                    jsxs('div', {
+                      className: 'flex flex-wrap items-center gap-3',
+                      children: [
+                        jsxs('div', {
+                          className: 'flex items-center gap-2.5 rounded-lg border border-(--ui-border) px-3 py-2',
+                          children: [
+                            jsx(Switch, {
+                              checked: residencyMode === 'multi_fit',
+                              disabled: busy,
+                              onCheckedChange: val => switchMode(val ? 'multi_fit' : 'single_model')
+                            }),
+                            jsxs('div', {
+                              className: 'text-xs',
+                              children: [
+                                jsx('div', { className: 'font-medium', children: 'Multi-Model Fit (Recommended)' }),
+                                jsx('div', { className: 'text-(--ui-text-secondary)', children: 'Keep main + auxiliary models co-resident while NPU RAM permits.' })
+                              ]
+                            })
+                          ]
+                        }),
+                        jsxs('div', {
+                          className: 'flex items-center gap-2.5 rounded-lg border border-(--ui-border) px-3 py-2',
+                          children: [
+                            jsx(Switch, {
+                              checked: residencyMode === 'single_model',
+                              disabled: busy,
+                              onCheckedChange: val => switchMode(val ? 'single_model' : 'multi_fit')
+                            }),
+                            jsxs('div', {
+                              className: 'text-xs',
+                              children: [
+                                jsx('div', { className: 'font-medium', children: 'Single-Model Only' }),
+                                jsx('div', { className: 'text-(--ui-text-secondary)', children: 'Unload all other models for max NPU headroom (pauses Auxiliary).' })
+                              ]
+                            })
+                          ]
+                        })
+                      ]
+                    })
+                  ]
+                }),
+                jsxs('div', {
+                  className: 'space-y-1.5',
+                  children: [
+                    jsx(FieldLabel, { children: 'External Busy Behavior (when another app or Tiiny Vault uses NPU)' }),
+                    jsxs('div', {
+                      className: 'flex flex-wrap items-center gap-3',
+                      children: [
+                        jsxs('div', {
+                          className: 'flex items-center gap-2.5 rounded-lg border border-(--ui-border) px-3 py-2',
+                          children: [
+                            jsx(Switch, {
+                              checked: externalBusyPolicy === 'wait_queue',
+                              disabled: busy,
+                              onCheckedChange: val => updateExternalBusyPolicy(val ? 'wait_queue' : 'notify_fast')
+                            }),
+                            jsxs('div', {
+                              className: 'text-xs',
+                              children: [
+                                jsx('div', { className: 'font-medium', children: 'Wait in Queue (Default)' }),
+                                jsx('div', { className: 'text-(--ui-text-secondary)', children: 'Wait quietly until the external task finishes so autonomous runs never fail.' })
+                              ]
+                            })
+                          ]
+                        }),
+                        jsxs('div', {
+                          className: 'flex items-center gap-2.5 rounded-lg border border-(--ui-border) px-3 py-2',
+                          children: [
+                            jsx(Switch, {
+                              checked: externalBusyPolicy === 'notify_fast',
+                              disabled: busy,
+                              onCheckedChange: val => updateExternalBusyPolicy(val ? 'notify_fast' : 'wait_queue')
+                            }),
+                            jsxs('div', {
+                              className: 'text-xs',
+                              children: [
+                                jsx('div', { className: 'font-medium', children: 'Notify & Reject (4s grace)' }),
+                                jsx('div', { className: 'text-(--ui-text-secondary)', children: 'Return a busy notice to chat after 4s if another app still occupies Tiiny.' })
+                              ]
+                            })
+                          ]
+                        })
+                      ]
                     })
                   ]
                 })

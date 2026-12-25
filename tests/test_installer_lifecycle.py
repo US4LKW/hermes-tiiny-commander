@@ -2576,15 +2576,15 @@ class UniversalInstallerTests(unittest.TestCase):
         svc_spec.loader.exec_module(svc)
 
         prof = self.tmp / 'ext_busy_profiles.json'
-        # Default policy is notify_fast
+        # Default policy is wait_queue
         r0 = svc.manage_external_busy_policy(profile_path=prof)
         self.assertTrue(r0['ok'])
-        self.assertEqual(r0['external_busy_policy'], 'notify_fast')
-        r1 = svc.manage_external_busy_policy(policy='wait_queue', profile_path=prof)
+        self.assertEqual(r0['external_busy_policy'], 'wait_queue')
+        r1 = svc.manage_external_busy_policy(policy='notify_fast', profile_path=prof)
         self.assertTrue(r1['ok'])
-        self.assertEqual(r1['external_busy_policy'], 'wait_queue')
+        self.assertEqual(r1['external_busy_policy'], 'notify_fast')
         self.assertFalse(svc.manage_external_busy_policy(policy='bogus', profile_path=prof)['ok'])
-        svc.manage_external_busy_policy(policy='notify_fast', profile_path=prof)
+        svc.manage_external_busy_policy(policy='wait_queue', profile_path=prof)
 
         # Occupants parser extracts active tasks and ignores idle entries
         sample_occ = [

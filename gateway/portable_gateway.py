@@ -242,7 +242,7 @@ class GatewayRuntime:
         self._cached_limits: tuple[float, float] = (self.npu_limit, self.image_npu_limit)
         self._cached_residency_mode: str = 'multi_fit'
         self._cached_image_timeout_s: float = 1500.0
-        self._cached_external_busy_policy: str = 'notify_fast'
+        self._cached_external_busy_policy: str = 'wait_queue'
         self.journal = ReceiptJournal(state_dir)
         self.npu_lock = threading.Lock()
         self.state_lock = threading.Lock()
@@ -375,7 +375,7 @@ class GatewayRuntime:
                 img_lim = self.image_npu_limit
                 res_mode = 'multi_fit'
                 img_to = 1500.0
-                ext_pol = 'notify_fast'
+                ext_pol = 'wait_queue'
                 if isinstance(gw, dict):
                     c = gw.get('npu_chat_limit_percent')
                     if isinstance(c, (int, float)) and not isinstance(c, bool) and 50.0 <= float(c) <= 100.0:
@@ -411,7 +411,7 @@ class GatewayRuntime:
                 self._cached_limits = (self.npu_limit, self.image_npu_limit)
                 self._cached_residency_mode = 'multi_fit'
                 self._cached_image_timeout_s = 1500.0
-                self._cached_external_busy_policy = 'notify_fast'
+                self._cached_external_busy_policy = 'wait_queue'
                 return self.npu_limit, self.image_npu_limit, 'multi_fit', 1500.0
             except Exception:
                 return (

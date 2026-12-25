@@ -54,7 +54,7 @@ VALID_REASONING_EFFORT_VALUES = frozenset(('none', 'minimal', 'low', 'medium', '
 VALID_DELEGATE_TOOLS_MODES = frozenset(('consult_only', 'read_only', 'full_agent'))
 DEFAULT_DELEGATE_TOOLS_MODE = 'consult_only'
 VALID_EXTERNAL_BUSY_POLICIES = frozenset(('notify_fast', 'wait_queue'))
-DEFAULT_EXTERNAL_BUSY_POLICY = 'notify_fast'
+DEFAULT_EXTERNAL_BUSY_POLICY = 'wait_queue'
 
 
 def _validate_npu_limit(value: Any, *, code: str) -> float:
